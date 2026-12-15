@@ -20,6 +20,11 @@ import kotlinx.coroutines.launch
 
 class AlarmViewModel(application: Application) : AndroidViewModel(application) {
 
+  private companion object {
+    const val PREFS_NAME = "mathwake_app_prefs"
+    const val KEY_DEFAULT_ALARM_SEEDED = "default_alarm_seeded"
+  }
+
   private val repository: AlarmRepository
 
   val alarms: StateFlow<List<AlarmEntity>>
@@ -33,10 +38,17 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
       initialValue = emptyList()
     )
 
-    // Pre-populate with default alarm if empty
+    // Pre-populate with a sample alarm only once on a fresh install when the DB is completely empty.
     viewModelScope.launch {
-      val existing = repository.getEnabledAlarms()
-      if (existing.isEmpty() && alarms.value.isEmpty()) {
+      val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val totalCount = repository.getAlarmCount()
+      if (totalCount > 0) {
+        if (!prefs.getBoolean(KEY_DEFAULT_ALARM_SEEDED, false)) {
+          prefs.edit().putBoolean(KEY_DEFAULT_ALARM_SEEDED, true).apply()
+        }
+        return@launch
+      }
+      if (!prefs.getBoolean(KEY_DEFAULT_ALARM_SEEDED, false)) {
         val sampleAlarm = AlarmEntity(
           hour = 7,
           minute = 0,
@@ -50,6 +62,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
           vibrate = true
         )
         val id = repository.insert(sampleAlarm)
+        prefs.edit().putBoolean(KEY_DEFAULT_ALARM_SEEDED, true).apply()
         AlarmScheduler.scheduleAlarm(application, sampleAlarm.copy(id = id))
       }
     }
@@ -98,9 +111,11 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
 
   fun testAlarm(context: Context, alarm: AlarmEntity) {
     if (AntiOversleepManager.isLocked(getApplication())) return
+    val triggerId = AlarmScheduler.nextTriggerId()
     // Immediate test: Start service and launch ActiveAlarmActivity
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarm.id)
       putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${alarm.label} (テスト鳴動)")
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, alarm.difficulty)
@@ -123,6 +138,8 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
               Intent.FLAG_ACTIVITY_CLEAR_TOP or
               Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarm.id)
       putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${alarm.label} (テスト鳴動)")
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, alarm.difficulty)

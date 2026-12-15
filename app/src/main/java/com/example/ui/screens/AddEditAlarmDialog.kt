@@ -99,20 +99,21 @@ fun AddEditAlarmDialog(
   onDismiss: () -> Unit,
   onSave: (AlarmEntity) -> Unit
 ) {
-  var hour by remember { mutableIntStateOf(initialAlarm?.hour ?: 7) }
-  var minute by remember { mutableIntStateOf(initialAlarm?.minute ?: 0) }
-  var label by remember { mutableStateOf(initialAlarm?.label ?: "朝の起床") }
-  var daysOfWeek by remember { mutableIntStateOf(initialAlarm?.daysOfWeek ?: 127) }
-  var difficulty by remember { mutableStateOf(initialAlarm?.difficulty ?: "MEDIUM") }
-  var requiredCount by remember { mutableIntStateOf(initialAlarm?.requiredCorrectCount ?: 3) }
-  var useDeviceVolume by remember { mutableStateOf(initialAlarm?.useDeviceVolume ?: false) }
-  var volumePercent by remember { mutableFloatStateOf(initialAlarm?.volumePercent?.toFloat() ?: 85f) }
-  var vibrate by remember { mutableStateOf(initialAlarm?.vibrate ?: true) }
-  var qrRequired by remember { mutableStateOf(initialAlarm?.qrRequired ?: false) }
-  var antiOversleepEnabled by remember {
+  val alarmKey = initialAlarm?.id
+  var hour by remember(alarmKey) { mutableIntStateOf(initialAlarm?.hour ?: 7) }
+  var minute by remember(alarmKey) { mutableIntStateOf(initialAlarm?.minute ?: 0) }
+  var label by remember(alarmKey) { mutableStateOf(initialAlarm?.label ?: "朝の起床") }
+  var daysOfWeek by remember(alarmKey) { mutableIntStateOf(initialAlarm?.daysOfWeek ?: 127) }
+  var difficulty by remember(alarmKey) { mutableStateOf(initialAlarm?.difficulty ?: "MEDIUM") }
+  var requiredCount by remember(alarmKey) { mutableIntStateOf(initialAlarm?.requiredCorrectCount ?: 3) }
+  var useDeviceVolume by remember(alarmKey) { mutableStateOf(initialAlarm?.useDeviceVolume ?: false) }
+  var volumePercent by remember(alarmKey) { mutableFloatStateOf(initialAlarm?.volumePercent?.toFloat() ?: 85f) }
+  var vibrate by remember(alarmKey) { mutableStateOf(initialAlarm?.vibrate ?: true) }
+  var qrRequired by remember(alarmKey) { mutableStateOf(initialAlarm?.qrRequired ?: false) }
+  var antiOversleepEnabled by remember(alarmKey) {
     mutableStateOf(initialAlarm?.antiOversleepEnabled ?: false)
   }
-  var antiOversleepIntervalMinutes by remember {
+  var antiOversleepIntervalMinutes by remember(alarmKey) {
     mutableIntStateOf(
       AntiOversleepStateMachine.clampIntervalMinutes(
         initialAlarm?.antiOversleepIntervalMinutes
@@ -120,7 +121,7 @@ fun AddEditAlarmDialog(
       )
     )
   }
-  var antiOversleepRepeatCount by remember {
+  var antiOversleepRepeatCount by remember(alarmKey) {
     mutableIntStateOf(
       AntiOversleepStateMachine.clampRepeatCount(
         initialAlarm?.antiOversleepRepeatCount

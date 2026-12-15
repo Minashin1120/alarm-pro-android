@@ -17,6 +17,9 @@ interface AlarmDao {
   @Query("SELECT * FROM alarms WHERE isEnabled = 1 ORDER BY hour ASC, minute ASC")
   suspend fun getEnabledAlarms(): List<AlarmEntity>
 
+  @Query("SELECT COUNT(*) FROM alarms")
+  suspend fun getAlarmCount(): Int
+
   @Query("SELECT * FROM alarms WHERE id = :id LIMIT 1")
   suspend fun getAlarmById(id: Long): AlarmEntity?
 

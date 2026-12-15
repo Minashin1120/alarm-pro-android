@@ -11,6 +11,10 @@ class AlarmRepository(private val alarmDao: AlarmDao) {
     return alarmDao.getEnabledAlarms()
   }
 
+  suspend fun getAlarmCount(): Int {
+    return alarmDao.getAlarmCount()
+  }
+
   suspend fun getAlarmById(id: Long): AlarmEntity? {
     return alarmDao.getAlarmById(id)
   }

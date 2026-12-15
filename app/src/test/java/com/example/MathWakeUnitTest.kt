@@ -1,6 +1,12 @@
 package com.example
 
+import com.example.alarm.ActiveAlarmIntentDecider
+import com.example.alarm.ActiveAlarmParams
+import com.example.alarm.AlarmPostFireAction
 import com.example.alarm.AlarmScheduler
+import com.example.alarm.AlarmTriggerDecision
+import com.example.alarm.AlarmTriggerPayload
+import com.example.alarm.AlarmTriggerResolver
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
 import com.example.util.AccessibilityServiceList
@@ -446,6 +452,254 @@ class MathWakeUnitTest {
     assertEquals("00:01", AntiOversleepStateMachine.formatCountdown(1L))
     assertEquals("01:00", AntiOversleepStateMachine.formatCountdown(60_000L))
     assertEquals("05:00", AntiOversleepStateMachine.formatCountdown(300_000L))
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_prefersLatestDbSettingsOverStaleIntentExtras() {
+    val staleIntent = AlarmTriggerPayload(
+      alarmId = 10L,
+      label = "朝の起床",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 5,
+      useDeviceVolume = false,
+      volumePercent = 100,
+      vibrate = true,
+      qrRequired = true,
+      antiOversleepEnabled = true,
+      antiOversleepIntervalMinutes = 5,
+      antiOversleepRepeatCount = 3,
+    )
+    val latestDbAlarm = AlarmEntity(
+      id = 10L,
+      hour = 7,
+      minute = 0,
+      label = "朝の起床",
+      isEnabled = true,
+      daysOfWeek = 127,
+      difficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCorrectCount = 1,
+      useDeviceVolume = true,
+      volumePercent = 40,
+      vibrate = false,
+      qrRequired = false,
+      antiOversleepEnabled = false,
+    )
+
+    val decision = AlarmTriggerResolver.resolve(
+      intentPayload = staleIntent,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = latestDbAlarm,
+      dbLookupSucceeded = true,
+      activeSession = null,
+    )
+
+    assertTrue(decision is AlarmTriggerDecision.Fire)
+    val fire = decision as AlarmTriggerDecision.Fire
+    assertEquals(MathProblemGenerator.DIFF_EASY, fire.payload.difficulty)
+    assertFalse(fire.payload.qrRequired)
+    assertEquals(1, fire.payload.requiredCorrectCount)
+    assertTrue(fire.payload.useDeviceVolume)
+    assertFalse(fire.payload.vibrate)
+    assertFalse(fire.shouldStartAntiOversleepSession)
+    assertTrue(fire.postFireAction is AlarmPostFireAction.RescheduleRepeating)
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_ignoresDisabledOrDeletedRegularAlarm() {
+    val payload = AlarmTriggerPayload(
+      alarmId = 11L,
+      label = "朝の起床",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = true,
+    )
+
+    val deletedDecision = AlarmTriggerResolver.resolve(
+      intentPayload = payload,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = null,
+      dbLookupSucceeded = true,
+      activeSession = null,
+    )
+    assertEquals(AlarmTriggerDecision.IgnoreAndCancelAlarm(11L), deletedDecision)
+
+    val disabledDecision = AlarmTriggerResolver.resolve(
+      intentPayload = payload,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = AlarmEntity(id = 11L, hour = 7, minute = 0, isEnabled = false),
+      dbLookupSucceeded = true,
+      activeSession = null,
+    )
+    assertEquals(AlarmTriggerDecision.IgnoreAndCancelAlarm(11L), disabledDecision)
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_validatesFollowupAgainstActiveSession() {
+    val active = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 777L,
+      sourceAlarmId = 5L,
+      label = "起床",
+      difficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCorrectCount = 2,
+      useDeviceVolume = false,
+      volumePercent = 80,
+      vibrate = true,
+      qrRequired = false,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 10_000L,
+    )!!
+
+    val staleFollowupIntent = AlarmTriggerPayload(
+      alarmId = 5L,
+      label = "起床",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 5,
+      useDeviceVolume = false,
+      volumePercent = 100,
+      vibrate = true,
+      qrRequired = true,
+      antiOversleepSessionId = 777L,
+      antiOversleepStep = 1,
+      antiOversleepTotal = 2,
+    )
+
+    val matched = AlarmTriggerResolver.resolve(
+      intentPayload = staleFollowupIntent,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = true,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
+      activeSession = active,
+    )
+    assertTrue(matched is AlarmTriggerDecision.Fire)
+    val fire = matched as AlarmTriggerDecision.Fire
+    assertEquals(MathProblemGenerator.DIFF_EASY, fire.payload.difficulty)
+    assertFalse(fire.payload.qrRequired)
+    assertEquals(AlarmPostFireAction.MarkFollowupRinging(777L, 1), fire.postFireAction)
+
+    val expired = AlarmTriggerResolver.resolve(
+      intentPayload = staleFollowupIntent.copy(antiOversleepSessionId = 999L),
+      isLockScreenTest = false,
+      isExistingSessionTrigger = true,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
+      activeSession = active,
+    )
+    assertEquals(AlarmTriggerDecision.IgnoreAndCancelFollowup, expired)
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_lockScreenTestUsesIntentPayloadWithoutDbCheck() {
+    val testPayload = AlarmTriggerPayload(
+      alarmId = AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID,
+      label = "朝の起床 (ロック画面テスト)",
+      difficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCorrectCount = 1,
+      useDeviceVolume = false,
+      volumePercent = 70,
+      vibrate = true,
+      qrRequired = false,
+      antiOversleepEnabled = true,
+    )
+
+    val decision = AlarmTriggerResolver.resolve(
+      intentPayload = testPayload,
+      isLockScreenTest = true,
+      isExistingSessionTrigger = false,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
+      activeSession = null,
+    )
+    assertTrue(decision is AlarmTriggerDecision.Fire)
+    val fire = decision as AlarmTriggerDecision.Fire
+    assertEquals(MathProblemGenerator.DIFF_EASY, fire.payload.difficulty)
+    assertFalse(fire.payload.qrRequired)
+    assertFalse(fire.shouldStartAntiOversleepSession)
+    assertEquals(AlarmPostFireAction.None, fire.postFireAction)
+  }
+
+  @Test
+  fun testActiveAlarmIntentDecider_appliesNewAlarmWithSameLabelAndIgnoresFocusReclaim() {
+    val currentHardQr = ActiveAlarmParams(
+      alarmId = 1L,
+      triggerId = 1001L,
+      label = "朝の起床",
+      baseDifficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 1L,
+    )
+    val incomingEasyNoQr = currentHardQr.copy(
+      alarmId = 2L,
+      triggerId = 1002L,
+      baseDifficulty = MathProblemGenerator.DIFF_EASY,
+      qrRequired = false,
+      launchNonce = 2L,
+    )
+
+    // New trigger with the same default label ("朝の起床") MUST replace old HARD/QR params.
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentHardQr,
+        hasDismissed = false,
+        incoming = incomingEasyNoQr,
+        isFocusReclaim = false,
+      )
+    )
+
+    // Duplicate delivery of the exact same trigger (e.g. startActivity + fullScreenIntent) keeps streak.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentHardQr,
+        hasDismissed = false,
+        incoming = currentHardQr.copy(launchNonce = 3L),
+        isFocusReclaim = false,
+      )
+    )
+
+    // Focus-reclaim relaunch must never reset progress or overwrite a newer alarm with stale extras.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = incomingEasyNoQr,
+        hasDismissed = false,
+        incoming = currentHardQr,
+        isFocusReclaim = true,
+      )
+    )
+
+    // After dismissal, a genuinely new alarm trigger must still be applied.
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentHardQr,
+        hasDismissed = true,
+        incoming = currentHardQr.copy(launchNonce = 4L),
+        isFocusReclaim = false,
+      )
+    )
+
+    // Legacy/external intent without triggerId still updates when difficulty or QR differs.
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentHardQr.copy(triggerId = 0L),
+        hasDismissed = false,
+        incoming = incomingEasyNoQr.copy(triggerId = 0L),
+        isFocusReclaim = false,
+      )
+    )
   }
 }
 

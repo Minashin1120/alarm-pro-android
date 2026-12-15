@@ -247,9 +247,15 @@ object AntiOversleepManager {
 
   private fun launchRingingAlarm(context: Context, session: AntiOversleepSession) {
     val appContext = context.applicationContext
+    val triggerId = if (AlarmService.isAlarmActive && AlarmService.currentTriggerId > 0L) {
+      AlarmService.currentTriggerId
+    } else {
+      AlarmScheduler.nextTriggerId()
+    }
     if (!AlarmService.isAlarmActive) {
       val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
         action = AlarmService.ACTION_START_ALARM
+        putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
         putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)
         putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, session.label)
         putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)
@@ -278,6 +284,8 @@ object AntiOversleepManager {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
         Intent.FLAG_ACTIVITY_CLEAR_TOP or
         Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)
       putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, session.label)
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)

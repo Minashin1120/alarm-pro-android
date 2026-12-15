@@ -8,6 +8,7 @@ import android.os.Build
 import com.example.data.model.AlarmEntity
 import com.example.util.AntiOversleepSession
 import java.util.Calendar
+import java.util.concurrent.atomic.AtomicLong
 
 object AlarmScheduler {
 
@@ -26,14 +27,31 @@ object AlarmScheduler {
   const val EXTRA_ANTI_OVERSLEEP_SESSION_ID = "extra_anti_oversleep_session_id"
   const val EXTRA_ANTI_OVERSLEEP_STEP = "extra_anti_oversleep_step"
   const val EXTRA_ANTI_OVERSLEEP_TOTAL = "extra_anti_oversleep_total"
+  const val EXTRA_TRIGGER_ID = "extra_trigger_id"
+  const val EXTRA_IS_FOCUS_RECLAIM = "extra_is_focus_reclaim"
 
   const val LOCK_SCREEN_TEST_ALARM_ID = 999999L
   private const val FOLLOWUP_REQUEST_CODE = 888888
+  private val triggerIdCounter = AtomicLong(0L)
+
+  fun nextTriggerId(): Long {
+    val now = System.currentTimeMillis().coerceAtLeast(1L)
+    return triggerIdCounter.updateAndGet { prev ->
+      if (now > prev) now else prev + 1L
+    }
+  }
 
   fun scheduleAlarm(context: Context, alarm: AlarmEntity) {
-    if (!alarm.isEnabled) return
+    if (!alarm.isEnabled) {
+      cancelAlarmById(context, alarm.id)
+      return
+    }
 
     val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+
+    // Cancel any existing PendingIntent for this alarm ID before scheduling so stale extras
+    // or OEM-cached alarm entries cannot survive an edit.
+    cancelAlarmById(context, alarm.id)
 
     val intent = Intent(context, AlarmReceiver::class.java).apply {
       action = ACTION_ALARM_TRIGGER
@@ -68,6 +86,8 @@ object AlarmScheduler {
   ) {
     val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
 
+    cancelAntiOversleepFollowup(context)
+
     val intent = Intent(context, AlarmReceiver::class.java).apply {
       action = ACTION_ALARM_TRIGGER
       putExtra(EXTRA_ALARM_ID, session.sourceAlarmId)
@@ -97,17 +117,7 @@ object AlarmScheduler {
   }
 
   fun cancelAntiOversleepFollowup(context: Context) {
-    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-    val intent = Intent(context, AlarmReceiver::class.java).apply {
-      action = ACTION_ALARM_TRIGGER
-    }
-    val pendingIntent = PendingIntent.getBroadcast(
-      context,
-      FOLLOWUP_REQUEST_CODE,
-      intent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
-    alarmManager.cancel(pendingIntent)
+    cancelPendingBroadcast(context, FOLLOWUP_REQUEST_CODE)
   }
 
   private fun scheduleExactOrFallback(
@@ -139,17 +149,26 @@ object AlarmScheduler {
   }
 
   fun cancelAlarm(context: Context, alarm: AlarmEntity) {
+    cancelAlarmById(context, alarm.id)
+  }
+
+  fun cancelAlarmById(context: Context, alarmId: Long) {
+    cancelPendingBroadcast(context, alarmId.toInt())
+  }
+
+  private fun cancelPendingBroadcast(context: Context, requestCode: Int) {
     val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
     val intent = Intent(context, AlarmReceiver::class.java).apply {
       action = ACTION_ALARM_TRIGGER
     }
     val pendingIntent = PendingIntent.getBroadcast(
       context,
-      alarm.id.toInt(),
+      requestCode,
       intent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
+      PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+    ) ?: return
     alarmManager.cancel(pendingIntent)
+    pendingIntent.cancel()
   }
 
   fun calculateNextTriggerTime(alarm: AlarmEntity): Long {
@@ -203,6 +222,7 @@ object AlarmScheduler {
 
   fun scheduleLockScreenTest(context: Context, alarm: AlarmEntity, delaySeconds: Int = 5) {
     val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+    cancelPendingBroadcast(context, LOCK_SCREEN_TEST_ALARM_ID.toInt())
     val intent = Intent(context, AlarmReceiver::class.java).apply {
       action = ACTION_ALARM_TRIGGER
       putExtra(EXTRA_ALARM_ID, LOCK_SCREEN_TEST_ALARM_ID)

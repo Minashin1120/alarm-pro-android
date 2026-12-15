@@ -78,7 +78,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -95,8 +94,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.alarm.ActiveAlarmIntentDecider
+import com.example.alarm.ActiveAlarmParams
 import com.example.alarm.AlarmScheduler
 import com.example.alarm.AlarmService
+import com.example.alarm.AlarmTriggerResolver
 import com.example.alarm.LockTaskController
 import com.example.math.MathProblem
 import com.example.math.MathProblemGenerator
@@ -123,20 +125,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private data class ActiveAlarmParams(
-  val label: String,
-  val baseDifficulty: String,
-  val requiredCount: Int,
-  val useDeviceVolume: Boolean,
-  val volumePercent: Int,
-  val qrRequired: Boolean,
-  val antiOversleepSessionId: Long,
-  val antiOversleepStep: Int,
-  val antiOversleepTotal: Int,
-  val antiOversleepIntervalMinutes: Int,
-  val launchNonce: Long,
-)
-
 class ActiveAlarmActivity : ComponentActivity() {
 
   private var useDeviceVolume: Boolean = false
@@ -152,7 +140,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     configureScreenLockdown()
     setupStatusBarBlocker()
 
-    applyIntentParams(intent)
+    applyIntentParams(extractParams(intent))
 
     setContent {
       MyApplicationTheme {
@@ -186,29 +174,29 @@ class ActiveAlarmActivity : ComponentActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    val current = alarmParams
-    val incomingSessionId =
-      intent.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
-    val incomingStep =
-      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
-    val incomingLabel = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム"
-    // Only reset quiz progress if a genuinely different alarm / follow-up step arrived.
-    // Focus-reclaim relaunches resend the exact same extras and must not reset the user's streak.
-    val isSameTrigger = current != null &&
-      current.antiOversleepSessionId == incomingSessionId &&
-      current.antiOversleepStep == incomingStep &&
-      current.label == incomingLabel
-    if (!isSameTrigger) {
+    val incoming = extractParams(intent)
+    val isFocusReclaim = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
+    if (
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = alarmParams,
+        hasDismissed = hasDismissed,
+        incoming = incoming,
+        isFocusReclaim = isFocusReclaim,
+      )
+    ) {
       hasDismissed = false
-      applyIntentParams(intent)
+      applyIntentParams(incoming)
     }
   }
 
-  private fun applyIntentParams(source: Intent) {
-    val params = ActiveAlarmParams(
+  private fun extractParams(source: Intent): ActiveAlarmParams {
+    return ActiveAlarmParams(
+      alarmId = source.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L),
+      triggerId = source.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_ID, 0L),
       label = source.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム",
-      baseDifficulty = source.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY)
-        ?: MathProblemGenerator.DIFF_MEDIUM,
+      baseDifficulty = AlarmTriggerResolver.normalizeDifficulty(
+        source.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY)
+      ),
       requiredCount = source.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3).coerceAtLeast(1),
       useDeviceVolume = source.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false),
       volumePercent = source.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85),
@@ -225,6 +213,9 @@ class ActiveAlarmActivity : ComponentActivity() {
       ),
       launchNonce = System.nanoTime(),
     )
+  }
+
+  private fun applyIntentParams(params: ActiveAlarmParams) {
     useDeviceVolume = params.useDeviceVolume
     alarmParams = params
   }
@@ -475,14 +466,11 @@ fun ActiveAlarmScreen(
   onDismissAlarm: () -> Unit
 ) {
   val context = LocalContext.current
-  var currentDifficulty by remember { mutableStateOf(initialDifficulty) }
+  val difficulty = remember(initialDifficulty) {
+    AlarmTriggerResolver.normalizeDifficulty(initialDifficulty)
+  }
   var streak by remember { mutableIntStateOf(0) }
-  var currentProblem by remember { mutableStateOf(MathProblemGenerator.generate(currentDifficulty)) }
-  var questionStartTime by remember { mutableLongStateOf(System.currentTimeMillis()) }
-
-  var feedbackMessage by remember { mutableStateOf<String?>(null) }
-  var isCorrectFeedback by remember { mutableStateOf(false) }
-  var isEscalated by remember { mutableStateOf(false) }
+  var currentProblem by remember { mutableStateOf(MathProblemGenerator.generate(difficulty)) }
 
   // Two-stage dismissal: solve the math streak, then scan the printed QR sheet.
   // If no QR has ever been issued (no token on this device), no printable sheet can exist,
@@ -973,7 +961,7 @@ fun ActiveAlarmScreen(
               text = "解答ストリーク: $streak / $requiredCount",
               style = MaterialTheme.typography.titleMedium,
               fontWeight = FontWeight.Bold,
-              color = if (isEscalated) OrangeAccent else AmberPrimary
+              color = AmberPrimary
             )
             Spacer(modifier = Modifier.height(6.dp))
             LinearProgressIndicator(
@@ -982,7 +970,7 @@ fun ActiveAlarmScreen(
                 .fillMaxWidth()
                 .height(8.dp)
                 .clip(RoundedCornerShape(4.dp)),
-              color = if (isEscalated) OrangeAccent else AmberPrimary,
+              color = AmberPrimary,
               trackColor = Slate800
             )
           }
@@ -1014,7 +1002,7 @@ fun ActiveAlarmScreen(
               )
               Spacer(modifier = Modifier.height(8.dp))
               Text(
-                text = "難易度: ${currentDifficulty.uppercase()}",
+                text = "難易度: ${MathProblemGenerator.getDifficultyLabel(difficulty)} (${difficulty.uppercase()})",
                 style = MaterialTheme.typography.bodySmall,
                 color = Slate400
               )
@@ -1038,33 +1026,18 @@ fun ActiveAlarmScreen(
                     modifier = Modifier.weight(1f),
                     value = option,
                     onClick = {
-                      val elapsed = System.currentTimeMillis() - questionStartTime
                       if (option == currentProblem.correctAnswer) {
-                        isCorrectFeedback = true
                         streak += 1
-                        feedbackMessage = if (elapsed < 3000) "⚡ 高速正解！難易度が上昇" else "✅ 正解！"
-                        if (elapsed < 3000 && currentDifficulty != MathProblemGenerator.DIFF_HARD) {
-                          isEscalated = true
-                          currentDifficulty = when (currentDifficulty) {
-                            MathProblemGenerator.DIFF_EASY -> MathProblemGenerator.DIFF_MEDIUM
-                            MathProblemGenerator.DIFF_MEDIUM -> MathProblemGenerator.DIFF_HARD
-                            else -> MathProblemGenerator.DIFF_HARD
-                          }
-                        }
                         if (streak >= requiredCount) {
                           isMathCompleted = true
                         } else {
-                          currentProblem = MathProblemGenerator.generate(currentDifficulty)
-                          questionStartTime = System.currentTimeMillis()
+                          currentProblem = MathProblemGenerator.generate(difficulty)
                         }
                       } else {
-                        // INCORRECT: User requested progress reset!
+                        // INCORRECT: reset streak while keeping the configured difficulty.
                         triggerHapticError()
-                        isCorrectFeedback = false
-                        streak = 0 // Reset progress to 0!
-                        feedbackMessage = "❌ 不正解！カウントがリセットされました (正解: ${currentProblem.correctAnswer})"
-                        currentProblem = MathProblemGenerator.generate(currentDifficulty)
-                        questionStartTime = System.currentTimeMillis()
+                        streak = 0
+                        currentProblem = MathProblemGenerator.generate(difficulty)
                       }
                     }
                   )
@@ -1079,7 +1052,7 @@ fun ActiveAlarmScreen(
             text = if (isQrStageRequired) {
               "※誤答するとカウントが0にリセットされます。\n※全問正解のあと、印刷したQRコードのスキャンが必要です。"
             } else {
-              "※誤答するとカウントが0にリセットされます。\n素早く正解すると難易度が昇格します！"
+              "※誤答するとカウントが0にリセットされます。"
             },
             fontSize = 11.sp,
             color = Slate400,

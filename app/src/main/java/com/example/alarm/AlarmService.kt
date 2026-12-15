@@ -56,6 +56,10 @@ class AlarmService : Service() {
       private set
 
     @Volatile
+    var currentTriggerId: Long = 0L
+      private set
+
+    @Volatile
     var isActivityForeground: Boolean = false
 
     fun notifyActivityResumed() {
@@ -105,7 +109,15 @@ class AlarmService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    val action = intent?.action ?: ACTION_START_ALARM
+    if (intent == null) {
+      // Never start ringing with fallback defaults if the OS restarts the service without extras.
+      if (!isAlarmActive) {
+        stopSelf()
+      }
+      return START_NOT_STICKY
+    }
+
+    val action = intent.action ?: ACTION_START_ALARM
 
     if (action == ACTION_STOP_ALARM) {
       stopAlarm()
@@ -113,28 +125,36 @@ class AlarmService : Service() {
     }
 
     if (action == ACTION_RECLAIM_FOCUS) {
-      reclaimScreenFocus()
-      return START_STICKY
+      if (isAlarmActive) {
+        reclaimScreenFocus()
+      }
+      return START_NOT_STICKY
     }
 
-    val alarmId = intent?.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L) ?: -1L
-    cachedLabel = intent?.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム"
-    cachedDifficulty = intent?.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY) ?: "MEDIUM"
-    cachedRequiredCount = intent?.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3) ?: 3
-    cachedUseDeviceVolume = intent?.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false) ?: false
-    cachedVolumePercent = intent?.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85) ?: 85
-    cachedQrRequired = intent?.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false) ?: false
+    val incomingTriggerId = intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_ID, 0L)
+    val triggerId = if (incomingTriggerId > 0L) incomingTriggerId else AlarmScheduler.nextTriggerId()
+    val alarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L)
+    cachedLabel = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム"
+    cachedDifficulty = AlarmTriggerResolver.normalizeDifficulty(
+      intent.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY)
+    )
+    cachedRequiredCount = intent.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3)
+      .coerceAtLeast(1)
+    cachedUseDeviceVolume = intent.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false)
+    cachedVolumePercent = intent.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85)
+    cachedQrRequired = intent.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false)
     cachedAntiOversleepSessionId =
-      intent?.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L) ?: 0L
+      intent.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
     cachedAntiOversleepStep =
-      intent?.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1) ?: -1
+      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
     cachedAntiOversleepTotal =
-      intent?.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0) ?: 0
+      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0)
     cachedAntiOversleepIntervalMinutes =
-      intent?.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, 0) ?: 0
-    val shouldVibrate = intent?.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true) ?: true
+      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, 0)
+    val shouldVibrate = intent.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true)
 
     currentAlarmId = alarmId
+    currentTriggerId = triggerId
     isAlarmActive = true
 
     // Enable the optional accessibility fallback only for the duration of this alarm.
@@ -144,6 +164,7 @@ class AlarmService : Service() {
 
     // 1. Start foreground with high priority full-screen intent
     val notification = buildAlarmNotification(
+      triggerId,
       alarmId,
       cachedLabel,
       cachedDifficulty,
@@ -161,9 +182,14 @@ class AlarmService : Service() {
     // 2. Play Sound
     startSoundPlayback()
 
-    // 3. Start Vibration
+    // 3. Start or stop Vibration according to this alarm's setting
     if (shouldVibrate) {
       startVibration()
+    } else {
+      try {
+        vibrator?.cancel()
+      } catch (_: Exception) {
+      }
     }
 
     // 4. Volume + Ringer Mode Lockdown
@@ -172,14 +198,15 @@ class AlarmService : Service() {
     // 5. Watchdog to continuously pull screen to front if Camera or other activity interrupts
     startForegroundEnforcer()
 
-    return START_STICKY
+    return START_NOT_STICKY
   }
 
   private fun reclaimScreenFocus() {
+    val expectedTriggerId = currentTriggerId
     serviceScope.launch {
       delay(400) // Brief delay to let the interrupting launch settle before grabbing back
-      if (isAlarmActive) {
-        launchActiveAlarmActivity()
+      if (isAlarmActive && currentTriggerId == expectedTriggerId) {
+        launchActiveAlarmActivity(isFocusReclaim = true)
       }
     }
   }
@@ -191,18 +218,20 @@ class AlarmService : Service() {
         delay(1200)
         // If the activity lost focus (e.g. camera launched via double-press power button)
         if (!isActivityForeground && isAlarmActive) {
-          launchActiveAlarmActivity()
+          launchActiveAlarmActivity(isFocusReclaim = true)
         }
       }
     }
   }
 
-  private fun launchActiveAlarmActivity() {
+  private fun launchActiveAlarmActivity(isFocusReclaim: Boolean) {
     try {
       val intent = Intent(this@AlarmService, ActiveAlarmActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
+        putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, currentTriggerId)
+        putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, isFocusReclaim)
         putExtra(AlarmScheduler.EXTRA_ALARM_ID, currentAlarmId)
         putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, cachedLabel)
         putExtra(AlarmScheduler.EXTRA_DIFFICULTY, cachedDifficulty)
@@ -225,6 +254,7 @@ class AlarmService : Service() {
   }
 
   private fun buildAlarmNotification(
+    triggerId: Long,
     alarmId: Long,
     label: String,
     difficulty: String,
@@ -241,6 +271,8 @@ class AlarmService : Service() {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
               Intent.FLAG_ACTIVITY_NO_USER_ACTION or
               Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
       putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, label)
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, difficulty)
@@ -458,6 +490,7 @@ class AlarmService : Service() {
   private fun stopAlarm() {
     isAlarmActive = false
     currentAlarmId = -1L
+    currentTriggerId = 0L
     isActivityForeground = false
 
     // Remove the accessibility fallback again so payment apps stop warning while idle.
