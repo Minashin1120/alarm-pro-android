@@ -31,11 +31,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.AlarmEntity
 import com.example.ui.screens.AddEditAlarmDialog
 import com.example.ui.screens.AlarmListScreen
+import com.example.ui.screens.AntiOversleepLockScreen
 import com.example.ui.screens.LockdownSetupDialog
 import com.example.ui.screens.MathPracticeScreen
 import com.example.ui.screens.QrCodeSetupScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.viewmodel.AlarmViewModel
+import com.example.util.AntiOversleepManager
 import com.example.util.PermissionManager
 
 class MainActivity : ComponentActivity() {
@@ -70,12 +72,15 @@ fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
   var isLockdownSetupDialogOpen by remember { mutableStateOf(false) }
 
   var permissionStatus by remember { mutableStateOf(PermissionManager.checkStatus(context)) }
+  var activeAntiOversleepSession by remember {
+    mutableStateOf(AntiOversleepManager.getActiveSession(context))
+  }
 
   // Block screenshots / screen recording while the wake-up QR is on screen, otherwise the
   // user could keep a screenshot in the bed and bypass the physical unlock.
   val hostActivity = context as? Activity
-  DisposableEffect(currentScreen, hostActivity) {
-    if (currentScreen == CurrentScreen.QR_SETUP) {
+  DisposableEffect(currentScreen, activeAntiOversleepSession, hostActivity) {
+    if (activeAntiOversleepSession == null && currentScreen == CurrentScreen.QR_SETUP) {
       hostActivity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     } else {
       hostActivity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -85,11 +90,12 @@ fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
     }
   }
 
-  // Refresh permission status whenever returning from system settings
+  // Refresh permission and anti-oversleep lock status whenever returning to the app
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
         permissionStatus = PermissionManager.checkStatus(context)
+        activeAntiOversleepSession = AntiOversleepManager.getActiveSession(context)
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -122,9 +128,10 @@ fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
     // The accessibility service is optional; it is only enabled while an alarm rings, so never
     // force the user to keep it on for banking/payment apps to keep working.
     val current = PermissionManager.checkStatus(context)
-    if (!current.isOverlayGranted ||
-      !current.isExactAlarmGranted ||
-      !current.isDeviceAdminActive
+    if (AntiOversleepManager.getActiveSession(context) == null &&
+      (!current.isOverlayGranted ||
+        !current.isExactAlarmGranted ||
+        !current.isDeviceAdminActive)
     ) {
       isLockdownSetupDialogOpen = true
     }
@@ -135,7 +142,32 @@ fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
       if (latest != permissionStatus) {
         permissionStatus = latest
       }
+      val latestSession = AntiOversleepManager.getActiveSession(context)
+      if (latestSession != activeAntiOversleepSession) {
+        activeAntiOversleepSession = latestSession
+      }
     }
+  }
+
+  // While anti-oversleep lock is active, forcefully dismiss all dialogs and lock the entire app
+  // until the final follow-up alarm is dismissed.
+  val lockedSession = activeAntiOversleepSession
+  if (lockedSession != null) {
+    if (isAddEditDialogOpen || isLockdownSetupDialogOpen || currentScreen != CurrentScreen.ALARM_LIST) {
+      LaunchedEffect(lockedSession.sessionId) {
+        isAddEditDialogOpen = false
+        editingAlarm = null
+        isLockdownSetupDialogOpen = false
+        currentScreen = CurrentScreen.ALARM_LIST
+      }
+    }
+    AntiOversleepLockScreen(
+      session = lockedSession,
+      onResumeRingingAlarm = {
+        AntiOversleepManager.resumeRingingAlarm(context)
+      },
+    )
+    return
   }
 
   // Handle back button for sub-screen

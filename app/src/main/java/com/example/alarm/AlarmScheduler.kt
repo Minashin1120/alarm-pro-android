@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import com.example.data.model.AlarmEntity
+import com.example.util.AntiOversleepSession
 import java.util.Calendar
 
 object AlarmScheduler {
@@ -19,6 +20,15 @@ object AlarmScheduler {
   const val EXTRA_VOLUME_PERCENT = "extra_volume_percent"
   const val EXTRA_VIBRATE = "extra_vibrate"
   const val EXTRA_QR_REQUIRED = "extra_qr_required"
+  const val EXTRA_ANTI_OVERSLEEP_ENABLED = "extra_anti_oversleep_enabled"
+  const val EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES = "extra_anti_oversleep_interval_minutes"
+  const val EXTRA_ANTI_OVERSLEEP_REPEAT_COUNT = "extra_anti_oversleep_repeat_count"
+  const val EXTRA_ANTI_OVERSLEEP_SESSION_ID = "extra_anti_oversleep_session_id"
+  const val EXTRA_ANTI_OVERSLEEP_STEP = "extra_anti_oversleep_step"
+  const val EXTRA_ANTI_OVERSLEEP_TOTAL = "extra_anti_oversleep_total"
+
+  const val LOCK_SCREEN_TEST_ALARM_ID = 999999L
+  private const val FOLLOWUP_REQUEST_CODE = 888888
 
   fun scheduleAlarm(context: Context, alarm: AlarmEntity) {
     if (!alarm.isEnabled) return
@@ -35,6 +45,9 @@ object AlarmScheduler {
       putExtra(EXTRA_VOLUME_PERCENT, alarm.volumePercent)
       putExtra(EXTRA_VIBRATE, alarm.vibrate)
       putExtra(EXTRA_QR_REQUIRED, alarm.qrRequired)
+      putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, alarm.antiOversleepEnabled)
+      putExtra(EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, alarm.antiOversleepIntervalMinutes)
+      putExtra(EXTRA_ANTI_OVERSLEEP_REPEAT_COUNT, alarm.antiOversleepRepeatCount)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(
@@ -45,7 +58,63 @@ object AlarmScheduler {
     )
 
     val triggerAtMillis = calculateNextTriggerTime(alarm)
+    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
+  }
 
+  fun scheduleAntiOversleepFollowup(
+    context: Context,
+    session: AntiOversleepSession,
+    triggerAtMillis: Long = session.nextTriggerAtMillis
+  ) {
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+
+    val intent = Intent(context, AlarmReceiver::class.java).apply {
+      action = ACTION_ALARM_TRIGGER
+      putExtra(EXTRA_ALARM_ID, session.sourceAlarmId)
+      putExtra(EXTRA_ALARM_LABEL, session.label)
+      putExtra(EXTRA_DIFFICULTY, session.difficulty)
+      putExtra(EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
+      putExtra(EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
+      putExtra(EXTRA_VOLUME_PERCENT, session.volumePercent)
+      putExtra(EXTRA_VIBRATE, session.vibrate)
+      putExtra(EXTRA_QR_REQUIRED, session.qrRequired)
+      putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, true)
+      putExtra(EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, session.intervalMinutes)
+      putExtra(EXTRA_ANTI_OVERSLEEP_REPEAT_COUNT, session.totalRepeats)
+      putExtra(EXTRA_ANTI_OVERSLEEP_SESSION_ID, session.sessionId)
+      putExtra(EXTRA_ANTI_OVERSLEEP_STEP, session.currentStep)
+      putExtra(EXTRA_ANTI_OVERSLEEP_TOTAL, session.totalRepeats)
+    }
+
+    val pendingIntent = PendingIntent.getBroadcast(
+      context,
+      FOLLOWUP_REQUEST_CODE,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
+  }
+
+  fun cancelAntiOversleepFollowup(context: Context) {
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+    val intent = Intent(context, AlarmReceiver::class.java).apply {
+      action = ACTION_ALARM_TRIGGER
+    }
+    val pendingIntent = PendingIntent.getBroadcast(
+      context,
+      FOLLOWUP_REQUEST_CODE,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    alarmManager.cancel(pendingIntent)
+  }
+
+  private fun scheduleExactOrFallback(
+    alarmManager: AlarmManager,
+    triggerAtMillis: Long,
+    pendingIntent: PendingIntent
+  ) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       if (alarmManager.canScheduleExactAlarms()) {
         alarmManager.setExactAndAllowWhileIdle(
@@ -136,7 +205,7 @@ object AlarmScheduler {
     val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
     val intent = Intent(context, AlarmReceiver::class.java).apply {
       action = ACTION_ALARM_TRIGGER
-      putExtra(EXTRA_ALARM_ID, 999999L)
+      putExtra(EXTRA_ALARM_ID, LOCK_SCREEN_TEST_ALARM_ID)
       putExtra(EXTRA_ALARM_LABEL, "${alarm.label} (ロック画面テスト)")
       putExtra(EXTRA_DIFFICULTY, alarm.difficulty)
       putExtra(EXTRA_REQUIRED_COUNT, alarm.requiredCorrectCount)
@@ -144,37 +213,18 @@ object AlarmScheduler {
       putExtra(EXTRA_VOLUME_PERCENT, alarm.volumePercent)
       putExtra(EXTRA_VIBRATE, alarm.vibrate)
       putExtra(EXTRA_QR_REQUIRED, alarm.qrRequired)
+      // Do not trigger anti-oversleep lock during a manual test run.
+      putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, false)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(
       context,
-      999999,
+      LOCK_SCREEN_TEST_ALARM_ID.toInt(),
       intent,
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
     val triggerAtMillis = System.currentTimeMillis() + (delaySeconds * 1000L)
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      if (alarmManager.canScheduleExactAlarms()) {
-        alarmManager.setExactAndAllowWhileIdle(
-          AlarmManager.RTC_WAKEUP,
-          triggerAtMillis,
-          pendingIntent
-        )
-      } else {
-        alarmManager.setAndAllowWhileIdle(
-          AlarmManager.RTC_WAKEUP,
-          triggerAtMillis,
-          pendingIntent
-        )
-      }
-    } else {
-      alarmManager.setExactAndAllowWhileIdle(
-        AlarmManager.RTC_WAKEUP,
-        triggerAtMillis,
-        pendingIntent
-      )
-    }
+    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
   }
 }

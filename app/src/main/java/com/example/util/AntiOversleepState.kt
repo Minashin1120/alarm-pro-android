@@ -1,0 +1,217 @@
+package com.example.util
+
+/**
+ * Lifecycle phase of an active anti-oversleep session.
+ *
+ * - [INITIAL_RINGING]: The original alarm has fired and has not been dismissed yet.
+ * - [WAITING_NEXT]: The previous alarm was dismissed and the next follow-up is scheduled.
+ * - [FOLLOWUP_RINGING]: A follow-up alarm (1..totalRepeats) is currently ringing.
+ */
+enum class AntiOversleepPhase {
+  INITIAL_RINGING,
+  WAITING_NEXT,
+  FOLLOWUP_RINGING,
+}
+
+/**
+ * Snapshot of an active anti-oversleep session.
+ *
+ * While a session exists, the app stays completely locked so the user cannot edit,
+ * disable, or delete alarms until the final follow-up alarm is dismissed.
+ */
+data class AntiOversleepSession(
+  val sessionId: Long,
+  val sourceAlarmId: Long,
+  val label: String,
+  val difficulty: String,
+  val requiredCorrectCount: Int,
+  val useDeviceVolume: Boolean,
+  val volumePercent: Int,
+  val vibrate: Boolean,
+  val qrRequired: Boolean,
+  val intervalMinutes: Int,
+  val totalRepeats: Int,
+  // 0 during the initial alarm; 1..totalRepeats for follow-up alarms (waiting or ringing).
+  val currentStep: Int,
+  val phase: AntiOversleepPhase,
+  // Scheduled wall-clock trigger time when phase == WAITING_NEXT; 0 otherwise.
+  val nextTriggerAtMillis: Long,
+  val startedAtMillis: Long,
+) {
+  /** Number of follow-up alarms already dismissed. */
+  val completedRepeats: Int
+    get() = when (phase) {
+      AntiOversleepPhase.INITIAL_RINGING -> 0
+      AntiOversleepPhase.WAITING_NEXT -> (currentStep - 1).coerceAtLeast(0)
+      AntiOversleepPhase.FOLLOWUP_RINGING -> (currentStep - 1).coerceAtLeast(0)
+    }
+
+  /** Number of follow-up alarms still remaining to be dismissed. */
+  val remainingRepeats: Int
+    get() = (totalRepeats - completedRepeats).coerceAtLeast(0)
+}
+
+/**
+ * Recovery action to perform after a device reboot while an anti-oversleep session is active.
+ */
+sealed class AntiOversleepBootAction {
+  data object None : AntiOversleepBootAction()
+
+  data class ScheduleFollowup(
+    val session: AntiOversleepSession,
+    val triggerAtMillis: Long,
+  ) : AntiOversleepBootAction()
+
+  data class TriggerImmediately(
+    val session: AntiOversleepSession,
+  ) : AntiOversleepBootAction()
+}
+
+/**
+ * Pure state machine for anti-oversleep sessions. Kept free of Android dependencies so every
+ * transition and edge case can be verified in JVM unit tests.
+ */
+object AntiOversleepStateMachine {
+
+  const val MIN_INTERVAL_MINUTES = 1
+  const val MAX_INTERVAL_MINUTES = 60
+  const val DEFAULT_INTERVAL_MINUTES = 5
+
+  const val MIN_REPEAT_COUNT = 1
+  const val MAX_REPEAT_COUNT = 10
+  const val DEFAULT_REPEAT_COUNT = 3
+
+  const val MILLIS_PER_MINUTE = 60_000L
+
+  fun clampIntervalMinutes(minutes: Int): Int =
+    minutes.coerceIn(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES)
+
+  fun clampRepeatCount(count: Int): Int =
+    count.coerceIn(MIN_REPEAT_COUNT, MAX_REPEAT_COUNT)
+
+  /**
+   * Starts a new anti-oversleep session when the initial alarm fires.
+   *
+   * Returns null if another session is already active so an overlapping alarm cannot
+   * overwrite or cancel the in-progress lock.
+   */
+  fun startInitialSession(
+    existing: AntiOversleepSession?,
+    sessionId: Long,
+    sourceAlarmId: Long,
+    label: String,
+    difficulty: String,
+    requiredCorrectCount: Int,
+    useDeviceVolume: Boolean,
+    volumePercent: Int,
+    vibrate: Boolean,
+    qrRequired: Boolean,
+    intervalMinutes: Int,
+    repeatCount: Int,
+    nowMillis: Long,
+  ): AntiOversleepSession? {
+    if (existing != null) return null
+    val safeInterval = clampIntervalMinutes(intervalMinutes)
+    val safeRepeats = clampRepeatCount(repeatCount)
+    return AntiOversleepSession(
+      sessionId = sessionId,
+      sourceAlarmId = sourceAlarmId,
+      label = label,
+      difficulty = difficulty,
+      requiredCorrectCount = requiredCorrectCount.coerceAtLeast(1),
+      useDeviceVolume = useDeviceVolume,
+      volumePercent = volumePercent.coerceIn(0, 100),
+      vibrate = vibrate,
+      qrRequired = qrRequired,
+      intervalMinutes = safeInterval,
+      totalRepeats = safeRepeats,
+      currentStep = 0,
+      phase = AntiOversleepPhase.INITIAL_RINGING,
+      nextTriggerAtMillis = 0L,
+      startedAtMillis = nowMillis,
+    )
+  }
+
+  /**
+   * Marks the scheduled follow-up alarm as currently ringing.
+   */
+  fun onFollowupTriggered(
+    current: AntiOversleepSession?,
+    triggeredSessionId: Long,
+    triggeredStep: Int,
+  ): AntiOversleepSession? {
+    if (current == null) return null
+    if (current.sessionId != triggeredSessionId) return current
+    if (triggeredStep !in 1..current.totalRepeats) return current
+    return current.copy(
+      currentStep = triggeredStep,
+      phase = AntiOversleepPhase.FOLLOWUP_RINGING,
+      nextTriggerAtMillis = 0L,
+    )
+  }
+
+  /**
+   * Transitions the session after an alarm is dismissed.
+   *
+   * - If [dismissedSessionId] does not match [current], returns [current] unchanged so
+   *   dismissing an unrelated alarm never interferes with the lock.
+   * - If more follow-up alarms remain, returns the updated session in [AntiOversleepPhase.WAITING_NEXT]
+   *   scheduled for `nowMillis + intervalMinutes * 60_000L`.
+   * - If the final follow-up alarm was dismissed, returns null to clear the lock.
+   */
+  fun onAlarmDismissed(
+    current: AntiOversleepSession?,
+    dismissedSessionId: Long,
+    dismissedStep: Int,
+    nowMillis: Long,
+  ): AntiOversleepSession? {
+    if (current == null) return null
+    if (current.sessionId != dismissedSessionId) return current
+
+    if (dismissedStep >= current.totalRepeats) {
+      return null
+    }
+
+    val nextStep = (dismissedStep + 1).coerceIn(1, current.totalRepeats)
+    val nextTriggerAt = nowMillis + current.intervalMinutes * MILLIS_PER_MINUTE
+    return current.copy(
+      currentStep = nextStep,
+      phase = AntiOversleepPhase.WAITING_NEXT,
+      nextTriggerAtMillis = nextTriggerAt,
+    )
+  }
+
+  /**
+   * Decides how to resume an active session after a reboot.
+   *
+   * If a follow-up trigger time was missed (e.g. device stayed powered off past the scheduled
+   * time) or an alarm was actively ringing during shutdown, it must fire immediately rather
+   * than letting the user escape the lock.
+   */
+  fun resolveBootAction(
+    current: AntiOversleepSession?,
+    nowMillis: Long,
+  ): AntiOversleepBootAction {
+    if (current == null) return AntiOversleepBootAction.None
+    return when (current.phase) {
+      AntiOversleepPhase.INITIAL_RINGING,
+      AntiOversleepPhase.FOLLOWUP_RINGING -> AntiOversleepBootAction.TriggerImmediately(current)
+
+      AntiOversleepPhase.WAITING_NEXT -> {
+        if (current.nextTriggerAtMillis > nowMillis) {
+          AntiOversleepBootAction.ScheduleFollowup(current, current.nextTriggerAtMillis)
+        } else {
+          AntiOversleepBootAction.TriggerImmediately(current)
+        }
+      }
+    }
+  }
+
+  /** Formats remaining milliseconds as MM:SS (clamped at 00:00). */
+  fun formatCountdown(remainingMillis: Long): String {
+    val totalSeconds = (remainingMillis.coerceAtLeast(0L) + 999L) / 1000L
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return "%02d:%02d".format(minutes, seconds)
+  }
+}

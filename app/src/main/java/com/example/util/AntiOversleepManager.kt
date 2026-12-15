@@ -1,0 +1,393 @@
+package com.example.util
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.example.ActiveAlarmActivity
+import com.example.MainActivity
+import com.example.R
+import com.example.alarm.AlarmScheduler
+import com.example.alarm.AlarmService
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Persists the active anti-oversleep session, manages app lock state, schedules follow-up
+ * alarms, and displays an ongoing status notification while waiting for the next ring.
+ *
+ * Unlike [AlarmService], this manager does NOT keep the accessibility service enabled during
+ * the waiting period between follow-up alarms (so banking/payment apps are not affected while
+ * no alarm is ringing).
+ */
+object AntiOversleepManager {
+
+  private const val TAG = "AntiOversleepManager"
+  private const val PREFS_NAME = "mathwake_anti_oversleep"
+  private const val NOTIFICATION_CHANNEL_ID = "mathwake_anti_oversleep_channel"
+  private const val NOTIFICATION_ID = 1002
+  private const val OVERDUE_GRACE_MS = 5_000L
+  private const val BOOT_IMMEDIATE_DELAY_MS = 3_000L
+
+  private const val KEY_ACTIVE = "active"
+  private const val KEY_SESSION_ID = "session_id"
+  private const val KEY_SOURCE_ALARM_ID = "source_alarm_id"
+  private const val KEY_LABEL = "label"
+  private const val KEY_DIFFICULTY = "difficulty"
+  private const val KEY_REQUIRED_COUNT = "required_count"
+  private const val KEY_USE_DEVICE_VOLUME = "use_device_volume"
+  private const val KEY_VOLUME_PERCENT = "volume_percent"
+  private const val KEY_VIBRATE = "vibrate"
+  private const val KEY_QR_REQUIRED = "qr_required"
+  private const val KEY_INTERVAL_MINUTES = "interval_minutes"
+  private const val KEY_TOTAL_REPEATS = "total_repeats"
+  private const val KEY_CURRENT_STEP = "current_step"
+  private const val KEY_PHASE = "phase"
+  private const val KEY_NEXT_TRIGGER_AT = "next_trigger_at"
+  private const val KEY_STARTED_AT = "started_at"
+
+  @Synchronized
+  fun getActiveSession(context: Context): AntiOversleepSession? {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (!prefs.getBoolean(KEY_ACTIVE, false)) return null
+
+    val sessionId = prefs.getLong(KEY_SESSION_ID, 0L)
+    if (sessionId <= 0L) return null
+
+    val phaseName = prefs.getString(KEY_PHASE, AntiOversleepPhase.INITIAL_RINGING.name)
+    val phase = try {
+      AntiOversleepPhase.valueOf(phaseName ?: AntiOversleepPhase.INITIAL_RINGING.name)
+    } catch (_: IllegalArgumentException) {
+      AntiOversleepPhase.INITIAL_RINGING
+    }
+
+    return AntiOversleepSession(
+      sessionId = sessionId,
+      sourceAlarmId = prefs.getLong(KEY_SOURCE_ALARM_ID, -1L),
+      label = prefs.getString(KEY_LABEL, "アラーム") ?: "アラーム",
+      difficulty = prefs.getString(KEY_DIFFICULTY, "MEDIUM") ?: "MEDIUM",
+      requiredCorrectCount = prefs.getInt(KEY_REQUIRED_COUNT, 3).coerceAtLeast(1),
+      useDeviceVolume = prefs.getBoolean(KEY_USE_DEVICE_VOLUME, false),
+      volumePercent = prefs.getInt(KEY_VOLUME_PERCENT, 85).coerceIn(0, 100),
+      vibrate = prefs.getBoolean(KEY_VIBRATE, true),
+      qrRequired = prefs.getBoolean(KEY_QR_REQUIRED, false),
+      intervalMinutes = AntiOversleepStateMachine.clampIntervalMinutes(
+        prefs.getInt(KEY_INTERVAL_MINUTES, AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES)
+      ),
+      totalRepeats = AntiOversleepStateMachine.clampRepeatCount(
+        prefs.getInt(KEY_TOTAL_REPEATS, AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT)
+      ),
+      currentStep = prefs.getInt(KEY_CURRENT_STEP, 0).coerceAtLeast(0),
+      phase = phase,
+      nextTriggerAtMillis = prefs.getLong(KEY_NEXT_TRIGGER_AT, 0L),
+      startedAtMillis = prefs.getLong(KEY_STARTED_AT, 0L),
+    )
+  }
+
+  fun isLocked(context: Context): Boolean = getActiveSession(context) != null
+
+  /**
+   * Starts a new locked session when an alarm with anti-oversleep enabled fires for the first
+   * time. Returns the created session, or null if another session is already active.
+   */
+  @Synchronized
+  fun startFromInitialTrigger(
+    context: Context,
+    sourceAlarmId: Long,
+    label: String,
+    difficulty: String,
+    requiredCorrectCount: Int,
+    useDeviceVolume: Boolean,
+    volumePercent: Int,
+    vibrate: Boolean,
+    qrRequired: Boolean,
+    intervalMinutes: Int,
+    repeatCount: Int,
+  ): AntiOversleepSession? {
+    val existing = getActiveSession(context)
+    val now = System.currentTimeMillis()
+    val created = AntiOversleepStateMachine.startInitialSession(
+      existing = existing,
+      sessionId = now.coerceAtLeast(1L),
+      sourceAlarmId = sourceAlarmId,
+      label = label,
+      difficulty = difficulty,
+      requiredCorrectCount = requiredCorrectCount,
+      useDeviceVolume = useDeviceVolume,
+      volumePercent = volumePercent,
+      vibrate = vibrate,
+      qrRequired = qrRequired,
+      intervalMinutes = intervalMinutes,
+      repeatCount = repeatCount,
+      nowMillis = now,
+    ) ?: return null
+
+    persistSession(context, created)
+    cancelWaitingNotification(context)
+    return created
+  }
+
+  /**
+   * Transitions the session to [AntiOversleepPhase.FOLLOWUP_RINGING] when a follow-up triggers.
+   */
+  @Synchronized
+  fun markFollowupRinging(
+    context: Context,
+    sessionId: Long,
+    step: Int,
+  ): AntiOversleepSession? {
+    val current = getActiveSession(context)
+    val updated = AntiOversleepStateMachine.onFollowupTriggered(current, sessionId, step)
+      ?: return null
+    persistSession(context, updated)
+    cancelWaitingNotification(context)
+    return updated
+  }
+
+  /**
+   * Handles dismissal of an alarm belonging to an anti-oversleep session.
+   *
+   * Schedules the next follow-up if repetitions remain, or unlocks the app if the final
+   * follow-up alarm was just dismissed.
+   */
+  @Synchronized
+  fun handleAlarmDismissed(
+    context: Context,
+    sessionId: Long,
+    dismissedStep: Int,
+  ): AntiOversleepSession? {
+    val current = getActiveSession(context) ?: return null
+    if (current.sessionId != sessionId) return current
+
+    val next = AntiOversleepStateMachine.onAlarmDismissed(
+      current = current,
+      dismissedSessionId = sessionId,
+      dismissedStep = dismissedStep,
+      nowMillis = System.currentTimeMillis(),
+    )
+
+    if (next == null) {
+      clearSession(context)
+      AlarmScheduler.cancelAntiOversleepFollowup(context)
+      cancelWaitingNotification(context)
+      return null
+    }
+
+    persistSession(context, next)
+    AlarmScheduler.scheduleAntiOversleepFollowup(context, next)
+    showWaitingNotification(context, next)
+    return next
+  }
+
+  /**
+   * Restores pending follow-up scheduling after a device reboot.
+   */
+  @Synchronized
+  fun recoverAfterBoot(context: Context) {
+    val session = getActiveSession(context) ?: return
+    val now = System.currentTimeMillis()
+    when (val action = AntiOversleepStateMachine.resolveBootAction(session, now)) {
+      AntiOversleepBootAction.None -> Unit
+      is AntiOversleepBootAction.ScheduleFollowup -> {
+        AlarmScheduler.scheduleAntiOversleepFollowup(context, action.session, action.triggerAtMillis)
+        showWaitingNotification(context, action.session)
+      }
+      is AntiOversleepBootAction.TriggerImmediately -> {
+        // Schedule a few seconds out so the system finishes boot dispatch cleanly.
+        val triggerStep = if (action.session.currentStep <= 0) 0 else action.session.currentStep
+        val target = action.session.copy(currentStep = triggerStep)
+        AlarmScheduler.scheduleAntiOversleepFollowup(
+          context = context,
+          session = target,
+          triggerAtMillis = now + BOOT_IMMEDIATE_DELAY_MS,
+        )
+        showWaitingNotification(context, action.session)
+      }
+    }
+  }
+
+  /**
+   * Safety net called from the lock screen: if the scheduled follow-up time has already passed
+   * (e.g. delayed by aggressive OEM battery restrictions) and no alarm is ringing, fire it now
+   * so the user is never trapped in an unrecoverable lock state.
+   */
+  @Synchronized
+  fun ensureOverdueFollowupTriggered(context: Context) {
+    val session = getActiveSession(context) ?: return
+    if (AlarmService.isAlarmActive) return
+
+    val now = System.currentTimeMillis()
+    if (session.phase == AntiOversleepPhase.WAITING_NEXT &&
+      session.nextTriggerAtMillis > 0L &&
+      now >= session.nextTriggerAtMillis + OVERDUE_GRACE_MS
+    ) {
+      val ringing = markFollowupRinging(context, session.sessionId, session.currentStep) ?: session
+      launchRingingAlarm(context, ringing)
+    }
+  }
+
+  /**
+   * Brings the ringing alarm screen back (or restarts AlarmService if it was killed while
+   * ringing) when the user opens the app during an active ring phase.
+   */
+  @Synchronized
+  fun resumeRingingAlarm(context: Context) {
+    val session = getActiveSession(context) ?: return
+    if (session.phase == AntiOversleepPhase.INITIAL_RINGING ||
+      session.phase == AntiOversleepPhase.FOLLOWUP_RINGING
+    ) {
+      launchRingingAlarm(context, session)
+    }
+  }
+
+  private fun launchRingingAlarm(context: Context, session: AntiOversleepSession) {
+    val appContext = context.applicationContext
+    if (!AlarmService.isAlarmActive) {
+      val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
+        action = AlarmService.ACTION_START_ALARM
+        putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)
+        putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, session.label)
+        putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)
+        putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
+        putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
+        putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
+        putExtra(AlarmScheduler.EXTRA_VIBRATE, session.vibrate)
+        putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, session.sessionId)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, session.currentStep)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, session.totalRepeats)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, session.intervalMinutes)
+      }
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          appContext.startForegroundService(serviceIntent)
+        } else {
+          appContext.startService(serviceIntent)
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not start AlarmService for anti-oversleep recovery", e)
+      }
+    }
+
+    val activityIntent = Intent(appContext, ActiveAlarmActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+        Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, session.label)
+      putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)
+      putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
+      putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
+      putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, session.sessionId)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, session.currentStep)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, session.totalRepeats)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, session.intervalMinutes)
+    }
+    try {
+      appContext.startActivity(activityIntent)
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not launch ActiveAlarmActivity for anti-oversleep recovery", e)
+    }
+  }
+
+  private fun persistSession(context: Context, session: AntiOversleepSession) {
+    context.applicationContext
+      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_ACTIVE, true)
+      .putLong(KEY_SESSION_ID, session.sessionId)
+      .putLong(KEY_SOURCE_ALARM_ID, session.sourceAlarmId)
+      .putString(KEY_LABEL, session.label)
+      .putString(KEY_DIFFICULTY, session.difficulty)
+      .putInt(KEY_REQUIRED_COUNT, session.requiredCorrectCount)
+      .putBoolean(KEY_USE_DEVICE_VOLUME, session.useDeviceVolume)
+      .putInt(KEY_VOLUME_PERCENT, session.volumePercent)
+      .putBoolean(KEY_VIBRATE, session.vibrate)
+      .putBoolean(KEY_QR_REQUIRED, session.qrRequired)
+      .putInt(KEY_INTERVAL_MINUTES, session.intervalMinutes)
+      .putInt(KEY_TOTAL_REPEATS, session.totalRepeats)
+      .putInt(KEY_CURRENT_STEP, session.currentStep)
+      .putString(KEY_PHASE, session.phase.name)
+      .putLong(KEY_NEXT_TRIGGER_AT, session.nextTriggerAtMillis)
+      .putLong(KEY_STARTED_AT, session.startedAtMillis)
+      .commit()
+  }
+
+  private fun clearSession(context: Context) {
+    context.applicationContext
+      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .clear()
+      .commit()
+  }
+
+  private fun showWaitingNotification(context: Context, session: AntiOversleepSession) {
+    val appContext = context.applicationContext
+    val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      ?: return
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel = NotificationChannel(
+        NOTIFICATION_CHANNEL_ID,
+        "二度寝対策ロック状態",
+        NotificationManager.IMPORTANCE_LOW,
+      ).apply {
+        description = "二度寝対策の再鳴動待機中に、残り回数と次回予定時刻を表示します"
+        setSound(null, null)
+        enableVibration(false)
+      }
+      manager.createNotificationChannel(channel)
+    }
+
+    val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+    }
+    val contentIntent = PendingIntent.getActivity(
+      appContext,
+      NOTIFICATION_ID,
+      openAppIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    val timeText = if (session.nextTriggerAtMillis > 0L) {
+      SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(session.nextTriggerAtMillis))
+    } else {
+      "まもなく"
+    }
+
+    val notification = NotificationCompat.Builder(appContext, NOTIFICATION_CHANNEL_ID)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("二度寝対策ロック中（残り ${session.remainingRepeats}/${session.totalRepeats} 回）")
+      .setContentText("次回 $timeText に「${session.label}」が再鳴動します。完了まで設定変更できません。")
+      .setOngoing(true)
+      .setAutoCancel(false)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setContentIntent(contentIntent)
+      .build()
+
+    try {
+      manager.notify(NOTIFICATION_ID, notification)
+    } catch (e: SecurityException) {
+      Log.w(TAG, "Notification permission not granted for anti-oversleep status", e)
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not show anti-oversleep waiting notification", e)
+    }
+  }
+
+  private fun cancelWaitingNotification(context: Context) {
+    val manager = context.applicationContext
+      .getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      ?: return
+    try {
+      manager.cancel(NOTIFICATION_ID)
+    } catch (_: Exception) {
+    }
+  }
+}

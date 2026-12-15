@@ -12,6 +12,7 @@ import com.example.alarm.AlarmService
 import com.example.data.AppDatabase
 import com.example.data.model.AlarmEntity
 import com.example.data.repository.AlarmRepository
+import com.example.util.AntiOversleepManager
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -55,6 +56,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun saveAlarm(alarm: AlarmEntity) {
+    if (AntiOversleepManager.isLocked(getApplication())) return
     viewModelScope.launch {
       if (alarm.id == 0L) {
         val newId = repository.insert(alarm)
@@ -74,6 +76,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun toggleAlarm(alarm: AlarmEntity, enabled: Boolean) {
+    if (AntiOversleepManager.isLocked(getApplication())) return
     viewModelScope.launch {
       val updated = alarm.copy(isEnabled = enabled)
       repository.update(updated)
@@ -86,6 +89,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun deleteAlarm(alarm: AlarmEntity) {
+    if (AntiOversleepManager.isLocked(getApplication())) return
     viewModelScope.launch {
       AlarmScheduler.cancelAlarm(getApplication(), alarm)
       repository.delete(alarm)
@@ -93,6 +97,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testAlarm(context: Context, alarm: AlarmEntity) {
+    if (AntiOversleepManager.isLocked(getApplication())) return
     // Immediate test: Start service and launch ActiveAlarmActivity
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
@@ -104,6 +109,8 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, alarm.volumePercent)
       putExtra(AlarmScheduler.EXTRA_VIBRATE, alarm.vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, alarm.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -123,11 +130,14 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, alarm.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, alarm.volumePercent)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, alarm.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
     }
     context.startActivity(activityIntent)
   }
 
   fun testLockScreenAlarm(context: Context, alarm: AlarmEntity) {
+    if (AntiOversleepManager.isLocked(getApplication())) return
     AlarmScheduler.scheduleLockScreenTest(context, alarm, 5)
   }
 }

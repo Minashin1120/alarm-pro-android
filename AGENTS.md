@@ -25,7 +25,7 @@ MathWake（二度寝防止アラーム）を開発するエージェント向け
 | Kotlin | 2.2.10 |
 | AGP | 9.1.1 |
 | Compose BOM | 2024.09.00 |
-| Room | 2.7.0（DB version 2） |
+| Room | 2.7.0（DB version 3） |
 | CameraX / ZXing | 1.5.0 / 3.5.3（QRコード解除） |
 
 > `namespace` は `com.example`、実際のパッケージ名は `com.aistudio.mathwake.qvxn` です。
@@ -118,20 +118,22 @@ app/src/main/java/com/example/
 │   ├── PowerMenuBlockerAccessibilityService.kt # 通知シェード/電源メニュー遮断
 │   └── MathWakeDeviceAdminReceiver.kt          # Device Admin / Device Owner Receiver
 ├── data/
-│   ├── AppDatabase.kt               # Room DB（version 2, MIGRATION_1_2 あり）
+│   ├── AppDatabase.kt               # Room DB（version 3, MIGRATION_1_2 / MIGRATION_2_3 あり）
 │   ├── dao/AlarmDao.kt
-│   ├── model/AlarmEntity.kt         # 曜日ビットマスク、難易度、音量設定
+│   ├── model/AlarmEntity.kt         # 曜日ビットマスク、難易度、音量設定、QR・二度寝対策
 │   └── repository/AlarmRepository.kt
 ├── math/MathProblemGenerator.kt     # 難易度別の問題生成（純粋ロジック）
 ├── ui/
 │   ├── components/QrScannerView.kt  # CameraX + ZXing のインアプリQRスキャナ
-│   ├── screens/                     # AlarmList / AddEdit / Practice / LockdownSetup / QrCodeSetup
+│   ├── screens/                     # AlarmList / AddEdit / Practice / LockdownSetup / QrCodeSetup / AntiOversleepLock
 │   ├── theme/                       # 色・タイポグラフィ
 │   └── viewmodel/AlarmViewModel.kt  # CRUD、アラーム登録、テスト鳴動
 └── util/
     ├── PermissionManager.kt         # 権限状態の集約と設定画面遷移
     ├── AccessibilityController.kt   # ユーザー補助を鳴動中だけ有効化/無効化
     ├── AccessibilityServiceList.kt  # ENABLED_ACCESSIBILITY_SERVICES の純粋ロジック
+    ├── AntiOversleepState.kt        # 二度寝対策セッションの状態遷移（純粋ロジック）
+    ├── AntiOversleepManager.kt      # 二度寝対策の永続化・再鳴動・アプリロック制御
     ├── QrUnlockPayload.kt           # QRペイロードの生成・検証（純粋ロジック）
     ├── QrUnlockManager.kt           # 端末内トークンの保存
     └── QrCode*.kt                   # QR生成・デコード・印刷/共有
@@ -238,6 +240,17 @@ AlarmScheduler.scheduleAlarm()
 - **QR画像のスクリーンショット**: QRセットアップ画面は `FLAG_SECURE` でスクリーンショット／
   画面録画を禁止している。ただし別端末での撮影までは防げないため、「スクショ保存は完全に
   防げる」とUIや文書に書かない。
+
+### 二度寝対策（再鳴動＋アプリ完全ロック）
+
+アラームを停止したあとに再び寝てしまうのを防ぐための機能。
+
+- `AlarmEntity` に `antiOversleepEnabled` / `antiOversleepIntervalMinutes`（1〜60分、既定5分） / `antiOversleepRepeatCount`（1〜10回、既定3回）を保持する（DB version 3, `MIGRATION_2_3`）。
+- 初回アラームが `AlarmReceiver` で発火した時点で `AntiOversleepManager` がセッションを SharedPreferences（`mathwake_anti_oversleep`）に永続化し、アプリを完全ロックする。
+- 初回および各フォローアップを停止（`ActiveAlarmActivity.dismissAlarmAndExit()`）すると、停止時刻から指定分数後に**初回と同一設定（難易度・連続正解数・QR・音量・バイブ）**で再鳴動を予約し、指定回数すべてを停止するまでロックを維持する。
+- ロック中は `MainActivity` が `AntiOversleepLockScreen`（解除ボタンなし）のみを表示し、`AlarmViewModel` 側でも編集・削除・ON/OFF変更を拒否する。
+- 待機中に `AlarmService.isAlarmActive` は true にしない（Accessibility サービスを常時オンにしない制約を維持）。再起動時は `BootReceiver` が `AntiOversleepManager.recoverAfterBoot()` で待機中の再鳴動や未処理の鳴動を復元する。
+- テスト鳴動（即時テスト／ロック画面テスト）では二度寝対策ロックを発動しない。
 
 ### 権限状態
 

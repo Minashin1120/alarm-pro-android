@@ -25,11 +25,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeOff
@@ -85,6 +88,7 @@ import com.example.ui.theme.Slate700
 import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
+import com.example.util.AntiOversleepStateMachine
 import com.example.util.CameraPermission
 import com.example.util.QrUnlockManager
 
@@ -105,6 +109,25 @@ fun AddEditAlarmDialog(
   var volumePercent by remember { mutableFloatStateOf(initialAlarm?.volumePercent?.toFloat() ?: 85f) }
   var vibrate by remember { mutableStateOf(initialAlarm?.vibrate ?: true) }
   var qrRequired by remember { mutableStateOf(initialAlarm?.qrRequired ?: false) }
+  var antiOversleepEnabled by remember {
+    mutableStateOf(initialAlarm?.antiOversleepEnabled ?: false)
+  }
+  var antiOversleepIntervalMinutes by remember {
+    mutableIntStateOf(
+      AntiOversleepStateMachine.clampIntervalMinutes(
+        initialAlarm?.antiOversleepIntervalMinutes
+          ?: AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES
+      )
+    )
+  }
+  var antiOversleepRepeatCount by remember {
+    mutableIntStateOf(
+      AntiOversleepStateMachine.clampRepeatCount(
+        initialAlarm?.antiOversleepRepeatCount
+          ?: AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
+      )
+    )
+  }
 
   val context = LocalContext.current
   val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -534,6 +557,247 @@ fun AddEditAlarmDialog(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        // 5.5. Anti-oversleep repeated follow-up & full app lock
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          colors = CardDefaults.cardColors(containerColor = Slate950),
+          shape = RoundedCornerShape(16.dp),
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (antiOversleepEnabled) OrangeAccent.copy(alpha = 0.65f) else Slate800
+          )
+        ) {
+          Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Replay,
+                  contentDescription = null,
+                  tint = OrangeAccent,
+                  modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                  Text(
+                    text = "二度寝対策（再鳴動＋ロック）",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Slate100
+                  )
+                  Text(
+                    text = if (antiOversleepEnabled) {
+                      "停止の${antiOversleepIntervalMinutes}分後に同じ設定で再鳴動 × ${antiOversleepRepeatCount}回"
+                    } else {
+                      "オフ（初回のアラーム停止で終了）"
+                    },
+                    fontSize = 11.sp,
+                    color = if (antiOversleepEnabled) OrangeAccent else Slate400
+                  )
+                }
+              }
+              Switch(
+                checked = antiOversleepEnabled,
+                onCheckedChange = { antiOversleepEnabled = it },
+                modifier = Modifier.testTag("anti_oversleep_switch"),
+                colors = SwitchDefaults.colors(
+                  checkedThumbColor = OrangeAccent,
+                  checkedTrackColor = Slate800
+                )
+              )
+            }
+
+            AnimatedVisibility(visible = antiOversleepEnabled) {
+              Column(modifier = Modifier.padding(top = 12.dp)) {
+                // Follow-up interval (minutes)
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Text(
+                    text = "再鳴動までの時間",
+                    fontSize = 12.sp,
+                    color = Slate200
+                  )
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = {
+                        antiOversleepIntervalMinutes = AntiOversleepStateMachine
+                          .clampIntervalMinutes(antiOversleepIntervalMinutes - 1)
+                      },
+                      modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Slate800)
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.Remove,
+                        contentDescription = "間隔を減らす",
+                        tint = Slate200,
+                        modifier = Modifier.size(16.dp)
+                      )
+                    }
+                    Text(
+                      text = "${antiOversleepIntervalMinutes}分後",
+                      fontSize = 15.sp,
+                      fontWeight = FontWeight.Bold,
+                      color = OrangeAccent,
+                      modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    IconButton(
+                      onClick = {
+                        antiOversleepIntervalMinutes = AntiOversleepStateMachine
+                          .clampIntervalMinutes(antiOversleepIntervalMinutes + 1)
+                      },
+                      modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Slate800)
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "間隔を増やす",
+                        tint = Slate200,
+                        modifier = Modifier.size(16.dp)
+                      )
+                    }
+                  }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  listOf(3, 5, 10, 15, 30).forEach { mins ->
+                    val isSelected = antiOversleepIntervalMinutes == mins
+                    Box(
+                      modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) OrangeAccent else Slate800)
+                        .clickable { antiOversleepIntervalMinutes = mins }
+                        .padding(vertical = 6.dp),
+                      contentAlignment = Alignment.Center
+                    ) {
+                      Text(
+                        text = "${mins}分",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isSelected) Color.White else Slate200
+                      )
+                    }
+                  }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Repeat count
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Text(
+                    text = "再鳴動の繰り返し回数",
+                    fontSize = 12.sp,
+                    color = Slate200
+                  )
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = {
+                        antiOversleepRepeatCount = AntiOversleepStateMachine
+                          .clampRepeatCount(antiOversleepRepeatCount - 1)
+                      },
+                      modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Slate800)
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.Remove,
+                        contentDescription = "回数を減らす",
+                        tint = Slate200,
+                        modifier = Modifier.size(16.dp)
+                      )
+                    }
+                    Text(
+                      text = "${antiOversleepRepeatCount}回",
+                      fontSize = 15.sp,
+                      fontWeight = FontWeight.Bold,
+                      color = OrangeAccent,
+                      modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    IconButton(
+                      onClick = {
+                        antiOversleepRepeatCount = AntiOversleepStateMachine
+                          .clampRepeatCount(antiOversleepRepeatCount + 1)
+                      },
+                      modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Slate800)
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "回数を増やす",
+                        tint = Slate200,
+                        modifier = Modifier.size(16.dp)
+                      )
+                    }
+                  }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  listOf(1, 2, 3, 5).forEach { count ->
+                    val isSelected = antiOversleepRepeatCount == count
+                    Box(
+                      modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) OrangeAccent else Slate800)
+                        .clickable { antiOversleepRepeatCount = count }
+                        .padding(vertical = 6.dp),
+                      contentAlignment = Alignment.Center
+                    ) {
+                      Text(
+                        text = "${count}回",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isSelected) Color.White else Slate200
+                      )
+                    }
+                  }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                  text = "※初回アラームが鳴ったあと、アプリを完全ロックします。停止してから${antiOversleepIntervalMinutes}分ごとに同じ設定（計算・QR・音量）で再鳴動し、最後の${antiOversleepRepeatCount}回目を停止するまで設定変更・削除・OFF切替はできません。",
+                  fontSize = 11.sp,
+                  color = Slate400,
+                  lineHeight = 15.sp
+                )
+              }
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
         // 6. Volume Configuration Card (with Device Volume Respect toggle)
         Card(
           modifier = Modifier.fillMaxWidth(),
@@ -715,7 +979,10 @@ fun AddEditAlarmDialog(
                 useDeviceVolume = useDeviceVolume,
                 volumePercent = volumePercent.toInt(),
                 vibrate = vibrate,
-                qrRequired = qrRequired
+                qrRequired = qrRequired,
+                antiOversleepEnabled = antiOversleepEnabled,
+                antiOversleepIntervalMinutes = antiOversleepIntervalMinutes,
+                antiOversleepRepeatCount = antiOversleepRepeatCount
               )
               onSave(alarm)
             },

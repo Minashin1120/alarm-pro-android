@@ -4,6 +4,9 @@ import com.example.alarm.AlarmScheduler
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
 import com.example.util.AccessibilityServiceList
+import com.example.util.AntiOversleepBootAction
+import com.example.util.AntiOversleepPhase
+import com.example.util.AntiOversleepStateMachine
 import com.example.util.QrUnlockPayload
 import com.example.util.decodeLuminance
 import com.example.util.extractLuminance
@@ -272,6 +275,177 @@ class MathWakeUnitTest {
     assertEquals(emptyList<String>(), AccessibilityServiceList.parse(""))
     assertEquals(ours, AccessibilityServiceList.add(null, ours))
     assertEquals("", AccessibilityServiceList.remove(ours, ours))
+  }
+
+  @Test
+  fun testAlarmEntity_antiOversleepDefaults() {
+    val alarm = AlarmEntity(hour = 7, minute = 0)
+    assertFalse(alarm.antiOversleepEnabled)
+    assertEquals(5, alarm.antiOversleepIntervalMinutes)
+    assertEquals(3, alarm.antiOversleepRepeatCount)
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_clampsBounds() {
+    assertEquals(1, AntiOversleepStateMachine.clampIntervalMinutes(0))
+    assertEquals(1, AntiOversleepStateMachine.clampIntervalMinutes(-5))
+    assertEquals(60, AntiOversleepStateMachine.clampIntervalMinutes(120))
+    assertEquals(15, AntiOversleepStateMachine.clampIntervalMinutes(15))
+
+    assertEquals(1, AntiOversleepStateMachine.clampRepeatCount(0))
+    assertEquals(10, AntiOversleepStateMachine.clampRepeatCount(99))
+    assertEquals(4, AntiOversleepStateMachine.clampRepeatCount(4))
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_fullLifecycleLocksUntilFinalDismissal() {
+    val startMillis = 1_000_000L
+    val initial = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 42L,
+      sourceAlarmId = 7L,
+      label = "朝の起床",
+      difficulty = "HARD",
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = startMillis,
+    )
+    assertNotNull(initial)
+    assertEquals(AntiOversleepPhase.INITIAL_RINGING, initial!!.phase)
+    assertEquals(0, initial.currentStep)
+    assertEquals(0, initial.completedRepeats)
+    assertEquals(2, initial.remainingRepeats)
+
+    // Dismissing initial alarm schedules follow-up #1 at dismissTime + 5 minutes.
+    val dismissInitialAt = startMillis + 90_000L
+    val wait1 = AntiOversleepStateMachine.onAlarmDismissed(initial, 42L, 0, dismissInitialAt)
+    assertNotNull(wait1)
+    assertEquals(AntiOversleepPhase.WAITING_NEXT, wait1!!.phase)
+    assertEquals(1, wait1.currentStep)
+    assertEquals(0, wait1.completedRepeats)
+    assertEquals(2, wait1.remainingRepeats)
+    assertEquals(dismissInitialAt + 5 * 60_000L, wait1.nextTriggerAtMillis)
+
+    // Follow-up #1 rings with identical alarm settings preserved.
+    val ring1 = AntiOversleepStateMachine.onFollowupTriggered(wait1, 42L, 1)
+    assertNotNull(ring1)
+    assertEquals(AntiOversleepPhase.FOLLOWUP_RINGING, ring1!!.phase)
+    assertEquals("HARD", ring1.difficulty)
+    assertEquals(3, ring1.requiredCorrectCount)
+    assertTrue(ring1.qrRequired)
+    assertEquals(90, ring1.volumePercent)
+
+    // Dismissing follow-up #1 schedules follow-up #2 (final).
+    val dismiss1At = dismissInitialAt + 6 * 60_000L
+    val wait2 = AntiOversleepStateMachine.onAlarmDismissed(ring1, 42L, 1, dismiss1At)
+    assertNotNull(wait2)
+    assertEquals(AntiOversleepPhase.WAITING_NEXT, wait2!!.phase)
+    assertEquals(2, wait2.currentStep)
+    assertEquals(1, wait2.completedRepeats)
+    assertEquals(1, wait2.remainingRepeats)
+    assertEquals(dismiss1At + 5 * 60_000L, wait2.nextTriggerAtMillis)
+
+    // Follow-up #2 rings and dismissing it unlocks the app (returns null).
+    val ring2 = AntiOversleepStateMachine.onFollowupTriggered(wait2, 42L, 2)
+    assertNotNull(ring2)
+    assertEquals(AntiOversleepPhase.FOLLOWUP_RINGING, ring2!!.phase)
+    assertEquals(1, ring2.remainingRepeats)
+
+    val finished = AntiOversleepStateMachine.onAlarmDismissed(ring2, 42L, 2, dismiss1At + 7 * 60_000L)
+    assertNull(finished)
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_ignoresUnrelatedAlarmAndPreservesActiveLock() {
+    val active = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 100L,
+      sourceAlarmId = 1L,
+      label = "起床",
+      difficulty = "MEDIUM",
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      intervalMinutes = 10,
+      repeatCount = 3,
+      nowMillis = 50_000L,
+    )!!
+
+    // A second anti-oversleep alarm cannot overwrite an active locked session.
+    val overlapping = AntiOversleepStateMachine.startInitialSession(
+      existing = active,
+      sessionId = 200L,
+      sourceAlarmId = 2L,
+      label = "別アラーム",
+      difficulty = "EASY",
+      requiredCorrectCount = 1,
+      useDeviceVolume = true,
+      volumePercent = 50,
+      vibrate = false,
+      qrRequired = false,
+      intervalMinutes = 1,
+      repeatCount = 1,
+      nowMillis = 60_000L,
+    )
+    assertNull(overlapping)
+
+    // Dismissing an unrelated alarm leaves the locked session untouched.
+    val afterUnrelatedDismiss = AntiOversleepStateMachine.onAlarmDismissed(active, 999L, 3, 70_000L)
+    assertEquals(active, afterUnrelatedDismiss)
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_bootRecoveryHandlesFutureOverdueAndRinging() {
+    val initial = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 55L,
+      sourceAlarmId = 3L,
+      label = "起床",
+      difficulty = "MEDIUM",
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 10_000L,
+    )!!
+
+    // Rebooted while initial alarm was ringing -> trigger immediately.
+    val ringingAction = AntiOversleepStateMachine.resolveBootAction(initial, 15_000L)
+    assertTrue(ringingAction is AntiOversleepBootAction.TriggerImmediately)
+
+    // Rebooted while waiting and scheduled time is still in the future -> reschedule.
+    val waiting = AntiOversleepStateMachine.onAlarmDismissed(initial, 55L, 0, 20_000L)!!
+    val futureAction = AntiOversleepStateMachine.resolveBootAction(waiting, 20_000L + 60_000L)
+    assertTrue(futureAction is AntiOversleepBootAction.ScheduleFollowup)
+    assertEquals(
+      waiting.nextTriggerAtMillis,
+      (futureAction as AntiOversleepBootAction.ScheduleFollowup).triggerAtMillis,
+    )
+
+    // Rebooted after scheduled follow-up time already passed -> trigger immediately.
+    val overdueAction = AntiOversleepStateMachine.resolveBootAction(waiting, waiting.nextTriggerAtMillis + 1_000L)
+    assertTrue(overdueAction is AntiOversleepBootAction.TriggerImmediately)
+
+    assertEquals(AntiOversleepBootAction.None, AntiOversleepStateMachine.resolveBootAction(null, 100L))
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_formatCountdown() {
+    assertEquals("00:00", AntiOversleepStateMachine.formatCountdown(0L))
+    assertEquals("00:00", AntiOversleepStateMachine.formatCountdown(-1000L))
+    assertEquals("00:01", AntiOversleepStateMachine.formatCountdown(1L))
+    assertEquals("01:00", AntiOversleepStateMachine.formatCountdown(60_000L))
+    assertEquals("05:00", AntiOversleepStateMachine.formatCountdown(300_000L))
   }
 }
 

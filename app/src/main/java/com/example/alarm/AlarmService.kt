@@ -88,6 +88,10 @@ class AlarmService : Service() {
   private var cachedUseDeviceVolume: Boolean = false
   private var cachedVolumePercent: Int = 85
   private var cachedQrRequired: Boolean = false
+  private var cachedAntiOversleepSessionId: Long = 0L
+  private var cachedAntiOversleepStep: Int = -1
+  private var cachedAntiOversleepTotal: Int = 0
+  private var cachedAntiOversleepIntervalMinutes: Int = 0
   private var systemAudioStateSaved: Boolean = false
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -120,6 +124,14 @@ class AlarmService : Service() {
     cachedUseDeviceVolume = intent?.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false) ?: false
     cachedVolumePercent = intent?.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85) ?: 85
     cachedQrRequired = intent?.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false) ?: false
+    cachedAntiOversleepSessionId =
+      intent?.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L) ?: 0L
+    cachedAntiOversleepStep =
+      intent?.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1) ?: -1
+    cachedAntiOversleepTotal =
+      intent?.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0) ?: 0
+    cachedAntiOversleepIntervalMinutes =
+      intent?.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, 0) ?: 0
     val shouldVibrate = intent?.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true) ?: true
 
     currentAlarmId = alarmId
@@ -138,7 +150,11 @@ class AlarmService : Service() {
       cachedRequiredCount,
       cachedUseDeviceVolume,
       cachedVolumePercent,
-      cachedQrRequired
+      cachedQrRequired,
+      cachedAntiOversleepSessionId,
+      cachedAntiOversleepStep,
+      cachedAntiOversleepTotal,
+      cachedAntiOversleepIntervalMinutes
     )
     startForeground(NOTIFICATION_ID, notification)
 
@@ -194,6 +210,13 @@ class AlarmService : Service() {
         putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, cachedUseDeviceVolume)
         putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, cachedVolumePercent)
         putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, cachedQrRequired)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, cachedAntiOversleepSessionId)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, cachedAntiOversleepStep)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, cachedAntiOversleepTotal)
+        putExtra(
+          AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES,
+          cachedAntiOversleepIntervalMinutes
+        )
       }
       startActivity(intent)
     } catch (e: Exception) {
@@ -208,7 +231,11 @@ class AlarmService : Service() {
     requiredCount: Int,
     useDeviceVolume: Boolean,
     volumePercent: Int,
-    qrRequired: Boolean
+    qrRequired: Boolean,
+    antiOversleepSessionId: Long,
+    antiOversleepStep: Int,
+    antiOversleepTotal: Int,
+    antiOversleepIntervalMinutes: Int
   ): Notification {
     val fullScreenIntent = Intent(this, ActiveAlarmActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -221,6 +248,10 @@ class AlarmService : Service() {
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, volumePercent)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, qrRequired)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, antiOversleepSessionId)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, antiOversleepStep)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, antiOversleepTotal)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, antiOversleepIntervalMinutes)
     }
 
     val pendingIntent = PendingIntent.getActivity(
@@ -230,9 +261,15 @@ class AlarmService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
+    val title = if (antiOversleepSessionId > 0L && antiOversleepStep > 0 && antiOversleepTotal > 0) {
+      "【MathWake】二度寝対策アラーム鳴動中（$antiOversleepStep/${antiOversleepTotal}回目）！"
+    } else {
+      "【MathWake】アラーム鳴動中！"
+    }
+
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("【MathWake】アラーム鳴動中！")
+      .setContentTitle(title)
       .setContentText(
         if (qrRequired) {
           "計算問題を解き、印刷したQRコードをスキャンして停止してください"

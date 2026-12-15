@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.dao.AlarmDao
 import com.example.data.model.AlarmEntity
 
-@Database(entities = [AlarmEntity::class], version = 2, exportSchema = false)
+@Database(entities = [AlarmEntity::class], version = 3, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
   abstract fun alarmDao(): AlarmDao
 
@@ -25,6 +25,23 @@ abstract class AppDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * v3 adds anti-oversleep follow-up settings (enabled flag, interval in minutes, repeat count).
+     */
+    private val MIGRATION_2_3 = object : Migration(2, 3) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          "ALTER TABLE alarms ADD COLUMN antiOversleepEnabled INTEGER NOT NULL DEFAULT 0"
+        )
+        db.execSQL(
+          "ALTER TABLE alarms ADD COLUMN antiOversleepIntervalMinutes INTEGER NOT NULL DEFAULT 5"
+        )
+        db.execSQL(
+          "ALTER TABLE alarms ADD COLUMN antiOversleepRepeatCount INTEGER NOT NULL DEFAULT 3"
+        )
+      }
+    }
+
     @Volatile
     private var INSTANCE: AppDatabase? = null
 
@@ -35,7 +52,7 @@ abstract class AppDatabase : RoomDatabase() {
           AppDatabase::class.java,
           "mathwake_database"
         )
-          .addMigrations(MIGRATION_1_2)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
           .build()
         INSTANCE = instance
         instance

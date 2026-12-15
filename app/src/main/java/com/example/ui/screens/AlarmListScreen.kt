@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeUp
@@ -506,6 +507,16 @@ fun AlarmListScreen(
             color = Slate400
           )
 
+          if (alarm.antiOversleepEnabled) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+              text = "※テスト鳴動では二度寝対策の再鳴動・アプリ完全ロックは発動しません",
+              fontSize = 11.sp,
+              color = OrangeAccent,
+              textAlign = TextAlign.Center
+            )
+          }
+
           Spacer(modifier = Modifier.height(18.dp))
 
           // Option 1: Lock Screen Test (5s delay)
@@ -675,6 +686,15 @@ fun AlarmCard(
             text = "印刷QRスキャン必須",
             icon = Icons.Default.QrCode2,
             color = SkyInfo
+          )
+        }
+
+        // Anti-oversleep repeated follow-up badge
+        if (alarm.antiOversleepEnabled) {
+          BadgeChip(
+            text = "二度寝対策: ${alarm.antiOversleepIntervalMinutes}分後 × ${alarm.antiOversleepRepeatCount}回",
+            icon = Icons.Default.Replay,
+            color = OrangeAccent
           )
         }
 

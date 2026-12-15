@@ -76,6 +76,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,6 +115,7 @@ import com.example.ui.theme.Slate700
 import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
+import com.example.util.AntiOversleepManager
 import com.example.util.QrUnlockManager
 import com.example.util.QrUnlockPayload
 import kotlinx.coroutines.delay
@@ -121,11 +123,27 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private data class ActiveAlarmParams(
+  val label: String,
+  val baseDifficulty: String,
+  val requiredCount: Int,
+  val useDeviceVolume: Boolean,
+  val volumePercent: Int,
+  val qrRequired: Boolean,
+  val antiOversleepSessionId: Long,
+  val antiOversleepStep: Int,
+  val antiOversleepTotal: Int,
+  val antiOversleepIntervalMinutes: Int,
+  val launchNonce: Long,
+)
+
 class ActiveAlarmActivity : ComponentActivity() {
 
   private var useDeviceVolume: Boolean = false
   private var statusBarBlockerView: View? = null
   private var focusWatchdogJob: Job? = null
+  private var hasDismissed: Boolean = false
+  private var alarmParams by mutableStateOf<ActiveAlarmParams?>(null)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -134,12 +152,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     configureScreenLockdown()
     setupStatusBarBlocker()
 
-    val label = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム"
-    val baseDifficulty = intent.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY) ?: MathProblemGenerator.DIFF_MEDIUM
-    val requiredCount = intent.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3).coerceAtLeast(1)
-    useDeviceVolume = intent.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false)
-    val volumePercent = intent.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85)
-    val qrRequired = intent.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false)
+    applyIntentParams(intent)
 
     setContent {
       MyApplicationTheme {
@@ -148,19 +161,72 @@ class ActiveAlarmActivity : ComponentActivity() {
           // Strictly disabled: user cannot dismiss without completing the math streak!
         }
 
-        ActiveAlarmScreen(
-          label = label,
-          initialDifficulty = baseDifficulty,
-          requiredCount = requiredCount,
-          useDeviceVolume = useDeviceVolume,
-          volumePercent = volumePercent,
-          qrRequired = qrRequired,
-          onDismissAlarm = {
-            dismissAlarmAndExit()
-          }
-        )
+        val params = alarmParams ?: return@MyApplicationTheme
+        key(params.launchNonce) {
+          ActiveAlarmScreen(
+            label = params.label,
+            initialDifficulty = params.baseDifficulty,
+            requiredCount = params.requiredCount,
+            useDeviceVolume = params.useDeviceVolume,
+            volumePercent = params.volumePercent,
+            qrRequired = params.qrRequired,
+            antiOversleepSessionId = params.antiOversleepSessionId,
+            antiOversleepStep = params.antiOversleepStep,
+            antiOversleepTotal = params.antiOversleepTotal,
+            antiOversleepIntervalMinutes = params.antiOversleepIntervalMinutes,
+            onDismissAlarm = {
+              dismissAlarmAndExit()
+            }
+          )
+        }
       }
     }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    val current = alarmParams
+    val incomingSessionId =
+      intent.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
+    val incomingStep =
+      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
+    val incomingLabel = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム"
+    // Only reset quiz progress if a genuinely different alarm / follow-up step arrived.
+    // Focus-reclaim relaunches resend the exact same extras and must not reset the user's streak.
+    val isSameTrigger = current != null &&
+      current.antiOversleepSessionId == incomingSessionId &&
+      current.antiOversleepStep == incomingStep &&
+      current.label == incomingLabel
+    if (!isSameTrigger) {
+      hasDismissed = false
+      applyIntentParams(intent)
+    }
+  }
+
+  private fun applyIntentParams(source: Intent) {
+    val params = ActiveAlarmParams(
+      label = source.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム",
+      baseDifficulty = source.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY)
+        ?: MathProblemGenerator.DIFF_MEDIUM,
+      requiredCount = source.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3).coerceAtLeast(1),
+      useDeviceVolume = source.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false),
+      volumePercent = source.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85),
+      qrRequired = source.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false),
+      antiOversleepSessionId = source.getLongExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID,
+        0L
+      ),
+      antiOversleepStep = source.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1),
+      antiOversleepTotal = source.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0),
+      antiOversleepIntervalMinutes = source.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES,
+        0
+      ),
+      launchNonce = System.nanoTime(),
+    )
+    useDeviceVolume = params.useDeviceVolume
+    alarmParams = params
   }
 
   override fun onResume() {
@@ -369,6 +435,18 @@ class ActiveAlarmActivity : ComponentActivity() {
   }
 
   private fun dismissAlarmAndExit() {
+    if (hasDismissed) return
+    hasDismissed = true
+
+    val params = alarmParams
+    if (params != null && params.antiOversleepSessionId > 0L && params.antiOversleepStep >= 0) {
+      AntiOversleepManager.handleAlarmDismissed(
+        context = this,
+        sessionId = params.antiOversleepSessionId,
+        dismissedStep = params.antiOversleepStep,
+      )
+    }
+
     clearDeviceAdminKeyguardLock()
     removeStatusBarBlocker()
 
@@ -390,6 +468,10 @@ fun ActiveAlarmScreen(
   useDeviceVolume: Boolean,
   volumePercent: Int,
   qrRequired: Boolean,
+  antiOversleepSessionId: Long = 0L,
+  antiOversleepStep: Int = -1,
+  antiOversleepTotal: Int = 0,
+  antiOversleepIntervalMinutes: Int = 0,
   onDismissAlarm: () -> Unit
 ) {
   val context = LocalContext.current
@@ -414,6 +496,10 @@ fun ActiveAlarmScreen(
   var isCameraDenied by remember { mutableStateOf(false) }
 
   val isCompleted = isMathCompleted && isQrVerified
+  val isAntiOversleepActive =
+    antiOversleepSessionId > 0L && antiOversleepStep >= 0 && antiOversleepTotal > 0
+  val isFinalAntiOversleep = isAntiOversleepActive && antiOversleepStep >= antiOversleepTotal
+  val nextFollowupStep = (antiOversleepStep + 1).coerceAtLeast(1)
 
   val cameraPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission()
@@ -515,10 +601,16 @@ fun ActiveAlarmScreen(
           )
           Spacer(modifier = Modifier.height(20.dp))
           Text(
-            text = "起床成功！",
+            text = when {
+              isFinalAntiOversleep -> "完全起床成功！"
+              isAntiOversleepActive && antiOversleepStep > 0 ->
+                "二度寝対策 $antiOversleepStep / $antiOversleepTotal 回目 クリア！"
+              else -> "起床成功！"
+            },
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Black,
-            color = Slate100
+            color = Slate100,
+            textAlign = TextAlign.Center
           )
           Spacer(modifier = Modifier.height(8.dp))
           Text(
@@ -531,6 +623,44 @@ fun ActiveAlarmScreen(
             color = Slate400,
             textAlign = TextAlign.Center
           )
+          if (isAntiOversleepActive) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+              modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                  if (isFinalAntiOversleep) EmeraldDark.copy(alpha = 0.35f)
+                  else OrangeAccent.copy(alpha = 0.16f)
+                )
+                .border(
+                  1.dp,
+                  if (isFinalAntiOversleep) EmeraldSuccess.copy(alpha = 0.6f)
+                  else OrangeAccent.copy(alpha = 0.6f),
+                  RoundedCornerShape(14.dp)
+                )
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Icon(
+                imageVector = if (isFinalAntiOversleep) Icons.Default.CheckCircle else Icons.Default.Lock,
+                contentDescription = null,
+                tint = if (isFinalAntiOversleep) EmeraldSuccess else OrangeAccent,
+                modifier = Modifier.size(20.dp)
+              )
+              Spacer(modifier = Modifier.width(10.dp))
+              Text(
+                text = if (isFinalAntiOversleep) {
+                  "二度寝対策（全 $antiOversleepTotal 回）をすべてクリアしました。停止するとアプリロックが解除されます。"
+                } else {
+                  "停止してから ${antiOversleepIntervalMinutes} 分後に二度寝対策アラーム（$nextFollowupStep/$antiOversleepTotal 回目）が再鳴動します。最後のアラームを停止するまでアプリはロックされます。"
+                },
+                fontSize = 12.sp,
+                color = Slate200,
+                lineHeight = 17.sp
+              )
+            }
+          }
           Spacer(modifier = Modifier.height(32.dp))
           Button(
             onClick = onDismissAlarm,
@@ -545,8 +675,12 @@ fun ActiveAlarmScreen(
             shape = RoundedCornerShape(16.dp)
           ) {
             Text(
-              text = "アラームを停止して完了",
-              fontSize = 18.sp,
+              text = when {
+                isFinalAntiOversleep -> "停止してアプリロックを解除"
+                isAntiOversleepActive -> "停止して次回（${antiOversleepIntervalMinutes}分後）を待機"
+                else -> "アラームを停止して完了"
+              },
+              fontSize = 16.sp,
               fontWeight = FontWeight.Bold
             )
           }
@@ -795,6 +929,37 @@ fun ActiveAlarmScreen(
               color = AmberPrimary,
               fontFamily = FontFamily.Monospace
             )
+          }
+
+          if (isAntiOversleepActive) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(OrangeAccent.copy(alpha = 0.16f))
+                .border(1.dp, OrangeAccent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = OrangeAccent,
+                modifier = Modifier.size(16.dp)
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = if (antiOversleepStep == 0) {
+                  "二度寝対策ON：停止の${antiOversleepIntervalMinutes}分後から再鳴動（全${antiOversleepTotal}回）・アプリロック中"
+                } else {
+                  "二度寝対策 ${antiOversleepStep}/${antiOversleepTotal} 回目（全回完了までアプリロック中）"
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = OrangeAccent
+              )
+            }
           }
 
           Spacer(modifier = Modifier.height(12.dp))

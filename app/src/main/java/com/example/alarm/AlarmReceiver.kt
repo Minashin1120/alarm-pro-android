@@ -7,6 +7,8 @@ import android.os.Build
 import android.os.PowerManager
 import com.example.ActiveAlarmActivity
 import com.example.data.AppDatabase
+import com.example.util.AntiOversleepManager
+import com.example.util.AntiOversleepStateMachine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -30,6 +32,64 @@ class AlarmReceiver : BroadcastReceiver() {
     val vibrate = intent.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true)
     val qrRequired = intent.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false)
 
+    val antiOversleepEnabled =
+      intent.getBooleanExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_ENABLED, false)
+    val antiOversleepIntervalMinutes = intent.getIntExtra(
+      AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES,
+      AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES
+    )
+    val antiOversleepRepeatCount = intent.getIntExtra(
+      AlarmScheduler.EXTRA_ANTI_OVERSLEEP_REPEAT_COUNT,
+      AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
+    )
+    val incomingSessionId =
+      intent.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
+    val incomingStep =
+      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
+    val incomingTotal =
+      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0)
+
+    val isExistingSessionTrigger = incomingSessionId > 0L && incomingStep >= 0
+    val isLockScreenTest = alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID
+
+    var activeSessionId = 0L
+    var activeStep = -1
+    var activeTotal = 0
+    var activeIntervalMinutes = 0
+
+    if (isExistingSessionTrigger) {
+      if (incomingStep > 0) {
+        AntiOversleepManager.markFollowupRinging(context, incomingSessionId, incomingStep)
+      }
+      activeSessionId = incomingSessionId
+      activeStep = incomingStep
+      activeTotal = incomingTotal.coerceAtLeast(1)
+      activeIntervalMinutes = AntiOversleepStateMachine.clampIntervalMinutes(
+        antiOversleepIntervalMinutes
+      )
+    } else if (antiOversleepEnabled && alarmId > 0L && !isLockScreenTest) {
+      // Lock the app immediately as soon as the initial alarm fires.
+      val started = AntiOversleepManager.startFromInitialTrigger(
+        context = context,
+        sourceAlarmId = alarmId,
+        label = label,
+        difficulty = difficulty,
+        requiredCorrectCount = requiredCount,
+        useDeviceVolume = useDeviceVolume,
+        volumePercent = volumePercent,
+        vibrate = vibrate,
+        qrRequired = qrRequired,
+        intervalMinutes = antiOversleepIntervalMinutes,
+        repeatCount = antiOversleepRepeatCount,
+      )
+      if (started != null) {
+        activeSessionId = started.sessionId
+        activeStep = started.currentStep
+        activeTotal = started.totalRepeats
+        activeIntervalMinutes = started.intervalMinutes
+      }
+    }
+
     // 1. Start AlarmService (Foreground Service)
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
@@ -41,6 +101,10 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, volumePercent)
       putExtra(AlarmScheduler.EXTRA_VIBRATE, vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, qrRequired)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, activeSessionId)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, activeStep)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, activeTotal)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, activeIntervalMinutes)
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -61,11 +125,16 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, volumePercent)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, qrRequired)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, activeSessionId)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, activeStep)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, activeTotal)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, activeIntervalMinutes)
     }
     context.startActivity(activityIntent)
 
     // 3. Reschedule repeating alarm or mark one-time alarm as disabled
-    if (alarmId > 0) {
+    // Skip for follow-up triggers because the original alarm was already handled on initial fire.
+    if (alarmId > 0L && !isLockScreenTest && !isExistingSessionTrigger) {
       CoroutineScope(Dispatchers.IO).launch {
         try {
           val db = AppDatabase.getDatabase(context)

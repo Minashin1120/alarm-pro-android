@@ -20,7 +20,15 @@ data class AlarmEntity(
   val vibrate: Boolean = true,
   // Physical "wake-up QR": the printed sheet must be scanned in addition to the math streak.
   @ColumnInfo(defaultValue = "0")
-  val qrRequired: Boolean = false
+  val qrRequired: Boolean = false,
+  // Anti-oversleep mode: re-fires with identical settings after dismissal and locks the app
+  // until the final follow-up alarm is dismissed.
+  @ColumnInfo(defaultValue = "0")
+  val antiOversleepEnabled: Boolean = false,
+  @ColumnInfo(defaultValue = "5")
+  val antiOversleepIntervalMinutes: Int = 5,
+  @ColumnInfo(defaultValue = "3")
+  val antiOversleepRepeatCount: Int = 3
 ) {
   val formattedTime: String
     get() = "%02d:%02d".format(hour, minute)
