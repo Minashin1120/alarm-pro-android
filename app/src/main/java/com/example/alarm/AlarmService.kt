@@ -22,6 +22,8 @@ import androidx.core.app.NotificationCompat
 import com.example.ActiveAlarmActivity
 import com.example.R
 import com.example.util.AccessibilityController
+import com.example.util.AntiOversleepLockdownController
+import com.example.util.AntiOversleepManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -493,8 +495,12 @@ class AlarmService : Service() {
     currentTriggerId = 0L
     isActivityForeground = false
 
-    // Remove the accessibility fallback again so payment apps stop warning while idle.
-    AccessibilityController.disable(this)
+    // Remove the accessibility fallback again so payment apps stop warning while idle,
+    // except while an anti-oversleep lock session still needs Settings/Uninstall blocking.
+    if (!AntiOversleepManager.isLocked(this)) {
+      AccessibilityController.disable(this)
+    }
+    AntiOversleepLockdownController.syncWithSession(this)
 
     volumeLockJob?.cancel()
     volumeLockJob = null

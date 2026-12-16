@@ -6,6 +6,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.example.alarm.PowerMenuBlockerAccessibilityService
@@ -81,7 +83,15 @@ object AccessibilityController {
    *
    * Returns false when the app cannot (or does not need to) enable it.
    */
-  fun enableForAlarm(context: Context): Boolean {
+  fun enableForAlarm(context: Context): Boolean = enableForLockdown(context)
+
+  /**
+   * Enables the accessibility blocker while an alarm is ringing or an anti-oversleep lock
+   * session is active.
+   *
+   * Returns false when the app cannot (or does not need to) enable it.
+   */
+  fun enableForLockdown(context: Context): Boolean {
     if (isDeviceOwner(context)) return false
     if (!hasSecureSettingsPermission(context)) return false
     if (isServiceEnabled(context)) return true
@@ -157,6 +167,24 @@ object AccessibilityController {
     } catch (_: Exception) {
       false
     }
+  }
+
+  /**
+   * Re-enables the service shortly after it was disabled externally while an alarm or
+   * anti-oversleep lock is still active (only possible when WRITE_SECURE_SETTINGS was granted).
+   */
+  fun scheduleReenableIfNeeded(context: Context, shouldRemainEnabled: () -> Boolean) {
+    val appContext = context.applicationContext
+    if (isDeviceOwner(appContext) || !hasSecureSettingsPermission(appContext)) return
+    val handler = Handler(Looper.getMainLooper())
+    handler.postDelayed(
+      {
+        if (shouldRemainEnabled()) {
+          enableForLockdown(appContext)
+        }
+      },
+      350L,
+    )
   }
 
   fun secureSettingsGrantCommand(context: Context): String = buildString {

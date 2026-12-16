@@ -7,6 +7,7 @@ import com.example.alarm.AlarmScheduler
 import com.example.alarm.AlarmTriggerDecision
 import com.example.alarm.AlarmTriggerPayload
 import com.example.alarm.AlarmTriggerResolver
+import com.example.alarm.AntiOversleepSettingsBlocker
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
 import com.example.util.AccessibilityServiceList
@@ -698,6 +699,124 @@ class MathWakeUnitTest {
         hasDismissed = false,
         incoming = incomingEasyNoQr.copy(triggerId = 0L),
         isFocusReclaim = false,
+      )
+    )
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_blocksSettingsUninstallAndAdminWhileLocked() {
+    val ownPkg = "com.aistudio.mathwake.qvxn"
+
+    // Idle state (neither ringing nor anti-oversleep locked) must never block anything.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.android.settings",
+        className = "com.android.settings.SubSettings",
+        ownPackageName = ownPkg,
+        isRinging = false,
+        isAntiOversleepLocked = false,
+      )
+    )
+
+    // During anti-oversleep lock, system settings, accessibility settings, uninstallers,
+    // permission controllers, and OEM security centers must all be blocked.
+    val blockedCases = listOf(
+      "com.android.settings" to "com.android.settings.Settings",
+      "com.android.settings" to "com.android.settings.SubSettings",
+      "com.android.settings" to "com.android.settings.applications.InstalledAppDetails",
+      "com.android.settings" to "com.android.settings.accessibility.ToggleAccessibilityServicePreferenceFragment",
+      "com.android.settings" to "com.android.settings.DeviceAdminAdd",
+      "com.android.settings.intelligence" to "com.android.settings.intelligence.search.SearchActivity",
+      "com.samsung.android.settings" to "com.samsung.android.settings.Settings",
+      "com.samsung.accessibility" to "com.samsung.accessibility.Settings",
+      "com.samsung.android.lool" to "com.samsung.android.sm.ui.BatteryActivity",
+      "com.miui.securitycenter" to "com.miui.appmanager.ApplicationsDetailsActivity",
+      "com.lbe.security.miui" to "com.android.packageinstaller.permission.ui.ManagePermissionsActivity",
+      "com.oplus.safecenter" to "com.oplus.safecenter.MainActivity",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.UninstallerActivity",
+      "com.android.packageinstaller" to "com.android.packageinstaller.UninstallerActivity",
+      "com.google.android.permissioncontroller" to "com.android.permissioncontroller.permission.ui.ManagePermissionsActivity",
+      "com.unknown.oem.wrapper" to "com.unknown.oem.DeviceAdminAddActivity",
+      "com.unknown.oem.wrapper" to "com.unknown.oem.UninstallerActivity",
+    )
+    for ((pkg, cls) in blockedCases) {
+      assertTrue(
+        "Expected $pkg / $cls to be blocked during anti-oversleep lock",
+        AntiOversleepSettingsBlocker.shouldBlockWindow(
+          packageName = pkg,
+          className = cls,
+          ownPackageName = ownPkg,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+        )
+      )
+    }
+
+    // Own app and unrelated normal apps must NOT be blocked while waiting for follow-up.
+    val allowedCases = listOf(
+      ownPkg to "com.example.MainActivity",
+      "com.google.android.apps.nexuslauncher" to "com.android.launcher3.uioverrides.QuickstepLauncher",
+      "jp.naver.line.android" to "jp.naver.line.android.activity.MainActivity",
+      "com.android.chrome" to "org.chromium.chrome.browser.ChromeTabbedActivity",
+      "com.android.systemui" to "com.android.systemui.shade.NotificationShadeWindowView",
+    )
+    for ((pkg, cls) in allowedCases) {
+      assertFalse(
+        "Expected $pkg / $cls to be allowed during anti-oversleep wait",
+        AntiOversleepSettingsBlocker.shouldBlockWindow(
+          packageName = pkg,
+          className = cls,
+          ownPackageName = ownPkg,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+        )
+      )
+    }
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_allowsCameraPermissionPromptOnlyWhileRinging() {
+    val ownPkg = "com.aistudio.mathwake.qvxn"
+
+    // While ringing, allow GrantPermissionsActivity so QR camera permission can still be granted.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.permissioncontroller",
+        className = "com.android.permissioncontroller.permission.ui.GrantPermissionsActivity",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+      )
+    )
+
+    // While waiting between follow-up alarms (not ringing), permissioncontroller is blocked.
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.permissioncontroller",
+        className = "com.android.permissioncontroller.permission.ui.GrantPermissionsActivity",
+        ownPackageName = ownPkg,
+        isRinging = false,
+        isAntiOversleepLocked = true,
+      )
+    )
+
+    // Even while ringing, ManagePermissionsActivity and Settings remain blocked.
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.permissioncontroller",
+        className = "com.android.permissioncontroller.permission.ui.ManagePermissionsActivity",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = false,
+      )
+    )
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.android.settings",
+        className = "com.android.settings.Settings",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = false,
       )
     )
   }

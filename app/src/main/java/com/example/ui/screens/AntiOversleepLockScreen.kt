@@ -22,11 +22,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VolumeDown
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -57,6 +60,7 @@ import com.example.math.MathProblemGenerator
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.CrimsonDark
+import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.OrangeAccent
 import com.example.ui.theme.SkyInfo
 import com.example.ui.theme.Slate100
@@ -70,6 +74,7 @@ import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepPhase
 import com.example.util.AntiOversleepSession
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.LockdownPermissionStatus
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,6 +88,8 @@ import java.util.Locale
 @Composable
 fun AntiOversleepLockScreen(
   session: AntiOversleepSession,
+  permissionStatus: LockdownPermissionStatus,
+  settingsBlockedNoticeNonce: Long = 0L,
   onResumeRingingAlarm: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -169,12 +176,41 @@ fun AntiOversleepLockScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-          text = "初回アラームが鳴動したため、アプリの設定変更を完全ロックしています。\n最後の二度寝対策アラームを停止するまで、アラームの編集・削除・OFF変更はできません。",
+          text = "初回アラームが鳴動したため、アプリの設定変更を完全ロックしています。\n最後の二度寝対策アラームを停止するまで、アラームの編集・削除・OFF変更や端末の設定・アンインストール操作を制限します。",
           fontSize = 13.sp,
           color = Slate400,
           textAlign = TextAlign.Center,
           lineHeight = 19.sp,
         )
+
+        if (settingsBlockedNoticeNonce > 0L) {
+          Spacer(modifier = Modifier.height(14.dp))
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(14.dp))
+              .background(CrimsonAlarm.copy(alpha = 0.18f))
+              .border(1.dp, CrimsonAlarm.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
+              .padding(horizontal = 14.dp, vertical = 10.dp)
+              .testTag("settings_blocked_banner"),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+              imageVector = Icons.Default.Block,
+              contentDescription = null,
+              tint = CrimsonAlarm,
+              modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+              text = "二度寝対策ロック中のため、設定アプリ・ユーザー補助変更・アンインストール画面をブロックしました。",
+              fontSize = 12.sp,
+              fontWeight = FontWeight.Bold,
+              color = Slate100,
+              lineHeight = 17.sp,
+            )
+          }
+        }
 
         Spacer(modifier = Modifier.height(22.dp))
 
@@ -380,6 +416,71 @@ fun AntiOversleepLockScreen(
                   color = AmberPrimary,
                 )
               }
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // System Tamper Protection Status Card
+        val protectionColor = when {
+          permissionStatus.isDeviceOwner -> EmeraldSuccess
+          permissionStatus.isAccessibilityFallbackActive -> EmeraldSuccess
+          else -> AmberPrimary
+        }
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          colors = CardDefaults.cardColors(containerColor = Slate900),
+          shape = RoundedCornerShape(16.dp),
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            protectionColor.copy(alpha = 0.55f),
+          ),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.Top,
+          ) {
+            Icon(
+              imageVector = if (permissionStatus.isDeviceOwner || permissionStatus.isAccessibilityFallbackActive) {
+                Icons.Default.Security
+              } else {
+                Icons.Default.Warning
+              },
+              contentDescription = null,
+              tint = protectionColor,
+              modifier = Modifier
+                .padding(top = 2.dp)
+                .size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column {
+              Text(
+                text = when {
+                  permissionStatus.isDeviceOwner -> "OSレベル設定・アンインストール保護 有効"
+                  permissionStatus.isAccessibilityFallbackActive -> "設定・アンインストール画面ブロック 有効"
+                  else -> "端末設定画面のブロックは未有効"
+                },
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = protectionColor,
+              )
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = when {
+                  permissionStatus.isDeviceOwner ->
+                    "Device Owner権限により、アンインストール・強制停止・データ消去・権限変更・日時変更・セーフモード起動をOSレベルで禁止中です。完了後に自動解除されます。"
+                  permissionStatus.isAccessibilityFallbackActive ->
+                    "設定アプリ・ユーザー補助設定・アンインストール・権限管理画面を開くと即座に閉じます。最後の二度寝対策アラーム解除後に自動でオフになります。"
+                  else ->
+                    "Device Ownerまたはユーザー補助が未設定のため、端末の設定画面自体はブロックできません（ロック解除後に脱出防止セットアップから設定できます）。"
+                },
+                fontSize = 11.sp,
+                color = Slate400,
+                lineHeight = 16.sp,
+              )
             }
           }
         }

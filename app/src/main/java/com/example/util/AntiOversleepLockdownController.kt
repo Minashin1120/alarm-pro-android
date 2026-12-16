@@ -1,0 +1,160 @@
+package com.example.util
+
+import android.app.admin.DevicePolicyManager
+import android.content.Context
+import android.os.Build
+import android.os.UserManager
+import android.util.Log
+import com.example.alarm.AlarmService
+import com.example.alarm.LockTaskController
+
+/**
+ * Coordinates system-level tamper protections for active anti-oversleep sessions so the user
+ * cannot bypass follow-up alarms via Settings, Accessibility toggle, Force Stop, or Uninstall.
+ *
+ * Two layers:
+ * 1. Device Owner (OS-level): blocks uninstall, app control (force stop / clear data /
+ *    permissions / notifications), safe boot, and date/time changes. Only the restrictions
+ *    actually added by this controller are cleared when the session finishes.
+ * 2. Non-Device-Owner with `WRITE_SECURE_SETTINGS`: keeps the accessibility blocker service
+ *    enabled for the entire anti-oversleep lock session (so Settings and Package Installer are
+ *    blocked during the waiting period as well), then disables it again once the final
+ *    follow-up alarm is dismissed.
+ */
+object AntiOversleepLockdownController {
+
+  private const val TAG = "AntiOversleepLockdown"
+  private const val PREFS_NAME = "mathwake_anti_oversleep_lockdown"
+  private const val KEY_DO_APPLIED = "do_restrictions_applied"
+  private const val KEY_PREV_UNINSTALL_BLOCKED = "prev_uninstall_blocked"
+  private const val KEY_ADDED_RESTRICTIONS = "added_restrictions"
+
+  /**
+   * Synchronizes system protections with the current anti-oversleep lock state.
+   * Safe to call repeatedly (idempotent).
+   */
+  @Synchronized
+  fun syncWithSession(context: Context) {
+    val appContext = context.applicationContext
+    val isLocked = AntiOversleepManager.isLocked(appContext)
+    if (isLocked) {
+      applyProtections(appContext)
+    } else {
+      clearProtections(appContext)
+    }
+  }
+
+  @Synchronized
+  fun applyProtections(context: Context) {
+    val appContext = context.applicationContext
+    if (LockTaskController.isDeviceOwner(appContext)) {
+      applyDeviceOwnerRestrictions(appContext)
+    } else {
+      // Enable the accessibility blocker automatically when WRITE_SECURE_SETTINGS was granted.
+      AccessibilityController.enableForLockdown(appContext)
+    }
+  }
+
+  @Synchronized
+  fun clearProtections(context: Context) {
+    val appContext = context.applicationContext
+    clearDeviceOwnerRestrictions(appContext)
+    if (!AlarmService.isAlarmActive) {
+      AccessibilityController.disable(appContext)
+    }
+  }
+
+  private fun managedUserRestrictions(): List<String> = buildList {
+    add(UserManager.DISALLOW_UNINSTALL_APPS)
+    add(UserManager.DISALLOW_APPS_CONTROL)
+    add(UserManager.DISALLOW_SAFE_BOOT)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      add(UserManager.DISALLOW_CONFIG_DATE_TIME)
+    }
+  }
+
+  private fun applyDeviceOwnerRestrictions(context: Context) {
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+      ?: return
+    if (!dpm.isDeviceOwnerApp(context.packageName)) return
+
+    val admin = LockTaskController.admin(context)
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val alreadyApplied = prefs.getBoolean(KEY_DO_APPLIED, false)
+
+    val prevUninstallBlocked = if (alreadyApplied) {
+      prefs.getBoolean(KEY_PREV_UNINSTALL_BLOCKED, false)
+    } else {
+      try {
+        dpm.isUninstallBlocked(admin, context.packageName)
+      } catch (_: Exception) {
+        false
+      }
+    }
+
+    val addedRestrictions = prefs.getStringSet(KEY_ADDED_RESTRICTIONS, emptySet())
+      ?.toMutableSet()
+      ?: mutableSetOf()
+
+    try {
+      dpm.setUninstallBlocked(admin, context.packageName, true)
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not block uninstall via Device Owner", e)
+    }
+
+    val existingBundle = try {
+      dpm.getUserRestrictions(admin)
+    } catch (_: Exception) {
+      null
+    }
+
+    for (restriction in managedUserRestrictions()) {
+      val wasAlreadySet = existingBundle?.getBoolean(restriction, false) == true
+      try {
+        if (!wasAlreadySet) {
+          dpm.addUserRestriction(admin, restriction)
+          addedRestrictions.add(restriction)
+        } else if (alreadyApplied && restriction in addedRestrictions) {
+          // Already applied by us earlier in this session.
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not add Device Owner restriction $restriction", e)
+      }
+    }
+
+    prefs.edit()
+      .putBoolean(KEY_DO_APPLIED, true)
+      .putBoolean(KEY_PREV_UNINSTALL_BLOCKED, prevUninstallBlocked)
+      .putStringSet(KEY_ADDED_RESTRICTIONS, addedRestrictions)
+      .commit()
+  }
+
+  private fun clearDeviceOwnerRestrictions(context: Context) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (!prefs.getBoolean(KEY_DO_APPLIED, false)) return
+
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+    if (dpm != null && dpm.isDeviceOwnerApp(context.packageName)) {
+      val admin = LockTaskController.admin(context)
+      val prevUninstallBlocked = prefs.getBoolean(KEY_PREV_UNINSTALL_BLOCKED, false)
+      if (!prevUninstallBlocked) {
+        try {
+          dpm.setUninstallBlocked(admin, context.packageName, false)
+        } catch (e: Exception) {
+          Log.w(TAG, "Could not restore uninstall block state", e)
+        }
+      }
+
+      val addedRestrictions = prefs.getStringSet(KEY_ADDED_RESTRICTIONS, emptySet()).orEmpty()
+      for (restriction in addedRestrictions) {
+        try {
+          dpm.clearUserRestriction(admin, restriction)
+        } catch (e: Exception) {
+          Log.w(TAG, "Could not clear Device Owner restriction $restriction", e)
+        }
+      }
+    }
+
+    prefs.edit().clear().commit()
+  }
+}

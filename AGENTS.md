@@ -164,7 +164,8 @@ AlarmScheduler.scheduleAlarm()
 - `AlarmEntity.qrRequired` が true のアラームは、数学に加えて**印刷QRのスキャン**が必要。
 - `AlarmService.isAlarmActive` は脱出防止サービスが参照するため、鳴動状態と必ず一致させる。
 - `AlarmService` は `isAlarmActive = true` の直後に Accessibility フォールバックを有効化し、
-  `stopAlarm()` で無効化する（`AccessibilityController`）。常時オンにしない。
+  `stopAlarm()` で無効化する（`AccessibilityController`）。ただし二度寝対策ロック中
+  （`AntiOversleepManager.isLocked()` が true）は最終アラーム解除まで維持し、完了後に無効化する。通常時は常時オンにしない。
 - 固定音量モードでは鳴動中だけ `STREAM_ALARM` の音量と ringer mode を上書きする。
   元の値は SharedPreferences（`mathwake_audio_restore`）に保存し、解除時に
   `restoreSystemAudioState()` で必ず戻す。ここを外すと端末のアラーム音量設定が
@@ -194,11 +195,17 @@ AlarmScheduler.scheduleAlarm()
      false にし、イベントの `className` / `packageName` だけで検知する。
      これらを true にすると銀行・決済アプリが「ユーザー補助をオフにしてください」と警告するため、
      安易に戻さない。
-   - **鳴動中だけ有効にする（必須）**。`AccessibilityController` が担当する。
+   - **鳴動中および二度寝対策ロック中だけ有効にする（必須）**。`AccessibilityController` と `AntiOversleepLockdownController` が担当する。
      - `AlarmService` が `isAlarmActive = true` にした直後に
-       `AccessibilityController.enableForAlarm()` を呼び、`stopAlarm()` で `disable()` する。
-     - サービス自身も、アイドル状態で `canDisableWhileIdle()` が true なら `disableSelf()` する。
+       `AccessibilityController.enableForAlarm()` を呼び、`stopAlarm()` で二度寝対策ロック中でなければ `disable()` する。
+     - 二度寝対策ロック中は `PowerMenuBlockerAccessibilityService` を維持し、設定アプリ・ユーザー補助設定・
+       パッケージインストーラ（アンインストール）・権限管理・OEM セキュリティセンター・端末管理者解除画面を検知して
+       透明タッチブロッカー＋Back/Home＋ロック画面復帰で遮断する（`AntiOversleepSettingsBlocker`）。
+       最終アラーム解除時に自動で `disable()` する。
+     - サービス自身も、鳴動中でも二度寝対策ロック中でもないアイドル状態で `canDisableWhileIdle()` が true なら `disableSelf()` する。
        アプリ更新後に設定が残っている場合や、ユーザーが手動でオンにした場合の保険。
+     - 逆に、鳴動中または二度寝対策ロック中に外部から無効化された場合、`WRITE_SECURE_SETTINGS` があれば
+       `onUnbind()` / `onDestroy()` から自動で再有効化を試行する。
      - `canDisableWhileIdle()` は **Device Owner** または **`WRITE_SECURE_SETTINGS`（ADBで付与）**
        のときだけ true。どちらも無い端末で `disableSelf()` すると次のアラームで再開できず、
        脱出防止が永久に壊れるため。
@@ -249,7 +256,10 @@ AlarmScheduler.scheduleAlarm()
 - 初回アラームが `AlarmReceiver` で発火した時点で `AntiOversleepManager` がセッションを SharedPreferences（`mathwake_anti_oversleep`）に永続化し、アプリを完全ロックする。
 - 初回および各フォローアップを停止（`ActiveAlarmActivity.dismissAlarmAndExit()`）すると、停止時刻から指定分数後に**初回と同一設定（難易度・連続正解数・QR・音量・バイブ）**で再鳴動を予約し、指定回数すべてを停止するまでロックを維持する。
 - ロック中は `MainActivity` が `AntiOversleepLockScreen`（解除ボタンなし）のみを表示し、`AlarmViewModel` 側でも編集・削除・ON/OFF変更を拒否する。
-- 待機中に `AlarmService.isAlarmActive` は true にしない（Accessibility サービスを常時オンにしない制約を維持）。再起動時は `BootReceiver` が `AntiOversleepManager.recoverAfterBoot()` で待機中の再鳴動や未処理の鳴動を復元する。
+- さらに `AntiOversleepLockdownController` がシステム設定・アンインストールからの迂回を二層で防止する：
+  - **Device Owner あり**: セッション中は `setUninstallBlocked`、`DISALLOW_UNINSTALL_APPS`、`DISALLOW_APPS_CONTROL`（強制停止・データ消去・権限変更・無効化）、`DISALLOW_SAFE_BOOT`、`DISALLOW_CONFIG_DATE_TIME`（API 28+）を適用し、完了時に元の状態へ復元する。
+  - **Device Owner なし**: `PowerMenuBlockerAccessibilityService` を最終アラーム解除まで維持し、設定アプリ・ユーザー補助設定・パッケージインストーラ（アンインストール）・権限コントローラ・OEM セキュリティセンター・端末管理者解除画面を開いた瞬間に遮断してロック画面へ戻す（`WRITE_SECURE_SETTINGS` がある端末では自動有効化・強制解除時の再有効化・完了後の自動オフを行う）。
+  - 待機中に `AlarmService.isAlarmActive` は true にしない。通常アイドル時（ロック解除後）は Accessibility を必ずオフに戻す。再起動時は `BootReceiver` が `AntiOversleepManager.recoverAfterBoot()` で待機中の再鳴動や未処理の鳴動と保護状態を復元する。
 - テスト鳴動（即時テスト／ロック画面テスト）では二度寝対策ロックを発動しない。
 
 ### 権限状態

@@ -2,10 +2,12 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,6 +20,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,19 +40,45 @@ import com.example.ui.screens.MathPracticeScreen
 import com.example.ui.screens.QrCodeSetupScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.viewmodel.AlarmViewModel
+import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
 import com.example.util.PermissionManager
 
 class MainActivity : ComponentActivity() {
 
+  companion object {
+    const val EXTRA_SETTINGS_BLOCKED = "com.aistudio.mathwake.EXTRA_SETTINGS_BLOCKED"
+  }
+
+  private var settingsBlockedNoticeNonce by mutableLongStateOf(0L)
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    handleIncomingIntent(intent)
 
     setContent {
       MyApplicationTheme {
-        MathWakeApp()
+        MathWakeApp(settingsBlockedNoticeNonce = settingsBlockedNoticeNonce)
       }
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleIncomingIntent(intent)
+  }
+
+  private fun handleIncomingIntent(intent: Intent?) {
+    if (intent?.getBooleanExtra(EXTRA_SETTINGS_BLOCKED, false) == true) {
+      intent.removeExtra(EXTRA_SETTINGS_BLOCKED)
+      settingsBlockedNoticeNonce += 1L
+      Toast.makeText(
+        this,
+        "二度寝対策ロック中のため、設定・アンインストール操作をブロックしました",
+        Toast.LENGTH_SHORT,
+      ).show()
     }
   }
 }
@@ -61,7 +90,10 @@ enum class CurrentScreen {
 }
 
 @Composable
-fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
+fun MathWakeApp(
+  viewModel: AlarmViewModel = viewModel(),
+  settingsBlockedNoticeNonce: Long = 0L,
+) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -94,6 +126,7 @@ fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
+        AntiOversleepLockdownController.syncWithSession(context)
         permissionStatus = PermissionManager.checkStatus(context)
         activeAntiOversleepSession = AntiOversleepManager.getActiveSession(context)
       }
@@ -138,13 +171,22 @@ fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
 
     while (true) {
       kotlinx.coroutines.delay(400)
+      val latestSession = AntiOversleepManager.getActiveSession(context)
+      val sessionChanged = latestSession != activeAntiOversleepSession
+      if (sessionChanged) {
+        activeAntiOversleepSession = latestSession
+        AntiOversleepLockdownController.syncWithSession(context)
+      }
       val latest = PermissionManager.checkStatus(context)
+      if (latestSession != null &&
+        !latest.isDeviceOwner &&
+        latest.isAccessibilityControlGranted &&
+        !latest.isAccessibilityEnabled
+      ) {
+        AntiOversleepLockdownController.syncWithSession(context)
+      }
       if (latest != permissionStatus) {
         permissionStatus = latest
-      }
-      val latestSession = AntiOversleepManager.getActiveSession(context)
-      if (latestSession != activeAntiOversleepSession) {
-        activeAntiOversleepSession = latestSession
       }
     }
   }
@@ -163,6 +205,8 @@ fun MathWakeApp(viewModel: AlarmViewModel = viewModel()) {
     }
     AntiOversleepLockScreen(
       session = lockedSession,
+      permissionStatus = permissionStatus,
+      settingsBlockedNoticeNonce = settingsBlockedNoticeNonce,
       onResumeRingingAlarm = {
         AntiOversleepManager.resumeRingingAlarm(context)
       },

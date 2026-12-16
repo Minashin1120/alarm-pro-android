@@ -787,7 +787,7 @@ fun AddEditAlarmDialog(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
-                  text = "※初回アラームが鳴ったあと、アプリを完全ロックします。停止してから${antiOversleepIntervalMinutes}分ごとに同じ設定（計算・QR・音量）で再鳴動し、最後の${antiOversleepRepeatCount}回目を停止するまで設定変更・削除・OFF切替はできません。",
+                  text = "※初回アラームが鳴ったあと、アプリを完全ロックします。停止してから${antiOversleepIntervalMinutes}分ごとに同じ設定（計算・QR・音量）で再鳴動し、最後の${antiOversleepRepeatCount}回目を停止するまでアラーム変更・削除・OFF切替だけでなく、設定アプリ・ユーザー補助解除・アンインストールもブロックします（Device Ownerまたはユーザー補助有効時）。",
                   fontSize = 11.sp,
                   color = Slate400,
                   lineHeight = 15.sp

@@ -19,11 +19,8 @@ import java.util.Locale
 
 /**
  * Persists the active anti-oversleep session, manages app lock state, schedules follow-up
- * alarms, and displays an ongoing status notification while waiting for the next ring.
- *
- * Unlike [AlarmService], this manager does NOT keep the accessibility service enabled during
- * the waiting period between follow-up alarms (so banking/payment apps are not affected while
- * no alarm is ringing).
+ * alarms, coordinates system settings/uninstall tamper protections, and displays an ongoing
+ * status notification while waiting for the next ring.
  */
 object AntiOversleepManager {
 
@@ -128,6 +125,7 @@ object AntiOversleepManager {
     ) ?: return null
 
     persistSession(context, created)
+    AntiOversleepLockdownController.syncWithSession(context)
     cancelWaitingNotification(context)
     return created
   }
@@ -145,6 +143,7 @@ object AntiOversleepManager {
     val updated = AntiOversleepStateMachine.onFollowupTriggered(current, sessionId, step)
       ?: return null
     persistSession(context, updated)
+    AntiOversleepLockdownController.syncWithSession(context)
     cancelWaitingNotification(context)
     return updated
   }
@@ -175,10 +174,12 @@ object AntiOversleepManager {
       clearSession(context)
       AlarmScheduler.cancelAntiOversleepFollowup(context)
       cancelWaitingNotification(context)
+      AntiOversleepLockdownController.syncWithSession(context)
       return null
     }
 
     persistSession(context, next)
+    AntiOversleepLockdownController.syncWithSession(context)
     AlarmScheduler.scheduleAntiOversleepFollowup(context, next)
     showWaitingNotification(context, next)
     return next
@@ -189,7 +190,12 @@ object AntiOversleepManager {
    */
   @Synchronized
   fun recoverAfterBoot(context: Context) {
-    val session = getActiveSession(context) ?: return
+    val session = getActiveSession(context)
+    if (session == null) {
+      AntiOversleepLockdownController.syncWithSession(context)
+      return
+    }
+    AntiOversleepLockdownController.syncWithSession(context)
     val now = System.currentTimeMillis()
     when (val action = AntiOversleepStateMachine.resolveBootAction(session, now)) {
       AntiOversleepBootAction.None -> Unit
@@ -373,7 +379,7 @@ object AntiOversleepManager {
     val notification = NotificationCompat.Builder(appContext, NOTIFICATION_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("二度寝対策ロック中（残り ${session.remainingRepeats}/${session.totalRepeats} 回）")
-      .setContentText("次回 $timeText に「${session.label}」が再鳴動します。完了まで設定変更できません。")
+      .setContentText("次回 $timeText に「${session.label}」が再鳴動します。完了まで設定・アンインストールを制限中です。")
       .setOngoing(true)
       .setAutoCancel(false)
       .setPriority(NotificationCompat.PRIORITY_LOW)
