@@ -43,6 +43,7 @@ import com.example.ui.viewmodel.AlarmViewModel
 import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
 import com.example.util.PermissionManager
+import com.example.util.RebootRecoveryManager
 
 class MainActivity : ComponentActivity() {
 
@@ -126,6 +127,7 @@ fun MathWakeApp(
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
+        RebootRecoveryManager.pruneAfterRebootIfDisabled(context)
         AntiOversleepLockdownController.syncWithSession(context)
         permissionStatus = PermissionManager.checkStatus(context)
         activeAntiOversleepSession = AntiOversleepManager.getActiveSession(context)

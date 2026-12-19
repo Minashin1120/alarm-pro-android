@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -39,6 +40,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +74,7 @@ import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.util.LockdownPermissionStatus
 import com.example.util.PermissionManager
+import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -82,6 +86,9 @@ fun LockdownSetupDialog(
 ) {
   val context = LocalContext.current
   var status by remember { mutableStateOf(PermissionManager.checkStatus(context)) }
+  var resumeAfterReboot by remember {
+    mutableStateOf(RebootRecoveryManager.isResumeAfterRebootEnabled(context))
+  }
 
   // Real-time automatic polling: updates instantly the moment user returns from Settings
   LaunchedEffect(Unit) {
@@ -351,6 +358,85 @@ fun LockdownSetupDialog(
           }
         )
 
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // 8. Optional Reboot Recovery Toggle (defaults to OFF)
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          colors = CardDefaults.cardColors(containerColor = Slate950),
+          shape = RoundedCornerShape(16.dp),
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (resumeAfterReboot) AmberPrimary.copy(alpha = 0.55f) else Slate700
+          )
+        ) {
+          Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Replay,
+                  contentDescription = null,
+                  tint = if (resumeAfterReboot) AmberPrimary else Slate400,
+                  modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                  Text(
+                    text = "端末再起動後の自動再開（任意）",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Slate100
+                  )
+                  Text(
+                    text = if (resumeAfterReboot) {
+                      "オン（再起動後に再鳴動・ロックを再開）"
+                    } else {
+                      "オフ（既定：再起動時は再試行しない）"
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (resumeAfterReboot) AmberPrimary else Slate400
+                  )
+                }
+              }
+              Switch(
+                checked = resumeAfterReboot,
+                onCheckedChange = { enabled ->
+                  resumeAfterReboot = enabled
+                  RebootRecoveryManager.setResumeAfterRebootEnabled(context, enabled)
+                },
+                modifier = Modifier.testTag("reboot_recovery_switch"),
+                colors = SwitchDefaults.colors(
+                  checkedThumbColor = AmberPrimary,
+                  checkedTrackColor = Slate800,
+                  uncheckedThumbColor = Slate400,
+                  uncheckedTrackColor = Slate800
+                )
+              )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+              text = if (resumeAfterReboot) {
+                "アラーム鳴動中や二度寝対策の待機中に端末が再起動された場合、再起動後に自動でアラームの再鳴動や二度寝対策ロックを再開します。"
+              } else {
+                "アラーム鳴動中や二度寝対策の待機中に端末が再起動された場合、再起動後は再鳴動・再試行やロック復元を行わず終了します。再起動による解除も防ぎたい場合のみオンにしてください。"
+              },
+              fontSize = 11.sp,
+              color = Slate400,
+              lineHeight = 15.sp
+            )
+          }
+        }
+
         Spacer(modifier = Modifier.height(12.dp))
 
         // 6. Lockdown protection details explanation
@@ -378,7 +464,7 @@ fun LockdownSetupDialog(
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-              text = "・Device Owner設定時: ロックタスクモードで電源メニュー・通知シェード・ロック画面・ホーム/履歴をOSレベルで無効化し、二度寝対策ロック中もアンインストール・強制停止・アプリ設定・日時変更・セーフモードをOSレベルで禁止します。\n・未設定時: ユーザー補助サービスが使える場合、鳴動中は通知シェード/電源メニューを、二度寝対策ロック中は設定アプリ・ユーザー補助設定・アンインストール・権限管理画面を検知して即座に閉じます（任意）。サービスは鳴動中と二度寝対策ロック中だけ有効になり、完了すると自動でオフになります。Android 12以降では電源ボタン自体は横取りできないため、完全な遮断にはDevice Ownerが必要です。\n・端末ロック中: アラーム画面をロック画面の上に全画面表示し、他アプリへの離脱を防ぎます。",
+              text = "・Device Owner設定時: ロックタスクモードで電源メニュー・通知シェード・ロック画面・ホーム/履歴をOSレベルで無効化し、二度寝対策ロック中もアンインストール・強制停止・アプリ設定・日時変更・セーフモードをOSレベルで禁止します。\n・未設定時: ユーザー補助サービスが使える場合、鳴動中は通知シェード/電源メニューを、二度寝対策ロック中は設定アプリ・ユーザー補助設定・アンインストール・権限管理画面を検知して即座に閉じます（任意）。サービスは鳴動中と二度寝対策ロック中だけ有効になり、完了すると自動でオフになります。Android 12以降では電源ボタン自体は横取りできないため、完全な遮断にはDevice Ownerが必要です。\n・端末ロック中: アラーム画面をロック画面の上に全画面表示し、他アプリへの離脱を防ぎます。\n・端末再起動時: 既定では、アラーム鳴動中や二度寝対策の待機中に端末が再起動されても再鳴動やロック復元は行いません（上の「端末再起動後の自動再開」をオンにすると再開できます）。",
               fontSize = 11.sp,
               color = Slate400,
               lineHeight = 16.sp

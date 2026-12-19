@@ -37,6 +37,8 @@ data class AntiOversleepSession(
   // Scheduled wall-clock trigger time when phase == WAITING_NEXT; 0 otherwise.
   val nextTriggerAtMillis: Long,
   val startedAtMillis: Long,
+  // System BOOT_COUNT at the time this session was persisted; -1 if unavailable.
+  val bootCount: Int = -1,
 ) {
   /** Number of follow-up alarms already dismissed. */
   val completedRepeats: Int
@@ -56,6 +58,9 @@ data class AntiOversleepSession(
  */
 sealed class AntiOversleepBootAction {
   data object None : AntiOversleepBootAction()
+
+  /** Discards the interrupted session and clears all lock protections without retrying. */
+  data object ClearSession : AntiOversleepBootAction()
 
   data class ScheduleFollowup(
     val session: AntiOversleepSession,
@@ -109,6 +114,7 @@ object AntiOversleepStateMachine {
     intervalMinutes: Int,
     repeatCount: Int,
     nowMillis: Long,
+    bootCount: Int = -1,
   ): AntiOversleepSession? {
     if (existing != null) return null
     val safeInterval = clampIntervalMinutes(intervalMinutes)
@@ -129,6 +135,7 @@ object AntiOversleepStateMachine {
       phase = AntiOversleepPhase.INITIAL_RINGING,
       nextTriggerAtMillis = 0L,
       startedAtMillis = nowMillis,
+      bootCount = bootCount,
     )
   }
 
@@ -182,17 +189,19 @@ object AntiOversleepStateMachine {
   }
 
   /**
-   * Decides how to resume an active session after a reboot.
+   * Decides how to handle an active session after a device reboot.
    *
-   * If a follow-up trigger time was missed (e.g. device stayed powered off past the scheduled
-   * time) or an alarm was actively ringing during shutdown, it must fire immediately rather
-   * than letting the user escape the lock.
+   * By default ([resumeAfterReboot] == false), an interrupted session is cleared instead of
+   * retrying or restoring the lock. When the user explicitly opts in ([resumeAfterReboot] == true),
+   * an in-flight ring or missed follow-up fires immediately and a future follow-up is rescheduled.
    */
   fun resolveBootAction(
     current: AntiOversleepSession?,
     nowMillis: Long,
+    resumeAfterReboot: Boolean = RebootRecoveryPolicy.DEFAULT_RESUME_AFTER_REBOOT,
   ): AntiOversleepBootAction {
     if (current == null) return AntiOversleepBootAction.None
+    if (!resumeAfterReboot) return AntiOversleepBootAction.ClearSession
     return when (current.phase) {
       AntiOversleepPhase.INITIAL_RINGING,
       AntiOversleepPhase.FOLLOWUP_RINGING -> AntiOversleepBootAction.TriggerImmediately(current)
@@ -205,6 +214,19 @@ object AntiOversleepStateMachine {
         }
       }
     }
+  }
+
+  /**
+   * Returns true when a persisted session belongs to an earlier device boot while reboot
+   * recovery is disabled, so callers can discard it even before ACTION_BOOT_COMPLETED arrives.
+   */
+  fun shouldDiscardStaleSession(
+    session: AntiOversleepSession?,
+    currentBootCount: Int,
+    resumeAfterReboot: Boolean,
+  ): Boolean {
+    if (session == null || resumeAfterReboot) return false
+    return RebootRecoveryPolicy.hasDeviceRebootedSince(session.bootCount, currentBootCount)
   }
 
   /** Formats remaining milliseconds as MM:SS (clamped at 00:00). */

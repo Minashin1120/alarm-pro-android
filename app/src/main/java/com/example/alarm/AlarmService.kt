@@ -24,6 +24,7 @@ import com.example.R
 import com.example.util.AccessibilityController
 import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
+import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -80,6 +81,45 @@ class AlarmService : Service() {
         } catch (_: Exception) {}
       }
     }
+
+    /**
+     * Restores the alarm stream volume and ringer mode the app overrode while ringing.
+     * Safe to call from outside the service (e.g. after a reboot when recovery is disabled).
+     */
+    fun restoreSystemAudioState(context: Context) {
+      val appContext = context.applicationContext
+      val prefs = appContext.getSharedPreferences(AUDIO_RESTORE_PREFS, Context.MODE_PRIVATE)
+      if (!prefs.getBoolean(KEY_AUDIO_STATE_SAVED, false)) return
+
+      val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      if (audioManager != null) {
+        val originalVolume = prefs.getInt(KEY_ORIGINAL_ALARM_VOLUME, -1)
+        val maxVolume = try {
+          audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+        } catch (e: Exception) {
+          Log.w("AlarmService", "Could not read max alarm volume", e)
+          -1
+        }
+        if (originalVolume in 0..maxVolume) {
+          try {
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, originalVolume, 0)
+          } catch (e: Exception) {
+            Log.w("AlarmService", "Could not restore alarm volume", e)
+          }
+        }
+
+        val originalRingerMode = prefs.getInt(KEY_ORIGINAL_RINGER_MODE, -1)
+        if (originalRingerMode != -1) {
+          try {
+            audioManager.ringerMode = originalRingerMode
+          } catch (e: Exception) {
+            Log.w("AlarmService", "Could not restore ringer mode", e)
+          }
+        }
+      }
+
+      prefs.edit().clear().commit()
+    }
   }
 
   private var mediaPlayer: MediaPlayer? = null
@@ -122,6 +162,9 @@ class AlarmService : Service() {
     val action = intent.action ?: ACTION_START_ALARM
 
     if (action == ACTION_STOP_ALARM) {
+      // Only clear the reboot-recovery ringing snapshot on explicit dismissal (not on OS shutdown).
+      RebootRecoveryManager.clearRingingAlarm(this)
+      AlarmScheduler.cancelBootRecoveryAlarm(this)
       stopAlarm()
       return START_NOT_STICKY
     }
@@ -154,6 +197,26 @@ class AlarmService : Service() {
     cachedAntiOversleepIntervalMinutes =
       intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, 0)
     val shouldVibrate = intent.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true)
+    val isTestAlarm = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false) ||
+      alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID ||
+      alarmId <= 0L
+
+    if (!isTestAlarm && cachedAntiOversleepSessionId <= 0L) {
+      RebootRecoveryManager.recordRingingAlarm(
+        context = this,
+        alarmId = alarmId,
+        label = cachedLabel,
+        difficulty = cachedDifficulty,
+        requiredCorrectCount = cachedRequiredCount,
+        useDeviceVolume = cachedUseDeviceVolume,
+        volumePercent = cachedVolumePercent,
+        vibrate = shouldVibrate,
+        qrRequired = cachedQrRequired,
+      )
+    } else if (cachedAntiOversleepSessionId > 0L) {
+      // Anti-oversleep sessions manage their own reboot policy independently.
+      RebootRecoveryManager.clearRingingAlarm(this)
+    }
 
     currentAlarmId = alarmId
     currentTriggerId = triggerId
@@ -450,42 +513,8 @@ class AlarmService : Service() {
     }
   }
 
-  /**
-   * Restores the alarm stream volume and ringer mode the app overrode while ringing.
-   * Safe to call when nothing was saved (e.g. the user chose device volume).
-   */
   private fun restoreSystemAudioState() {
-    val prefs = getSharedPreferences(AUDIO_RESTORE_PREFS, Context.MODE_PRIVATE)
-    if (!prefs.getBoolean(KEY_AUDIO_STATE_SAVED, false)) return
-
-    val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    if (audioManager != null) {
-      val originalVolume = prefs.getInt(KEY_ORIGINAL_ALARM_VOLUME, -1)
-      val maxVolume = try {
-        audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-      } catch (e: Exception) {
-        Log.w("AlarmService", "Could not read max alarm volume", e)
-        -1
-      }
-      if (originalVolume in 0..maxVolume) {
-        try {
-          audioManager.setStreamVolume(AudioManager.STREAM_ALARM, originalVolume, 0)
-        } catch (e: Exception) {
-          Log.w("AlarmService", "Could not restore alarm volume", e)
-        }
-      }
-
-      val originalRingerMode = prefs.getInt(KEY_ORIGINAL_RINGER_MODE, -1)
-      if (originalRingerMode != -1) {
-        try {
-          audioManager.ringerMode = originalRingerMode
-        } catch (e: Exception) {
-          Log.w("AlarmService", "Could not restore ringer mode", e)
-        }
-      }
-    }
-
-    prefs.edit().clear().commit()
+    Companion.restoreSystemAudioState(this)
     systemAudioStateSaved = false
   }
 

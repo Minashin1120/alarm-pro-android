@@ -10,6 +10,7 @@ import com.example.data.AppDatabase
 import com.example.data.model.AlarmEntity
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -27,9 +28,11 @@ class AlarmReceiver : BroadcastReceiver() {
     wakeLock?.acquire(60_000L) // 1 minute timeout safeguard
 
     val intentPayload = extractIntentPayload(intent)
+    val isBootRecovery = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_BOOT_RECOVERY, false)
     val isExistingSessionTrigger =
       intentPayload.antiOversleepSessionId > 0L && intentPayload.antiOversleepStep >= 0
-    val isLockScreenTest = intentPayload.alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID
+    val isLockScreenTest = intentPayload.alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID ||
+      intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false)
 
     CoroutineScope(Dispatchers.IO).launch {
       try {
@@ -37,7 +40,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
         var dbAlarm: AlarmEntity? = null
         var dbLookupSucceeded = false
-        if (!isExistingSessionTrigger && !isLockScreenTest && intentPayload.alarmId > 0L) {
+        if (!isBootRecovery && !isExistingSessionTrigger && !isLockScreenTest && intentPayload.alarmId > 0L) {
           try {
             dbAlarm = db.alarmDao().getAlarmById(intentPayload.alarmId)
             dbLookupSucceeded = true
@@ -51,6 +54,16 @@ class AlarmReceiver : BroadcastReceiver() {
         } else {
           null
         }
+        val pendingBootRecovery = if (isBootRecovery) {
+          RebootRecoveryManager.getPendingRingingAlarm(appContext)
+        } else {
+          null
+        }
+        val resumeAfterRebootEnabled = if (isBootRecovery) {
+          RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
+        } else {
+          false
+        }
 
         when (
           val decision = AlarmTriggerResolver.resolve(
@@ -60,6 +73,9 @@ class AlarmReceiver : BroadcastReceiver() {
             dbAlarm = dbAlarm,
             dbLookupSucceeded = dbLookupSucceeded,
             activeSession = activeSession,
+            isBootRecovery = isBootRecovery,
+            pendingBootRecovery = pendingBootRecovery,
+            resumeAfterRebootEnabled = resumeAfterRebootEnabled,
           )
         ) {
           is AlarmTriggerDecision.IgnoreAndCancelAlarm -> {
@@ -70,8 +86,13 @@ class AlarmReceiver : BroadcastReceiver() {
             AlarmScheduler.cancelAntiOversleepFollowup(appContext)
           }
 
+          AlarmTriggerDecision.IgnoreAndCancelBootRecovery -> {
+            AlarmScheduler.cancelBootRecoveryAlarm(appContext)
+            RebootRecoveryManager.clearRingingAlarm(appContext)
+          }
+
           is AlarmTriggerDecision.Fire -> {
-            fireAlarm(appContext, db, decision)
+            fireAlarm(appContext, db, decision, isTestAlarm = isLockScreenTest)
           }
         }
       } catch (_: Exception) {
@@ -122,6 +143,7 @@ class AlarmReceiver : BroadcastReceiver() {
     context: Context,
     db: AppDatabase,
     decision: AlarmTriggerDecision.Fire,
+    isTestAlarm: Boolean = false,
   ) {
     val payload = decision.payload
     var activeSessionId = payload.antiOversleepSessionId
@@ -180,6 +202,7 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, activeStep)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, activeTotal)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, activeIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -206,6 +229,7 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, activeStep)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, activeTotal)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, activeIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
     context.startActivity(activityIntent)
 

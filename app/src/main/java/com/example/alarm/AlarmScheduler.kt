@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import com.example.data.model.AlarmEntity
 import com.example.util.AntiOversleepSession
+import com.example.util.RingingAlarmSnapshot
 import java.util.Calendar
 import java.util.concurrent.atomic.AtomicLong
 
@@ -29,9 +30,12 @@ object AlarmScheduler {
   const val EXTRA_ANTI_OVERSLEEP_TOTAL = "extra_anti_oversleep_total"
   const val EXTRA_TRIGGER_ID = "extra_trigger_id"
   const val EXTRA_IS_FOCUS_RECLAIM = "extra_is_focus_reclaim"
+  const val EXTRA_IS_TEST_ALARM = "extra_is_test_alarm"
+  const val EXTRA_IS_BOOT_RECOVERY = "extra_is_boot_recovery"
 
   const val LOCK_SCREEN_TEST_ALARM_ID = 999999L
   private const val FOLLOWUP_REQUEST_CODE = 888888
+  private const val BOOT_RECOVERY_REQUEST_CODE = 888889
   private val triggerIdCounter = AtomicLong(0L)
 
   fun nextTriggerId(): Long {
@@ -118,6 +122,43 @@ object AlarmScheduler {
 
   fun cancelAntiOversleepFollowup(context: Context) {
     cancelPendingBroadcast(context, FOLLOWUP_REQUEST_CODE)
+  }
+
+  fun scheduleBootRecoveryAlarm(
+    context: Context,
+    snapshot: RingingAlarmSnapshot,
+    triggerAtMillis: Long,
+  ) {
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+
+    cancelBootRecoveryAlarm(context)
+
+    val intent = Intent(context, AlarmReceiver::class.java).apply {
+      action = ACTION_ALARM_TRIGGER
+      putExtra(EXTRA_ALARM_ID, snapshot.alarmId)
+      putExtra(EXTRA_ALARM_LABEL, snapshot.label)
+      putExtra(EXTRA_DIFFICULTY, snapshot.difficulty)
+      putExtra(EXTRA_REQUIRED_COUNT, snapshot.requiredCorrectCount)
+      putExtra(EXTRA_USE_DEVICE_VOLUME, snapshot.useDeviceVolume)
+      putExtra(EXTRA_VOLUME_PERCENT, snapshot.volumePercent)
+      putExtra(EXTRA_VIBRATE, snapshot.vibrate)
+      putExtra(EXTRA_QR_REQUIRED, snapshot.qrRequired)
+      putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, false)
+      putExtra(EXTRA_IS_BOOT_RECOVERY, true)
+    }
+
+    val pendingIntent = PendingIntent.getBroadcast(
+      context,
+      BOOT_RECOVERY_REQUEST_CODE,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
+  }
+
+  fun cancelBootRecoveryAlarm(context: Context) {
+    cancelPendingBroadcast(context, BOOT_RECOVERY_REQUEST_CODE)
   }
 
   private fun scheduleExactOrFallback(
@@ -235,6 +276,7 @@ object AlarmScheduler {
       putExtra(EXTRA_QR_REQUIRED, alarm.qrRequired)
       // Do not trigger anti-oversleep lock during a manual test run.
       putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, false)
+      putExtra(EXTRA_IS_TEST_ALARM, true)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(

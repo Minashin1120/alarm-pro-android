@@ -126,6 +126,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, alarm.qrRequired)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -149,6 +150,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, alarm.qrRequired)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
     context.startActivity(activityIntent)
   }

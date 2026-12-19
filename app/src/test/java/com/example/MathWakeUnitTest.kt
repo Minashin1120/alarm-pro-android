@@ -15,6 +15,9 @@ import com.example.util.AntiOversleepBootAction
 import com.example.util.AntiOversleepPhase
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.QrUnlockPayload
+import com.example.util.RebootRecoveryPolicy
+import com.example.util.RingingAlarmBootAction
+import com.example.util.RingingAlarmSnapshot
 import com.example.util.decodeLuminance
 import com.example.util.extractLuminance
 import com.google.zxing.BarcodeFormat
@@ -409,7 +412,7 @@ class MathWakeUnitTest {
   }
 
   @Test
-  fun testAntiOversleepStateMachine_bootRecoveryHandlesFutureOverdueAndRinging() {
+  fun testAntiOversleepStateMachine_bootRecoveryDefaultsToClearAndSupportsOptIn() {
     val initial = AntiOversleepStateMachine.startInitialSession(
       existing = null,
       sessionId = 55L,
@@ -424,26 +427,240 @@ class MathWakeUnitTest {
       intervalMinutes = 5,
       repeatCount = 2,
       nowMillis = 10_000L,
+      bootCount = 10,
     )!!
 
-    // Rebooted while initial alarm was ringing -> trigger immediately.
-    val ringingAction = AntiOversleepStateMachine.resolveBootAction(initial, 15_000L)
+    val waiting = AntiOversleepStateMachine.onAlarmDismissed(initial, 55L, 0, 20_000L)!!
+
+    // Default (resumeAfterReboot = false): clear session without retrying for every active phase.
+    assertFalse(RebootRecoveryPolicy.DEFAULT_RESUME_AFTER_REBOOT)
+    assertEquals(
+      AntiOversleepBootAction.ClearSession,
+      AntiOversleepStateMachine.resolveBootAction(initial, 15_000L),
+    )
+    assertEquals(
+      AntiOversleepBootAction.ClearSession,
+      AntiOversleepStateMachine.resolveBootAction(waiting, 20_000L + 60_000L),
+    )
+    assertEquals(
+      AntiOversleepBootAction.ClearSession,
+      AntiOversleepStateMachine.resolveBootAction(waiting, waiting.nextTriggerAtMillis + 1_000L),
+    )
+    assertEquals(AntiOversleepBootAction.None, AntiOversleepStateMachine.resolveBootAction(null, 100L))
+
+    // Opt-in (resumeAfterReboot = true): rebooted while initial alarm was ringing -> trigger immediately.
+    val ringingAction = AntiOversleepStateMachine.resolveBootAction(
+      initial,
+      15_000L,
+      resumeAfterReboot = true,
+    )
     assertTrue(ringingAction is AntiOversleepBootAction.TriggerImmediately)
 
-    // Rebooted while waiting and scheduled time is still in the future -> reschedule.
-    val waiting = AntiOversleepStateMachine.onAlarmDismissed(initial, 55L, 0, 20_000L)!!
-    val futureAction = AntiOversleepStateMachine.resolveBootAction(waiting, 20_000L + 60_000L)
+    // Opt-in: rebooted while waiting and scheduled time is still in the future -> reschedule.
+    val futureAction = AntiOversleepStateMachine.resolveBootAction(
+      waiting,
+      20_000L + 60_000L,
+      resumeAfterReboot = true,
+    )
     assertTrue(futureAction is AntiOversleepBootAction.ScheduleFollowup)
     assertEquals(
       waiting.nextTriggerAtMillis,
       (futureAction as AntiOversleepBootAction.ScheduleFollowup).triggerAtMillis,
     )
 
-    // Rebooted after scheduled follow-up time already passed -> trigger immediately.
-    val overdueAction = AntiOversleepStateMachine.resolveBootAction(waiting, waiting.nextTriggerAtMillis + 1_000L)
+    // Opt-in: rebooted after scheduled follow-up time already passed -> trigger immediately.
+    val overdueAction = AntiOversleepStateMachine.resolveBootAction(
+      waiting,
+      waiting.nextTriggerAtMillis + 1_000L,
+      resumeAfterReboot = true,
+    )
     assertTrue(overdueAction is AntiOversleepBootAction.TriggerImmediately)
 
-    assertEquals(AntiOversleepBootAction.None, AntiOversleepStateMachine.resolveBootAction(null, 100L))
+    assertEquals(
+      AntiOversleepBootAction.None,
+      AntiOversleepStateMachine.resolveBootAction(null, 100L, resumeAfterReboot = true),
+    )
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_discardsStaleSessionOnlyAfterRebootWhenDisabled() {
+    val session = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 88L,
+      sourceAlarmId = 4L,
+      label = "起床",
+      difficulty = "MEDIUM",
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 10_000L,
+      bootCount = 12,
+    )!!
+
+    // Same boot (e.g. app process killed without reboot): never discard.
+    assertFalse(
+      AntiOversleepStateMachine.shouldDiscardStaleSession(
+        session = session,
+        currentBootCount = 12,
+        resumeAfterReboot = false,
+      )
+    )
+    // Reboot occurred and recovery is off (default): discard immediately.
+    assertTrue(
+      AntiOversleepStateMachine.shouldDiscardStaleSession(
+        session = session,
+        currentBootCount = 13,
+        resumeAfterReboot = false,
+      )
+    )
+    // Reboot occurred but user opted in: keep session.
+    assertFalse(
+      AntiOversleepStateMachine.shouldDiscardStaleSession(
+        session = session,
+        currentBootCount = 13,
+        resumeAfterReboot = true,
+      )
+    )
+    // Unknown boot count (-1): do not falsely discard.
+    assertFalse(
+      AntiOversleepStateMachine.shouldDiscardStaleSession(
+        session = session.copy(bootCount = -1),
+        currentBootCount = 13,
+        resumeAfterReboot = false,
+      )
+    )
+    assertFalse(
+      AntiOversleepStateMachine.shouldDiscardStaleSession(
+        session = session,
+        currentBootCount = -1,
+        resumeAfterReboot = false,
+      )
+    )
+  }
+
+  @Test
+  fun testRebootRecoveryPolicy_regularRingingAlarmDefaultsToDiscardAndSupportsOptIn() {
+    val snapshot = RingingAlarmSnapshot(
+      alarmId = 9L,
+      label = "朝の起床",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 4,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
+      bootCount = 5,
+    )
+
+    assertEquals(
+      RingingAlarmBootAction.None,
+      RebootRecoveryPolicy.resolveRingingAlarmBootAction(null, resumeAfterReboot = false),
+    )
+    assertEquals(
+      RingingAlarmBootAction.None,
+      RebootRecoveryPolicy.resolveRingingAlarmBootAction(null, resumeAfterReboot = true),
+    )
+    assertEquals(
+      RingingAlarmBootAction.Discard,
+      RebootRecoveryPolicy.resolveRingingAlarmBootAction(snapshot, resumeAfterReboot = false),
+    )
+    assertEquals(
+      RingingAlarmBootAction.RetryImmediately(snapshot),
+      RebootRecoveryPolicy.resolveRingingAlarmBootAction(snapshot, resumeAfterReboot = true),
+    )
+
+    assertFalse(
+      RebootRecoveryPolicy.shouldDiscardStaleRingingAlarm(
+        snapshot = snapshot,
+        currentBootCount = 5,
+        resumeAfterReboot = false,
+      )
+    )
+    assertTrue(
+      RebootRecoveryPolicy.shouldDiscardStaleRingingAlarm(
+        snapshot = snapshot,
+        currentBootCount = 6,
+        resumeAfterReboot = false,
+      )
+    )
+    assertFalse(
+      RebootRecoveryPolicy.shouldDiscardStaleRingingAlarm(
+        snapshot = snapshot,
+        currentBootCount = 6,
+        resumeAfterReboot = true,
+      )
+    )
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_bootRecoveryFiresOnlyWhenEnabledAndPending() {
+    val snapshot = RingingAlarmSnapshot(
+      alarmId = 15L,
+      label = "平日アラーム",
+      difficulty = MathProblemGenerator.DIFF_EXPERT,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      bootCount = 7,
+    )
+    val dummyPayload = AlarmTriggerPayload.fromRingingAlarmSnapshot(snapshot)
+
+    // Recovery disabled -> ignore and cancel.
+    assertEquals(
+      AlarmTriggerDecision.IgnoreAndCancelBootRecovery,
+      AlarmTriggerResolver.resolve(
+        intentPayload = dummyPayload,
+        isLockScreenTest = false,
+        isExistingSessionTrigger = false,
+        dbAlarm = null,
+        dbLookupSucceeded = false,
+        activeSession = null,
+        isBootRecovery = true,
+        pendingBootRecovery = snapshot,
+        resumeAfterRebootEnabled = false,
+      ),
+    )
+
+    // Recovery enabled but no pending snapshot -> ignore and cancel.
+    assertEquals(
+      AlarmTriggerDecision.IgnoreAndCancelBootRecovery,
+      AlarmTriggerResolver.resolve(
+        intentPayload = dummyPayload,
+        isLockScreenTest = false,
+        isExistingSessionTrigger = false,
+        dbAlarm = null,
+        dbLookupSucceeded = false,
+        activeSession = null,
+        isBootRecovery = true,
+        pendingBootRecovery = null,
+        resumeAfterRebootEnabled = true,
+      ),
+    )
+
+    // Recovery enabled with pending snapshot -> fire without modifying DB or starting a new session.
+    val decision = AlarmTriggerResolver.resolve(
+      intentPayload = dummyPayload,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
+      activeSession = null,
+      isBootRecovery = true,
+      pendingBootRecovery = snapshot,
+      resumeAfterRebootEnabled = true,
+    )
+    assertTrue(decision is AlarmTriggerDecision.Fire)
+    val fire = decision as AlarmTriggerDecision.Fire
+    assertEquals(15L, fire.payload.alarmId)
+    assertEquals(MathProblemGenerator.DIFF_EXPERT, fire.payload.difficulty)
+    assertFalse(fire.shouldStartAntiOversleepSession)
+    assertEquals(AlarmPostFireAction.None, fire.postFireAction)
   }
 
   @Test

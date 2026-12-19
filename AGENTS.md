@@ -134,6 +134,7 @@ app/src/main/java/com/example/
     ├── AccessibilityServiceList.kt  # ENABLED_ACCESSIBILITY_SERVICES の純粋ロジック
     ├── AntiOversleepState.kt        # 二度寝対策セッションの状態遷移（純粋ロジック）
     ├── AntiOversleepManager.kt      # 二度寝対策の永続化・再鳴動・アプリロック制御
+    ├── RebootRecoveryManager.kt     # 端末再起動時の再試行設定（既定OFF）と復元・破棄制御
     ├── QrUnlockPayload.kt           # QRペイロードの生成・検証（純粋ロジック）
     ├── QrUnlockManager.kt           # 端末内トークンの保存
     └── QrCode*.kt                   # QR生成・デコード・印刷/共有
@@ -259,7 +260,8 @@ AlarmScheduler.scheduleAlarm()
 - さらに `AntiOversleepLockdownController` がシステム設定・アンインストールからの迂回を二層で防止する：
   - **Device Owner あり**: セッション中は `setUninstallBlocked`、`DISALLOW_UNINSTALL_APPS`、`DISALLOW_APPS_CONTROL`（強制停止・データ消去・権限変更・無効化）、`DISALLOW_SAFE_BOOT`、`DISALLOW_CONFIG_DATE_TIME`（API 28+）を適用し、完了時に元の状態へ復元する。
   - **Device Owner なし**: `PowerMenuBlockerAccessibilityService` を最終アラーム解除まで維持し、設定アプリ・ユーザー補助設定・パッケージインストーラ（アンインストール）・権限コントローラ・OEM セキュリティセンター・端末管理者解除画面を開いた瞬間に遮断してロック画面へ戻す（`WRITE_SECURE_SETTINGS` がある端末では自動有効化・強制解除時の再有効化・完了後の自動オフを行う）。
-  - 待機中に `AlarmService.isAlarmActive` は true にしない。通常アイドル時（ロック解除後）は Accessibility を必ずオフに戻す。再起動時は `BootReceiver` が `AntiOversleepManager.recoverAfterBoot()` で待機中の再鳴動や未処理の鳴動と保護状態を復元する。
+  - 待機中に `AlarmService.isAlarmActive` は true にしない。通常アイドル時（ロック解除後）は Accessibility を必ずオフに戻す。
+  - **端末再起動時の挙動（既定OFF・任意設定）**: `RebootRecoveryManager` の「端末再起動後の自動再開」は既定でオフ。アラーム鳴動中または二度寝対策待機中に端末再起動が成功した場合、既定では再鳴動・再試行やロック復元を行わず、セッション・保護・音量上書き等をすべてクリーンアップして終了する（`Settings.Global.BOOT_COUNT` による検知と `BootReceiver` の両方で処理）。脱出防止セットアップ画面から任意でオンにした場合のみ、再起動後にアラームの再鳴動や二度寝対策の継続を行う。
 - テスト鳴動（即時テスト／ロック画面テスト）では二度寝対策ロックを発動しない。
 
 ### 権限状態

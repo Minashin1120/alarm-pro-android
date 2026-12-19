@@ -4,6 +4,7 @@ import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
 import com.example.util.AntiOversleepSession
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.RingingAlarmSnapshot
 
 /**
  * Snapshot of all alarm configuration values needed to start [AlarmService] and
@@ -67,6 +68,20 @@ data class AlarmTriggerPayload(
         antiOversleepTotal = session.totalRepeats.coerceAtLeast(1),
       )
     }
+
+    fun fromRingingAlarmSnapshot(snapshot: RingingAlarmSnapshot): AlarmTriggerPayload {
+      return AlarmTriggerPayload(
+        alarmId = snapshot.alarmId,
+        label = snapshot.label,
+        difficulty = AlarmTriggerResolver.normalizeDifficulty(snapshot.difficulty),
+        requiredCorrectCount = snapshot.requiredCorrectCount.coerceAtLeast(1),
+        useDeviceVolume = snapshot.useDeviceVolume,
+        volumePercent = snapshot.volumePercent.coerceIn(0, 100),
+        vibrate = snapshot.vibrate,
+        qrRequired = snapshot.qrRequired,
+        antiOversleepEnabled = false,
+      )
+    }
   }
 }
 
@@ -87,6 +102,8 @@ sealed class AlarmTriggerDecision {
   data class IgnoreAndCancelAlarm(val alarmId: Long) : AlarmTriggerDecision()
 
   data object IgnoreAndCancelFollowup : AlarmTriggerDecision()
+
+  data object IgnoreAndCancelBootRecovery : AlarmTriggerDecision()
 }
 
 /**
@@ -105,7 +122,21 @@ object AlarmTriggerResolver {
     dbAlarm: AlarmEntity?,
     dbLookupSucceeded: Boolean,
     activeSession: AntiOversleepSession?,
+    isBootRecovery: Boolean = false,
+    pendingBootRecovery: RingingAlarmSnapshot? = null,
+    resumeAfterRebootEnabled: Boolean = false,
   ): AlarmTriggerDecision {
+    if (isBootRecovery) {
+      if (!resumeAfterRebootEnabled || pendingBootRecovery == null) {
+        return AlarmTriggerDecision.IgnoreAndCancelBootRecovery
+      }
+      return AlarmTriggerDecision.Fire(
+        payload = AlarmTriggerPayload.fromRingingAlarmSnapshot(pendingBootRecovery),
+        shouldStartAntiOversleepSession = false,
+        postFireAction = AlarmPostFireAction.None,
+      )
+    }
+
     if (isExistingSessionTrigger) {
       if (activeSession == null || activeSession.sessionId != intentPayload.antiOversleepSessionId) {
         return AlarmTriggerDecision.IgnoreAndCancelFollowup
