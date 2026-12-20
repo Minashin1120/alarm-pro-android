@@ -28,7 +28,15 @@ data class AlarmEntity(
   @ColumnInfo(defaultValue = "5")
   val antiOversleepIntervalMinutes: Int = 5,
   @ColumnInfo(defaultValue = "3")
-  val antiOversleepRepeatCount: Int = 3
+  val antiOversleepRepeatCount: Int = 3,
+  // Third-sleep prevention mode: runs after the anti-oversleep phase finishes, keeping the app
+  // locked with the same re-fire behavior until the final third-sleep alarm is dismissed.
+  @ColumnInfo(defaultValue = "0")
+  val thirdSleepEnabled: Boolean = false,
+  @ColumnInfo(defaultValue = "5")
+  val thirdSleepIntervalMinutes: Int = 5,
+  @ColumnInfo(defaultValue = "3")
+  val thirdSleepRepeatCount: Int = 3
 ) {
   val formattedTime: String
     get() = "%02d:%02d".format(hour, minute)

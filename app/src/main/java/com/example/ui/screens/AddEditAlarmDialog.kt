@@ -77,6 +77,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.AlarmEntity
 import com.example.ui.theme.AmberPrimary
+import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.OrangeAccent
 import com.example.ui.theme.SkyInfo
@@ -125,6 +126,25 @@ fun AddEditAlarmDialog(
     mutableIntStateOf(
       AntiOversleepStateMachine.clampRepeatCount(
         initialAlarm?.antiOversleepRepeatCount
+          ?: AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
+      )
+    )
+  }
+  var thirdSleepEnabled by remember(alarmKey) {
+    mutableStateOf(initialAlarm?.thirdSleepEnabled ?: false)
+  }
+  var thirdSleepIntervalMinutes by remember(alarmKey) {
+    mutableIntStateOf(
+      AntiOversleepStateMachine.clampIntervalMinutes(
+        initialAlarm?.thirdSleepIntervalMinutes
+          ?: AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES
+      )
+    )
+  }
+  var thirdSleepRepeatCount by remember(alarmKey) {
+    mutableIntStateOf(
+      AntiOversleepStateMachine.clampRepeatCount(
+        initialAlarm?.thirdSleepRepeatCount
           ?: AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
       )
     )
@@ -792,6 +812,234 @@ fun AddEditAlarmDialog(
                   color = Slate400,
                   lineHeight = 15.sp
                 )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Third-sleep prevention (nested under anti-oversleep)
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Slate900)
+                    .border(
+                      1.dp,
+                      if (thirdSleepEnabled) CrimsonAlarm.copy(alpha = 0.6f) else Slate800,
+                      RoundedCornerShape(12.dp)
+                    )
+                    .padding(12.dp)
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(
+                        text = "三度寝対策（二度寝対策後に実行）",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Slate100
+                      )
+                      Text(
+                        text = if (thirdSleepEnabled) {
+                          "完了の${thirdSleepIntervalMinutes}分後に同じ設定で再鳴動 × ${thirdSleepRepeatCount}回"
+                        } else {
+                          "オフ（二度寝対策の完了でロック解除）"
+                        },
+                        fontSize = 11.sp,
+                        color = if (thirdSleepEnabled) CrimsonAlarm else Slate400
+                      )
+                    }
+                    Switch(
+                      checked = thirdSleepEnabled,
+                      onCheckedChange = { thirdSleepEnabled = it },
+                      modifier = Modifier.testTag("third_sleep_switch"),
+                      colors = SwitchDefaults.colors(
+                        checkedThumbColor = CrimsonAlarm,
+                        checkedTrackColor = Slate800
+                      )
+                    )
+                  }
+
+                  AnimatedVisibility(visible = thirdSleepEnabled) {
+                    Column(modifier = Modifier.padding(top = 12.dp)) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                      ) {
+                        Text(
+                          text = "三度寝対策までの時間",
+                          fontSize = 12.sp,
+                          color = Slate200
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          IconButton(
+                            onClick = {
+                              thirdSleepIntervalMinutes = AntiOversleepStateMachine
+                                .clampIntervalMinutes(thirdSleepIntervalMinutes - 1)
+                            },
+                            modifier = Modifier
+                              .size(30.dp)
+                              .clip(CircleShape)
+                              .background(Slate800)
+                          ) {
+                            Icon(
+                              imageVector = Icons.Default.Remove,
+                              contentDescription = "間隔を減らす",
+                              tint = Slate200,
+                              modifier = Modifier.size(16.dp)
+                            )
+                          }
+                          Text(
+                            text = "${thirdSleepIntervalMinutes}分後",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = CrimsonAlarm,
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                          )
+                          IconButton(
+                            onClick = {
+                              thirdSleepIntervalMinutes = AntiOversleepStateMachine
+                                .clampIntervalMinutes(thirdSleepIntervalMinutes + 1)
+                            },
+                            modifier = Modifier
+                              .size(30.dp)
+                              .clip(CircleShape)
+                              .background(Slate800)
+                          ) {
+                            Icon(
+                              imageVector = Icons.Default.Add,
+                              contentDescription = "間隔を増やす",
+                              tint = Slate200,
+                              modifier = Modifier.size(16.dp)
+                            )
+                          }
+                        }
+                      }
+
+                      Spacer(modifier = Modifier.height(8.dp))
+
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        listOf(3, 5, 10, 15, 30).forEach { mins ->
+                          val isSelected = thirdSleepIntervalMinutes == mins
+                          Box(
+                            modifier = Modifier
+                              .weight(1f)
+                              .clip(RoundedCornerShape(8.dp))
+                              .background(if (isSelected) CrimsonAlarm else Slate800)
+                              .clickable { thirdSleepIntervalMinutes = mins }
+                              .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                          ) {
+                            Text(
+                              text = "${mins}分",
+                              fontSize = 11.sp,
+                              fontWeight = FontWeight.Bold,
+                              color = if (isSelected) Color.White else Slate200
+                            )
+                          }
+                        }
+                      }
+
+                      Spacer(modifier = Modifier.height(14.dp))
+
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                      ) {
+                        Text(
+                          text = "三度寝対策の繰り返し回数",
+                          fontSize = 12.sp,
+                          color = Slate200
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          IconButton(
+                            onClick = {
+                              thirdSleepRepeatCount = AntiOversleepStateMachine
+                                .clampRepeatCount(thirdSleepRepeatCount - 1)
+                            },
+                            modifier = Modifier
+                              .size(30.dp)
+                              .clip(CircleShape)
+                              .background(Slate800)
+                          ) {
+                            Icon(
+                              imageVector = Icons.Default.Remove,
+                              contentDescription = "回数を減らす",
+                              tint = Slate200,
+                              modifier = Modifier.size(16.dp)
+                            )
+                          }
+                          Text(
+                            text = "${thirdSleepRepeatCount}回",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = CrimsonAlarm,
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                          )
+                          IconButton(
+                            onClick = {
+                              thirdSleepRepeatCount = AntiOversleepStateMachine
+                                .clampRepeatCount(thirdSleepRepeatCount + 1)
+                            },
+                            modifier = Modifier
+                              .size(30.dp)
+                              .clip(CircleShape)
+                              .background(Slate800)
+                          ) {
+                            Icon(
+                              imageVector = Icons.Default.Add,
+                              contentDescription = "回数を増やす",
+                              tint = Slate200,
+                              modifier = Modifier.size(16.dp)
+                            )
+                          }
+                        }
+                      }
+
+                      Spacer(modifier = Modifier.height(8.dp))
+
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        listOf(1, 2, 3, 5).forEach { count ->
+                          val isSelected = thirdSleepRepeatCount == count
+                          Box(
+                            modifier = Modifier
+                              .weight(1f)
+                              .clip(RoundedCornerShape(8.dp))
+                              .background(if (isSelected) CrimsonAlarm else Slate800)
+                              .clickable { thirdSleepRepeatCount = count }
+                              .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                          ) {
+                            Text(
+                              text = "${count}回",
+                              fontSize = 11.sp,
+                              fontWeight = FontWeight.Bold,
+                              color = if (isSelected) Color.White else Slate200
+                            )
+                          }
+                        }
+                      }
+
+                      Spacer(modifier = Modifier.height(10.dp))
+
+                      Text(
+                        text = "※二度寝対策の最後（${antiOversleepRepeatCount}回目）を停止したあとロックを維持したまま、${thirdSleepIntervalMinutes}分ごとに同じ設定で三度寝対策アラームを${thirdSleepRepeatCount}回鳴らします。",
+                        fontSize = 11.sp,
+                        color = Slate400,
+                        lineHeight = 15.sp
+                      )
+                    }
+                  }
+                }
               }
             }
           }
@@ -983,7 +1231,10 @@ fun AddEditAlarmDialog(
                 qrRequired = qrRequired,
                 antiOversleepEnabled = antiOversleepEnabled,
                 antiOversleepIntervalMinutes = antiOversleepIntervalMinutes,
-                antiOversleepRepeatCount = antiOversleepRepeatCount
+                antiOversleepRepeatCount = antiOversleepRepeatCount,
+                thirdSleepEnabled = antiOversleepEnabled && thirdSleepEnabled,
+                thirdSleepIntervalMinutes = thirdSleepIntervalMinutes,
+                thirdSleepRepeatCount = thirdSleepRepeatCount
               )
               onSave(alarm)
             },

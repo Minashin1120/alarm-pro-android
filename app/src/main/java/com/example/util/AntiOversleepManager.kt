@@ -48,6 +48,10 @@ object AntiOversleepManager {
   private const val KEY_NEXT_TRIGGER_AT = "next_trigger_at"
   private const val KEY_STARTED_AT = "started_at"
   private const val KEY_BOOT_COUNT = "boot_count"
+  private const val KEY_STAGE = "stage"
+  private const val KEY_THIRD_SLEEP_ENABLED = "third_sleep_enabled"
+  private const val KEY_THIRD_SLEEP_INTERVAL_MINUTES = "third_sleep_interval_minutes"
+  private const val KEY_THIRD_SLEEP_REPEAT_COUNT = "third_sleep_repeat_count"
 
   @Synchronized
   fun getActiveSession(context: Context): AntiOversleepSession? {
@@ -78,6 +82,13 @@ object AntiOversleepManager {
       AntiOversleepPhase.INITIAL_RINGING
     }
 
+    val stageName = prefs.getString(KEY_STAGE, AntiOversleepStage.SECOND_SLEEP.name)
+    val stage = try {
+      AntiOversleepStage.valueOf(stageName ?: AntiOversleepStage.SECOND_SLEEP.name)
+    } catch (_: IllegalArgumentException) {
+      AntiOversleepStage.SECOND_SLEEP
+    }
+
     return AntiOversleepSession(
       sessionId = sessionId,
       sourceAlarmId = prefs.getLong(KEY_SOURCE_ALARM_ID, -1L),
@@ -99,6 +110,14 @@ object AntiOversleepManager {
       nextTriggerAtMillis = prefs.getLong(KEY_NEXT_TRIGGER_AT, 0L),
       startedAtMillis = prefs.getLong(KEY_STARTED_AT, 0L),
       bootCount = prefs.getInt(KEY_BOOT_COUNT, -1),
+      stage = stage,
+      thirdSleepEnabled = prefs.getBoolean(KEY_THIRD_SLEEP_ENABLED, false),
+      thirdSleepIntervalMinutes = AntiOversleepStateMachine.clampIntervalMinutes(
+        prefs.getInt(KEY_THIRD_SLEEP_INTERVAL_MINUTES, AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES)
+      ),
+      thirdSleepRepeatCount = AntiOversleepStateMachine.clampRepeatCount(
+        prefs.getInt(KEY_THIRD_SLEEP_REPEAT_COUNT, AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT)
+      ),
     )
   }
 
@@ -121,6 +140,9 @@ object AntiOversleepManager {
     qrRequired: Boolean,
     intervalMinutes: Int,
     repeatCount: Int,
+    thirdSleepEnabled: Boolean = false,
+    thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
+    thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
   ): AntiOversleepSession? {
     val existing = getActiveSession(context)
     val now = System.currentTimeMillis()
@@ -139,6 +161,9 @@ object AntiOversleepManager {
       repeatCount = repeatCount,
       nowMillis = now,
       bootCount = RebootRecoveryManager.currentBootCount(context),
+      thirdSleepEnabled = thirdSleepEnabled,
+      thirdSleepIntervalMinutes = thirdSleepIntervalMinutes,
+      thirdSleepRepeatCount = thirdSleepRepeatCount,
     ) ?: return null
 
     persistSession(context, created)
@@ -319,6 +344,10 @@ object AntiOversleepManager {
         putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, session.currentStep)
         putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, session.totalRepeats)
         putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, session.intervalMinutes)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, session.stage.name)
+        putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
+        putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
+        putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
       }
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -348,6 +377,10 @@ object AntiOversleepManager {
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, session.currentStep)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, session.totalRepeats)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, session.intervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, session.stage.name)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
     }
     try {
       appContext.startActivity(activityIntent)
@@ -377,6 +410,10 @@ object AntiOversleepManager {
       .putLong(KEY_NEXT_TRIGGER_AT, session.nextTriggerAtMillis)
       .putLong(KEY_STARTED_AT, session.startedAtMillis)
       .putInt(KEY_BOOT_COUNT, session.bootCount)
+      .putString(KEY_STAGE, session.stage.name)
+      .putBoolean(KEY_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
+      .putInt(KEY_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
+      .putInt(KEY_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
       .commit()
   }
 
@@ -422,9 +459,10 @@ object AntiOversleepManager {
       "まもなく"
     }
 
+    val stageLabel = session.stage.displayName
     val notification = NotificationCompat.Builder(appContext, NOTIFICATION_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("二度寝対策ロック中（残り ${session.remainingRepeats}/${session.totalRepeats} 回）")
+      .setContentTitle("${stageLabel}ロック中（残り ${session.remainingRepeats}/${session.totalRepeats} 回）")
       .setContentText("次回 $timeText に「${session.label}」が再鳴動します。完了まで設定・アンインストールを制限中です。")
       .setOngoing(true)
       .setAutoCancel(false)

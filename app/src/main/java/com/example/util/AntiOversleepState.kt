@@ -14,10 +14,32 @@ enum class AntiOversleepPhase {
 }
 
 /**
+ * Which post-alarm prevention stage the active session is currently running.
+ *
+ * - [SECOND_SLEEP]: Initial alarm and the 二度寝対策 follow-up sequence.
+ * - [THIRD_SLEEP]: The 三度寝対策 follow-up sequence started after [SECOND_SLEEP] completes.
+ */
+enum class AntiOversleepStage {
+  SECOND_SLEEP,
+  THIRD_SLEEP,
+  ;
+
+  val isThirdSleep: Boolean
+    get() = this == THIRD_SLEEP
+
+  val displayName: String
+    get() = when (this) {
+      SECOND_SLEEP -> "二度寝対策"
+      THIRD_SLEEP -> "三度寝対策"
+    }
+}
+
+/**
  * Snapshot of an active anti-oversleep session.
  *
  * While a session exists, the app stays completely locked so the user cannot edit,
- * disable, or delete alarms until the final follow-up alarm is dismissed.
+ * disable, or delete alarms until the final follow-up alarm (including third-sleep prevention,
+ * if enabled) is dismissed.
  */
 data class AntiOversleepSession(
   val sessionId: Long,
@@ -39,8 +61,12 @@ data class AntiOversleepSession(
   val startedAtMillis: Long,
   // System BOOT_COUNT at the time this session was persisted; -1 if unavailable.
   val bootCount: Int = -1,
+  val stage: AntiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+  val thirdSleepEnabled: Boolean = false,
+  val thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
+  val thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
 ) {
-  /** Number of follow-up alarms already dismissed. */
+  /** Number of follow-up alarms already dismissed in the current stage. */
   val completedRepeats: Int
     get() = when (phase) {
       AntiOversleepPhase.INITIAL_RINGING -> 0
@@ -48,9 +74,13 @@ data class AntiOversleepSession(
       AntiOversleepPhase.FOLLOWUP_RINGING -> (currentStep - 1).coerceAtLeast(0)
     }
 
-  /** Number of follow-up alarms still remaining to be dismissed. */
+  /** Number of follow-up alarms still remaining to be dismissed in the current stage. */
   val remainingRepeats: Int
     get() = (totalRepeats - completedRepeats).coerceAtLeast(0)
+
+  /** True when dismissing the final alarm of the current stage transitions into third-sleep. */
+  val hasPendingThirdSleep: Boolean
+    get() = stage == AntiOversleepStage.SECOND_SLEEP && thirdSleepEnabled
 }
 
 /**
@@ -115,10 +145,15 @@ object AntiOversleepStateMachine {
     repeatCount: Int,
     nowMillis: Long,
     bootCount: Int = -1,
+    thirdSleepEnabled: Boolean = false,
+    thirdSleepIntervalMinutes: Int = DEFAULT_INTERVAL_MINUTES,
+    thirdSleepRepeatCount: Int = DEFAULT_REPEAT_COUNT,
   ): AntiOversleepSession? {
     if (existing != null) return null
     val safeInterval = clampIntervalMinutes(intervalMinutes)
     val safeRepeats = clampRepeatCount(repeatCount)
+    val safeThirdInterval = clampIntervalMinutes(thirdSleepIntervalMinutes)
+    val safeThirdRepeats = clampRepeatCount(thirdSleepRepeatCount)
     return AntiOversleepSession(
       sessionId = sessionId,
       sourceAlarmId = sourceAlarmId,
@@ -136,6 +171,10 @@ object AntiOversleepStateMachine {
       nextTriggerAtMillis = 0L,
       startedAtMillis = nowMillis,
       bootCount = bootCount,
+      stage = AntiOversleepStage.SECOND_SLEEP,
+      thirdSleepEnabled = thirdSleepEnabled,
+      thirdSleepIntervalMinutes = safeThirdInterval,
+      thirdSleepRepeatCount = safeThirdRepeats,
     )
   }
 
@@ -176,6 +215,18 @@ object AntiOversleepStateMachine {
     if (current.sessionId != dismissedSessionId) return current
 
     if (dismissedStep >= current.totalRepeats) {
+      if (current.stage == AntiOversleepStage.SECOND_SLEEP && current.thirdSleepEnabled) {
+        val safeThirdInterval = clampIntervalMinutes(current.thirdSleepIntervalMinutes)
+        val safeThirdRepeats = clampRepeatCount(current.thirdSleepRepeatCount)
+        return current.copy(
+          stage = AntiOversleepStage.THIRD_SLEEP,
+          intervalMinutes = safeThirdInterval,
+          totalRepeats = safeThirdRepeats,
+          currentStep = 1,
+          phase = AntiOversleepPhase.WAITING_NEXT,
+          nextTriggerAtMillis = nowMillis + safeThirdInterval * MILLIS_PER_MINUTE,
+        )
+      }
       return null
     }
 

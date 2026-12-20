@@ -28,6 +28,10 @@ object AlarmScheduler {
   const val EXTRA_ANTI_OVERSLEEP_SESSION_ID = "extra_anti_oversleep_session_id"
   const val EXTRA_ANTI_OVERSLEEP_STEP = "extra_anti_oversleep_step"
   const val EXTRA_ANTI_OVERSLEEP_TOTAL = "extra_anti_oversleep_total"
+  const val EXTRA_ANTI_OVERSLEEP_STAGE = "extra_anti_oversleep_stage"
+  const val EXTRA_THIRD_SLEEP_ENABLED = "extra_third_sleep_enabled"
+  const val EXTRA_THIRD_SLEEP_INTERVAL_MINUTES = "extra_third_sleep_interval_minutes"
+  const val EXTRA_THIRD_SLEEP_REPEAT_COUNT = "extra_third_sleep_repeat_count"
   const val EXTRA_TRIGGER_ID = "extra_trigger_id"
   const val EXTRA_IS_FOCUS_RECLAIM = "extra_is_focus_reclaim"
   const val EXTRA_IS_TEST_ALARM = "extra_is_test_alarm"
@@ -70,6 +74,9 @@ object AlarmScheduler {
       putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, alarm.antiOversleepEnabled)
       putExtra(EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, alarm.antiOversleepIntervalMinutes)
       putExtra(EXTRA_ANTI_OVERSLEEP_REPEAT_COUNT, alarm.antiOversleepRepeatCount)
+      putExtra(EXTRA_THIRD_SLEEP_ENABLED, alarm.antiOversleepEnabled && alarm.thirdSleepEnabled)
+      putExtra(EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, alarm.thirdSleepIntervalMinutes)
+      putExtra(EXTRA_THIRD_SLEEP_REPEAT_COUNT, alarm.thirdSleepRepeatCount)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(
@@ -108,6 +115,10 @@ object AlarmScheduler {
       putExtra(EXTRA_ANTI_OVERSLEEP_SESSION_ID, session.sessionId)
       putExtra(EXTRA_ANTI_OVERSLEEP_STEP, session.currentStep)
       putExtra(EXTRA_ANTI_OVERSLEEP_TOTAL, session.totalRepeats)
+      putExtra(EXTRA_ANTI_OVERSLEEP_STAGE, session.stage.name)
+      putExtra(EXTRA_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
+      putExtra(EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
+      putExtra(EXTRA_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(

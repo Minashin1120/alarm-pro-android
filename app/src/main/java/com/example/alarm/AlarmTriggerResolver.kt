@@ -3,6 +3,7 @@ package com.example.alarm
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
 import com.example.util.AntiOversleepSession
+import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.RingingAlarmSnapshot
 
@@ -25,6 +26,10 @@ data class AlarmTriggerPayload(
   val antiOversleepSessionId: Long = 0L,
   val antiOversleepStep: Int = -1,
   val antiOversleepTotal: Int = 0,
+  val antiOversleepStage: AntiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+  val thirdSleepEnabled: Boolean = false,
+  val thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
+  val thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
 ) {
   companion object {
     fun fromAlarmEntity(alarm: AlarmEntity): AlarmTriggerPayload {
@@ -43,6 +48,14 @@ data class AlarmTriggerPayload(
         ),
         antiOversleepRepeatCount = AntiOversleepStateMachine.clampRepeatCount(
           alarm.antiOversleepRepeatCount
+        ),
+        antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+        thirdSleepEnabled = alarm.antiOversleepEnabled && alarm.thirdSleepEnabled,
+        thirdSleepIntervalMinutes = AntiOversleepStateMachine.clampIntervalMinutes(
+          alarm.thirdSleepIntervalMinutes
+        ),
+        thirdSleepRepeatCount = AntiOversleepStateMachine.clampRepeatCount(
+          alarm.thirdSleepRepeatCount
         ),
       )
     }
@@ -66,6 +79,10 @@ data class AlarmTriggerPayload(
         antiOversleepSessionId = session.sessionId,
         antiOversleepStep = step,
         antiOversleepTotal = session.totalRepeats.coerceAtLeast(1),
+        antiOversleepStage = session.stage,
+        thirdSleepEnabled = session.thirdSleepEnabled,
+        thirdSleepIntervalMinutes = session.thirdSleepIntervalMinutes,
+        thirdSleepRepeatCount = session.thirdSleepRepeatCount,
       )
     }
 
@@ -230,6 +247,10 @@ data class ActiveAlarmParams(
   val antiOversleepTotal: Int,
   val antiOversleepIntervalMinutes: Int,
   val launchNonce: Long,
+  val antiOversleepStage: AntiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+  val thirdSleepEnabled: Boolean = false,
+  val thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
+  val thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
 ) {
   fun hasSameAlarmConfig(other: ActiveAlarmParams): Boolean {
     return alarmId == other.alarmId &&
@@ -242,7 +263,11 @@ data class ActiveAlarmParams(
       antiOversleepSessionId == other.antiOversleepSessionId &&
       antiOversleepStep == other.antiOversleepStep &&
       antiOversleepTotal == other.antiOversleepTotal &&
-      antiOversleepIntervalMinutes == other.antiOversleepIntervalMinutes
+      antiOversleepIntervalMinutes == other.antiOversleepIntervalMinutes &&
+      antiOversleepStage == other.antiOversleepStage &&
+      thirdSleepEnabled == other.thirdSleepEnabled &&
+      thirdSleepIntervalMinutes == other.thirdSleepIntervalMinutes &&
+      thirdSleepRepeatCount == other.thirdSleepRepeatCount
   }
 }
 

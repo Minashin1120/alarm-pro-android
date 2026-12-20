@@ -510,7 +510,11 @@ fun AlarmListScreen(
           if (alarm.antiOversleepEnabled) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-              text = "※テスト鳴動では二度寝対策の再鳴動・アプリ完全ロックは発動しません",
+              text = if (alarm.thirdSleepEnabled) {
+              "※テスト鳴動では二度寝・三度寝対策の再鳴動・アプリ完全ロックは発動しません"
+            } else {
+              "※テスト鳴動では二度寝対策の再鳴動・アプリ完全ロックは発動しません"
+            },
               fontSize = 11.sp,
               color = OrangeAccent,
               textAlign = TextAlign.Center
@@ -696,6 +700,13 @@ fun AlarmCard(
             icon = Icons.Default.Replay,
             color = OrangeAccent
           )
+          if (alarm.thirdSleepEnabled) {
+            BadgeChip(
+              text = "三度寝対策: ${alarm.thirdSleepIntervalMinutes}分後 × ${alarm.thirdSleepRepeatCount}回",
+              icon = Icons.Default.Replay,
+              color = CrimsonAlarm
+            )
+          }
         }
 
         // Volume Mode Badge

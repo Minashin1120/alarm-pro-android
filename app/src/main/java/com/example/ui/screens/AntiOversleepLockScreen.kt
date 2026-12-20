@@ -117,6 +117,8 @@ fun AntiOversleepLockScreen(
     }
   }
   val difficultyLabel = MathProblemGenerator.getDifficultyLabel(session.difficulty)
+  val stageLabel = session.stage.displayName
+  val finalStageLabel = if (session.thirdSleepEnabled) "三度寝対策" else "二度寝対策"
 
   Surface(
     modifier = Modifier
@@ -166,7 +168,7 @@ fun AntiOversleepLockScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-          text = "二度寝対策ロック中",
+          text = "${stageLabel}ロック中",
           style = MaterialTheme.typography.headlineMedium,
           fontWeight = FontWeight.Black,
           color = Slate100,
@@ -176,7 +178,7 @@ fun AntiOversleepLockScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-          text = "初回アラームが鳴動したため、アプリの設定変更を完全ロックしています。\n最後の二度寝対策アラームを停止するまで、アラームの編集・削除・OFF変更や端末の設定・アンインストール操作を制限します。",
+          text = "初回アラームが鳴動したため、アプリの設定変更を完全ロックしています。\n最後の${finalStageLabel}アラームを停止するまで、アラームの編集・削除・OFF変更や端末の設定・アンインストール操作を制限します。",
           fontSize = 13.sp,
           color = Slate400,
           textAlign = TextAlign.Center,
@@ -203,7 +205,7 @@ fun AntiOversleepLockScreen(
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-              text = "二度寝対策ロック中のため、設定アプリ・ユーザー補助変更・アンインストール画面をブロックしました。",
+              text = "${stageLabel}ロック中のため、設定アプリ・ユーザー補助変更・アンインストール画面をブロックしました。",
               fontSize = 12.sp,
               fontWeight = FontWeight.Bold,
               color = Slate100,
@@ -243,7 +245,7 @@ fun AntiOversleepLockScreen(
                   text = if (session.currentStep == 0) {
                     "初回アラームが鳴動中です"
                   } else {
-                    "二度寝対策 ${session.currentStep} / ${session.totalRepeats} 回目が鳴動中です"
+                    "${stageLabel} ${session.currentStep} / ${session.totalRepeats} 回目が鳴動中です"
                   },
                   fontSize = 14.sp,
                   fontWeight = FontWeight.Bold,
@@ -287,7 +289,7 @@ fun AntiOversleepLockScreen(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                  text = "次の二度寝対策アラーム（${session.currentStep} / ${session.totalRepeats} 回目）",
+                  text = "次の${stageLabel}アラーム（${session.currentStep} / ${session.totalRepeats} 回目）",
                   fontSize = 13.sp,
                   fontWeight = FontWeight.Bold,
                   color = OrangeAccent,
@@ -337,7 +339,7 @@ fun AntiOversleepLockScreen(
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
-                text = "二度寝対策の進捗",
+                text = "${stageLabel}の進捗",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 color = Slate400,
@@ -388,6 +390,13 @@ fun AntiOversleepLockScreen(
                 icon = Icons.Default.Replay,
                 color = OrangeAccent,
               )
+              if (session.hasPendingThirdSleep) {
+                BadgeChip(
+                  text = "その後 三度寝対策: ${session.thirdSleepIntervalMinutes}分後 × ${session.thirdSleepRepeatCount}回",
+                  icon = Icons.Default.Replay,
+                  color = CrimsonAlarm,
+                )
+              }
               BadgeChip(
                 text = "難易度: $difficultyLabel",
                 color = SkyInfo,
@@ -473,7 +482,7 @@ fun AntiOversleepLockScreen(
                   permissionStatus.isDeviceOwner ->
                     "Device Owner権限により、アンインストール・強制停止・データ消去・権限変更・日時変更・セーフモード起動をOSレベルで禁止中です。完了後に自動解除されます。"
                   permissionStatus.isAccessibilityFallbackActive ->
-                    "設定アプリ・ユーザー補助設定・アンインストール・権限管理画面を開くと即座に閉じます。最後の二度寝対策アラーム解除後に自動でオフになります。"
+                    "設定アプリ・ユーザー補助設定・アンインストール・権限管理画面を開くと即座に閉じます。最後の${finalStageLabel}アラーム解除後に自動でオフになります。"
                   else ->
                     "Device Ownerまたはユーザー補助が未設定のため、端末の設定画面自体はブロックできません（ロック解除後に脱出防止セットアップから設定できます）。"
                 },

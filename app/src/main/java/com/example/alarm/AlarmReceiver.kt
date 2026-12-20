@@ -9,6 +9,7 @@ import com.example.ActiveAlarmActivity
 import com.example.data.AppDatabase
 import com.example.data.model.AlarmEntity
 import com.example.util.AntiOversleepManager
+import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
@@ -136,7 +137,25 @@ class AlarmReceiver : BroadcastReceiver() {
       ),
       antiOversleepStep = intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1),
       antiOversleepTotal = intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0),
+      antiOversleepStage = parseStage(intent.getStringExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE)),
+      thirdSleepEnabled = intent.getBooleanExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, false),
+      thirdSleepIntervalMinutes = intent.getIntExtra(
+        AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES,
+        AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES
+      ),
+      thirdSleepRepeatCount = intent.getIntExtra(
+        AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
+        AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
+      ),
     )
+  }
+
+  private fun parseStage(raw: String?): AntiOversleepStage {
+    return try {
+      AntiOversleepStage.valueOf(raw ?: AntiOversleepStage.SECOND_SLEEP.name)
+    } catch (_: IllegalArgumentException) {
+      AntiOversleepStage.SECOND_SLEEP
+    }
   }
 
   private suspend fun fireAlarm(
@@ -149,6 +168,10 @@ class AlarmReceiver : BroadcastReceiver() {
     var activeSessionId = payload.antiOversleepSessionId
     var activeStep = payload.antiOversleepStep
     var activeTotal = payload.antiOversleepTotal
+    var activeStage = payload.antiOversleepStage
+    var activeThirdSleepEnabled = payload.thirdSleepEnabled
+    var activeThirdSleepIntervalMinutes = payload.thirdSleepIntervalMinutes
+    var activeThirdSleepRepeatCount = payload.thirdSleepRepeatCount
     var activeIntervalMinutes = if (activeSessionId > 0L) {
       AntiOversleepStateMachine.clampIntervalMinutes(payload.antiOversleepIntervalMinutes)
     } else {
@@ -175,12 +198,19 @@ class AlarmReceiver : BroadcastReceiver() {
         qrRequired = payload.qrRequired,
         intervalMinutes = payload.antiOversleepIntervalMinutes,
         repeatCount = payload.antiOversleepRepeatCount,
+        thirdSleepEnabled = payload.thirdSleepEnabled,
+        thirdSleepIntervalMinutes = payload.thirdSleepIntervalMinutes,
+        thirdSleepRepeatCount = payload.thirdSleepRepeatCount,
       )
       if (started != null) {
         activeSessionId = started.sessionId
         activeStep = started.currentStep
         activeTotal = started.totalRepeats
         activeIntervalMinutes = started.intervalMinutes
+        activeStage = started.stage
+        activeThirdSleepEnabled = started.thirdSleepEnabled
+        activeThirdSleepIntervalMinutes = started.thirdSleepIntervalMinutes
+        activeThirdSleepRepeatCount = started.thirdSleepRepeatCount
       }
     }
 
@@ -202,6 +232,10 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, activeStep)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, activeTotal)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, activeIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, activeStage.name)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, activeThirdSleepEnabled)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, activeThirdSleepIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, activeThirdSleepRepeatCount)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
 
@@ -229,6 +263,10 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, activeStep)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, activeTotal)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, activeIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, activeStage.name)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, activeThirdSleepEnabled)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, activeThirdSleepIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, activeThirdSleepRepeatCount)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
     context.startActivity(activityIntent)

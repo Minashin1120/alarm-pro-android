@@ -138,6 +138,10 @@ class AlarmService : Service() {
   private var cachedAntiOversleepStep: Int = -1
   private var cachedAntiOversleepTotal: Int = 0
   private var cachedAntiOversleepIntervalMinutes: Int = 0
+  private var cachedAntiOversleepStage: String = "SECOND_SLEEP"
+  private var cachedThirdSleepEnabled: Boolean = false
+  private var cachedThirdSleepIntervalMinutes: Int = 5
+  private var cachedThirdSleepRepeatCount: Int = 3
   private var systemAudioStateSaved: Boolean = false
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -196,6 +200,14 @@ class AlarmService : Service() {
       intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0)
     cachedAntiOversleepIntervalMinutes =
       intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, 0)
+    cachedAntiOversleepStage =
+      intent.getStringExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE) ?: "SECOND_SLEEP"
+    cachedThirdSleepEnabled =
+      intent.getBooleanExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, false)
+    cachedThirdSleepIntervalMinutes =
+      intent.getIntExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, 5)
+    cachedThirdSleepRepeatCount =
+      intent.getIntExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, 3)
     val shouldVibrate = intent.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true)
     val isTestAlarm = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false) ||
       alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID ||
@@ -240,7 +252,8 @@ class AlarmService : Service() {
       cachedAntiOversleepSessionId,
       cachedAntiOversleepStep,
       cachedAntiOversleepTotal,
-      cachedAntiOversleepIntervalMinutes
+      cachedAntiOversleepIntervalMinutes,
+      cachedAntiOversleepStage
     )
     startForeground(NOTIFICATION_ID, notification)
 
@@ -311,6 +324,16 @@ class AlarmService : Service() {
           AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES,
           cachedAntiOversleepIntervalMinutes
         )
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, cachedAntiOversleepStage)
+        putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, cachedThirdSleepEnabled)
+        putExtra(
+          AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES,
+          cachedThirdSleepIntervalMinutes
+        )
+        putExtra(
+          AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
+          cachedThirdSleepRepeatCount
+        )
       }
       startActivity(intent)
     } catch (e: Exception) {
@@ -330,7 +353,8 @@ class AlarmService : Service() {
     antiOversleepSessionId: Long,
     antiOversleepStep: Int,
     antiOversleepTotal: Int,
-    antiOversleepIntervalMinutes: Int
+    antiOversleepIntervalMinutes: Int,
+    antiOversleepStage: String
   ): Notification {
     val fullScreenIntent = Intent(this, ActiveAlarmActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -349,6 +373,10 @@ class AlarmService : Service() {
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, antiOversleepStep)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, antiOversleepTotal)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, antiOversleepIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, antiOversleepStage)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, cachedThirdSleepEnabled)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, cachedThirdSleepIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, cachedThirdSleepRepeatCount)
     }
 
     val pendingIntent = PendingIntent.getActivity(
@@ -358,8 +386,9 @@ class AlarmService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
+    val stageLabel = if (antiOversleepStage == "THIRD_SLEEP") "三度寝対策" else "二度寝対策"
     val title = if (antiOversleepSessionId > 0L && antiOversleepStep > 0 && antiOversleepTotal > 0) {
-      "【MathWake】二度寝対策アラーム鳴動中（$antiOversleepStep/${antiOversleepTotal}回目）！"
+      "【MathWake】${stageLabel}アラーム鳴動中（$antiOversleepStep/${antiOversleepTotal}回目）！"
     } else {
       "【MathWake】アラーム鳴動中！"
     }

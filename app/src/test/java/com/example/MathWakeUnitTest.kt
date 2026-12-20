@@ -13,6 +13,7 @@ import com.example.math.MathProblemGenerator
 import com.example.util.AccessibilityServiceList
 import com.example.util.AntiOversleepBootAction
 import com.example.util.AntiOversleepPhase
+import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.QrUnlockPayload
 import com.example.util.RebootRecoveryPolicy
@@ -480,6 +481,90 @@ class MathWakeUnitTest {
       AntiOversleepBootAction.None,
       AntiOversleepStateMachine.resolveBootAction(null, 100L, resumeAfterReboot = true),
     )
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_thirdSleepLifecycle() {
+    val startNow = 1_000_000L
+    val initial = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 321L,
+      sourceAlarmId = 7L,
+      label = "起床",
+      difficulty = "HARD",
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = startNow,
+      thirdSleepEnabled = true,
+      thirdSleepIntervalMinutes = 10,
+      thirdSleepRepeatCount = 2,
+    )!!
+
+    assertEquals(AntiOversleepStage.SECOND_SLEEP, initial.stage)
+    assertTrue(initial.hasPendingThirdSleep)
+    assertEquals(5, initial.intervalMinutes)
+    assertEquals(2, initial.totalRepeats)
+
+    // Dismiss initial alarm -> wait for second-sleep 1/2
+    val waitSecond1 = AntiOversleepStateMachine.onAlarmDismissed(initial, 321L, 0, startNow + 10_000L)!!
+    assertEquals(AntiOversleepStage.SECOND_SLEEP, waitSecond1.stage)
+    assertEquals(1, waitSecond1.currentStep)
+    assertEquals(startNow + 10_000L + 5 * 60_000L, waitSecond1.nextTriggerAtMillis)
+
+    // Trigger and dismiss second-sleep 1/2 -> wait for second-sleep 2/2
+    val ringSecond1 = AntiOversleepStateMachine.onFollowupTriggered(waitSecond1, 321L, 1)!!
+    val waitSecond2 = AntiOversleepStateMachine.onAlarmDismissed(ringSecond1, 321L, 1, startNow + 20_000L)!!
+    assertEquals(AntiOversleepStage.SECOND_SLEEP, waitSecond2.stage)
+    assertEquals(2, waitSecond2.currentStep)
+
+    // Dismiss final second-sleep 2/2 -> transitions into THIRD_SLEEP instead of unlocking
+    val ringSecond2 = AntiOversleepStateMachine.onFollowupTriggered(waitSecond2, 321L, 2)!!
+    val waitThird1 = AntiOversleepStateMachine.onAlarmDismissed(ringSecond2, 321L, 2, startNow + 30_000L)!!
+    assertEquals(AntiOversleepStage.THIRD_SLEEP, waitThird1.stage)
+    assertFalse(waitThird1.hasPendingThirdSleep)
+    assertEquals(AntiOversleepPhase.WAITING_NEXT, waitThird1.phase)
+    assertEquals(1, waitThird1.currentStep)
+    assertEquals(10, waitThird1.intervalMinutes)
+    assertEquals(2, waitThird1.totalRepeats)
+    assertEquals(startNow + 30_000L + 10 * 60_000L, waitThird1.nextTriggerAtMillis)
+
+    // Trigger and dismiss third-sleep 1/2 -> wait for third-sleep 2/2
+    val ringThird1 = AntiOversleepStateMachine.onFollowupTriggered(waitThird1, 321L, 1)!!
+    val waitThird2 = AntiOversleepStateMachine.onAlarmDismissed(ringThird1, 321L, 1, startNow + 40_000L)!!
+    assertEquals(AntiOversleepStage.THIRD_SLEEP, waitThird2.stage)
+    assertEquals(2, waitThird2.currentStep)
+
+    // Dismiss final third-sleep 2/2 -> session cleared (app unlocked)
+    val ringThird2 = AntiOversleepStateMachine.onFollowupTriggered(waitThird2, 321L, 2)!!
+    val cleared = AntiOversleepStateMachine.onAlarmDismissed(ringThird2, 321L, 2, startNow + 50_000L)
+    assertNull(cleared)
+  }
+
+  @Test
+  fun testAlarmTriggerPayload_thirdSleepRequiresAntiOversleep() {
+    val disabledParent = AlarmEntity(
+      id = 10L,
+      hour = 7,
+      minute = 0,
+      antiOversleepEnabled = false,
+      thirdSleepEnabled = true,
+      thirdSleepIntervalMinutes = 15,
+      thirdSleepRepeatCount = 4,
+    )
+    val payloadOff = AlarmTriggerPayload.fromAlarmEntity(disabledParent)
+    assertFalse(payloadOff.thirdSleepEnabled)
+
+    val enabledParent = disabledParent.copy(antiOversleepEnabled = true)
+    val payloadOn = AlarmTriggerPayload.fromAlarmEntity(enabledParent)
+    assertTrue(payloadOn.thirdSleepEnabled)
+    assertEquals(AntiOversleepStage.SECOND_SLEEP, payloadOn.antiOversleepStage)
+    assertEquals(15, payloadOn.thirdSleepIntervalMinutes)
+    assertEquals(4, payloadOn.thirdSleepRepeatCount)
   }
 
   @Test

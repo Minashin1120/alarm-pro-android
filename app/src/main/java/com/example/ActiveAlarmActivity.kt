@@ -118,6 +118,8 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.util.AntiOversleepManager
+import com.example.util.AntiOversleepStage
+import com.example.util.AntiOversleepStateMachine
 import com.example.util.QrUnlockManager
 import com.example.util.QrUnlockPayload
 import kotlinx.coroutines.delay
@@ -162,6 +164,10 @@ class ActiveAlarmActivity : ComponentActivity() {
             antiOversleepStep = params.antiOversleepStep,
             antiOversleepTotal = params.antiOversleepTotal,
             antiOversleepIntervalMinutes = params.antiOversleepIntervalMinutes,
+            antiOversleepStage = params.antiOversleepStage,
+            thirdSleepEnabled = params.thirdSleepEnabled,
+            thirdSleepIntervalMinutes = params.thirdSleepIntervalMinutes,
+            thirdSleepRepeatCount = params.thirdSleepRepeatCount,
             onDismissAlarm = {
               dismissAlarmAndExit()
             }
@@ -210,6 +216,23 @@ class ActiveAlarmActivity : ComponentActivity() {
       antiOversleepIntervalMinutes = source.getIntExtra(
         AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES,
         0
+      ),
+      antiOversleepStage = try {
+        AntiOversleepStage.valueOf(
+          source.getStringExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE)
+            ?: AntiOversleepStage.SECOND_SLEEP.name
+        )
+      } catch (_: IllegalArgumentException) {
+        AntiOversleepStage.SECOND_SLEEP
+      },
+      thirdSleepEnabled = source.getBooleanExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, false),
+      thirdSleepIntervalMinutes = source.getIntExtra(
+        AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES,
+        AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES
+      ),
+      thirdSleepRepeatCount = source.getIntExtra(
+        AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
+        AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
       ),
       launchNonce = System.nanoTime(),
     )
@@ -463,6 +486,10 @@ fun ActiveAlarmScreen(
   antiOversleepStep: Int = -1,
   antiOversleepTotal: Int = 0,
   antiOversleepIntervalMinutes: Int = 0,
+  antiOversleepStage: AntiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+  thirdSleepEnabled: Boolean = false,
+  thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
+  thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
   onDismissAlarm: () -> Unit
 ) {
   val context = LocalContext.current
@@ -486,7 +513,11 @@ fun ActiveAlarmScreen(
   val isCompleted = isMathCompleted && isQrVerified
   val isAntiOversleepActive =
     antiOversleepSessionId > 0L && antiOversleepStep >= 0 && antiOversleepTotal > 0
-  val isFinalAntiOversleep = isAntiOversleepActive && antiOversleepStep >= antiOversleepTotal
+  val isStageLastStep = isAntiOversleepActive && antiOversleepStep >= antiOversleepTotal
+  val willEnterThirdSleep =
+    isStageLastStep && antiOversleepStage == AntiOversleepStage.SECOND_SLEEP && thirdSleepEnabled
+  val isFinalAntiOversleep = isStageLastStep && !willEnterThirdSleep
+  val stageLabel = antiOversleepStage.displayName
   val nextFollowupStep = (antiOversleepStep + 1).coerceAtLeast(1)
 
   val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -591,8 +622,9 @@ fun ActiveAlarmScreen(
           Text(
             text = when {
               isFinalAntiOversleep -> "完全起床成功！"
+              willEnterThirdSleep -> "${stageLabel} 全 $antiOversleepTotal 回 クリア！"
               isAntiOversleepActive && antiOversleepStep > 0 ->
-                "二度寝対策 $antiOversleepStep / $antiOversleepTotal 回目 クリア！"
+                "${stageLabel} $antiOversleepStep / $antiOversleepTotal 回目 クリア！"
               else -> "起床成功！"
             },
             style = MaterialTheme.typography.headlineLarge,
@@ -638,10 +670,13 @@ fun ActiveAlarmScreen(
               )
               Spacer(modifier = Modifier.width(10.dp))
               Text(
-                text = if (isFinalAntiOversleep) {
-                  "二度寝対策（全 $antiOversleepTotal 回）をすべてクリアしました。停止するとアプリロックが解除されます。"
-                } else {
-                  "停止してから ${antiOversleepIntervalMinutes} 分後に二度寝対策アラーム（$nextFollowupStep/$antiOversleepTotal 回目）が再鳴動します。最後のアラームを停止するまでアプリはロックされます。"
+                text = when {
+                  isFinalAntiOversleep ->
+                    "${stageLabel}（全 $antiOversleepTotal 回）をすべてクリアしました。停止するとアプリロックが解除されます。"
+                  willEnterThirdSleep ->
+                    "停止してから ${thirdSleepIntervalMinutes} 分後に三度寝対策アラーム（1/$thirdSleepRepeatCount 回目）が開始します。最後の三度寝対策アラームを停止するまでアプリはロックされます。"
+                  else ->
+                    "停止してから ${antiOversleepIntervalMinutes} 分後に${stageLabel}アラーム（$nextFollowupStep/$antiOversleepTotal 回目）が再鳴動します。最後のアラームを停止するまでアプリはロックされます。"
                 },
                 fontSize = 12.sp,
                 color = Slate200,
@@ -665,6 +700,7 @@ fun ActiveAlarmScreen(
             Text(
               text = when {
                 isFinalAntiOversleep -> "停止してアプリロックを解除"
+                willEnterThirdSleep -> "停止して三度寝対策（${thirdSleepIntervalMinutes}分後）を待機"
                 isAntiOversleepActive -> "停止して次回（${antiOversleepIntervalMinutes}分後）を待機"
                 else -> "アラームを停止して完了"
               },
@@ -939,9 +975,13 @@ fun ActiveAlarmScreen(
               Spacer(modifier = Modifier.width(8.dp))
               Text(
                 text = if (antiOversleepStep == 0) {
-                  "二度寝対策ON：停止の${antiOversleepIntervalMinutes}分後から再鳴動（全${antiOversleepTotal}回）・アプリロック中"
+                  if (thirdSleepEnabled) {
+                    "二度寝対策ON：停止の${antiOversleepIntervalMinutes}分後から再鳴動（全${antiOversleepTotal}回）＋三度寝対策（${thirdSleepIntervalMinutes}分後×${thirdSleepRepeatCount}回）"
+                  } else {
+                    "二度寝対策ON：停止の${antiOversleepIntervalMinutes}分後から再鳴動（全${antiOversleepTotal}回）・アプリロック中"
+                  }
                 } else {
-                  "二度寝対策 ${antiOversleepStep}/${antiOversleepTotal} 回目（全回完了までアプリロック中）"
+                  "${stageLabel} ${antiOversleepStep}/${antiOversleepTotal} 回目（全回完了までアプリロック中）"
                 },
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
