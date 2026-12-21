@@ -2,11 +2,13 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,6 +57,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,22 +83,28 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.util.CameraPermission
+import com.example.util.QrCodeDecoder
 import com.example.util.QrCodeEncoder
 import com.example.util.QrCodeExporter
 import com.example.util.QrUnlockManager
 import com.example.util.QrUnlockPayload
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Issues the device-wide "wake-up QR" sheet that can be printed and placed away from the bed.
  *
  * The QR code is the physical half of the alarm unlock: alarms with `qrRequired` cannot be
  * dismissed from the bed, because the printed sheet must be scanned by the alarm screen camera.
+ * Existing MathWake QR codes can also be imported via camera or Photo Picker after a reinstall.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrCodeSetupScreen(onBack: () -> Unit) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  val coroutineScope = rememberCoroutineScope()
 
   var token by remember { mutableStateOf(QrUnlockManager.getOrCreateToken(context)) }
   val payload = remember(token) { QrUnlockPayload.encode(token) }
@@ -103,16 +113,59 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
   var isCameraGranted by remember { mutableStateOf(CameraPermission.isGranted(context)) }
   var isRegenerateDialogOpen by remember { mutableStateOf(false) }
 
+  // Import state (camera scan or Photo Picker)
+  var pendingCameraImportAfterPermission by remember { mutableStateOf(false) }
+  var isCameraImportOpen by remember { mutableStateOf(false) }
+  var cameraImportError by remember { mutableStateOf<String?>(null) }
+  var isImportingPhoto by remember { mutableStateOf(false) }
+  var importError by remember { mutableStateOf<String?>(null) }
+  var pendingImportToken by remember { mutableStateOf<String?>(null) }
+
   val cameraPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission()
   ) { granted ->
     isCameraGranted = granted
-    if (!granted) {
+    val shouldOpenScanner = pendingCameraImportAfterPermission
+    pendingCameraImportAfterPermission = false
+    if (granted && shouldOpenScanner) {
+      cameraImportError = null
+      importError = null
+      isCameraImportOpen = true
+    } else if (!granted) {
       Toast.makeText(
         context,
-        "カメラが許可されないとQRコード解除を使えません",
+        "カメラが許可されないとQRコード解除・カメラ読み取りを使えません",
         Toast.LENGTH_LONG
       ).show()
+    }
+  }
+
+  // Zero-permission Android Photo Picker for importing a saved QR image or photo of a printed QR.
+  val photoPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia()
+  ) { uri ->
+    if (uri == null) return@rememberLauncherForActivityResult
+    isImportingPhoto = true
+    importError = null
+    coroutineScope.launch {
+      val decodedPayload = withContext(Dispatchers.IO) {
+        QrCodeDecoder.decodeUri(context, uri)
+      }
+      isImportingPhoto = false
+      if (decodedPayload == null) {
+        importError = "画像からQRコードを読み取れませんでした。QRコード全体がはっきり写っている画像を選んでください。"
+        return@launch
+      }
+      val extractedToken = QrUnlockPayload.extractToken(decodedPayload)
+      if (extractedToken == null) {
+        importError = "MathWakeの起床QRコードではありません。MathWakeで発行・印刷したQRコードを選んでください。"
+        return@launch
+      }
+      if (extractedToken == token) {
+        Toast.makeText(context, "このQRコードはすでに設定されています", Toast.LENGTH_SHORT).show()
+        return@launch
+      }
+      pendingImportToken = extractedToken
     }
   }
 
@@ -151,14 +204,20 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
     },
     containerColor = Slate950
   ) { innerPadding ->
-    Column(
+    Box(
       modifier = Modifier
         .fillMaxSize()
-        .padding(innerPadding)
-        .verticalScroll(rememberScrollState())
-        .padding(horizontal = 20.dp, vertical = 12.dp),
-      horizontalAlignment = Alignment.CenterHorizontally
+        .padding(innerPadding),
+      contentAlignment = Alignment.TopCenter
     ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 600.dp)
+          .verticalScroll(rememberScrollState())
+          .padding(horizontal = 20.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+      ) {
       Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = Slate900),
@@ -292,6 +351,35 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
 
       Spacer(modifier = Modifier.height(16.dp))
 
+      QrCodeImportCard(
+        isImportingPhoto = isImportingPhoto,
+        importError = importError,
+        onImportFromCamera = {
+          importError = null
+          if (!CameraPermission.hasCamera(context)) {
+            importError = "この端末にはカメラがないため、「写真から読む」を使ってください。"
+          } else if (CameraPermission.isGranted(context)) {
+            cameraImportError = null
+            isCameraImportOpen = true
+          } else {
+            pendingCameraImportAfterPermission = true
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+          }
+        },
+        onImportFromPhoto = {
+          importError = null
+          try {
+            photoPickerLauncher.launch(
+              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+          } catch (_: ActivityNotFoundException) {
+            importError = "写真選択画面を開けませんでした。"
+          }
+        }
+      )
+
+      Spacer(modifier = Modifier.height(16.dp))
+
       // Camera permission: the alarm screen scans with the front/back camera in-process.
       Card(
         modifier = Modifier.fillMaxWidth(),
@@ -334,7 +422,7 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
               onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
               modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp),
+                .height(48.dp),
               shape = RoundedCornerShape(12.dp),
               colors = ButtonDefaults.buttonColors(
                 containerColor = CrimsonAlarm,
@@ -391,7 +479,7 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
             onClick = { isRegenerateDialogOpen = true },
             modifier = Modifier
               .fillMaxWidth()
-              .height(44.dp)
+              .height(48.dp)
               .testTag("qr_regenerate_button"),
             shape = RoundedCornerShape(12.dp),
             border = androidx.compose.foundation.BorderStroke(1.dp, Slate700),
@@ -405,13 +493,56 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
       Spacer(modifier = Modifier.height(14.dp))
 
       Text(
-        text = "※ この画面はスクリーンショット防止が有効です。保存・印刷は上のボタンから行ってください。\n※ 印刷した紙はベッドから離れた場所に置き、スマホの写真には保存しないでください。\n※ アプリのデータを消去するとQRは無効になります（再発行が必要です）。",
+        text = "※ この画面はスクリーンショット防止が有効です。保存・印刷は上のボタンから行ってください。\n※ 印刷した紙はベッドから離れた場所に置き、スマホの写真には保存しないでください。\n※ アプリを再インストールした場合は、上の「既存のQRコードをインポート」から印刷済みまたは保存済みのQRコードを読み込んで再利用できます。",
         fontSize = 10.sp,
         color = Slate400,
         lineHeight = 15.sp,
         modifier = Modifier.padding(bottom = 24.dp)
       )
+      }
     }
+  }
+
+  if (isCameraImportOpen) {
+    QrCodeCameraImportDialog(
+      errorMessage = cameraImportError,
+      onQrDetected = { scanned ->
+        val extractedToken = QrUnlockPayload.extractToken(scanned)
+        if (extractedToken == null) {
+          cameraImportError = "MathWakeの起床QRコードではありません。印刷済みのMathWake QRコードを映してください。"
+        } else if (extractedToken == token) {
+          cameraImportError = null
+          isCameraImportOpen = false
+          Toast.makeText(context, "このQRコードはすでに設定されています", Toast.LENGTH_SHORT).show()
+        } else {
+          cameraImportError = null
+          isCameraImportOpen = false
+          pendingImportToken = extractedToken
+        }
+      },
+      onDismiss = {
+        cameraImportError = null
+        isCameraImportOpen = false
+      }
+    )
+  }
+
+  pendingImportToken?.let { candidateToken ->
+    QrCodeImportConfirmDialog(
+      candidateToken = candidateToken,
+      onConfirm = {
+        val saved = QrUnlockManager.importToken(context, candidateToken)
+        pendingImportToken = null
+        if (saved != null) {
+          token = saved
+          importError = null
+          Toast.makeText(context, "既存のQRコードをインポートしました", Toast.LENGTH_SHORT).show()
+        } else {
+          importError = "QRコードの保存に失敗しました。もう一度お試しください。"
+        }
+      },
+      onDismiss = { pendingImportToken = null }
+    )
   }
 
   if (isRegenerateDialogOpen) {
@@ -430,6 +561,7 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
         Button(
           onClick = {
             token = QrUnlockManager.regenerate(context)
+            importError = null
             isRegenerateDialogOpen = false
           },
           colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary)

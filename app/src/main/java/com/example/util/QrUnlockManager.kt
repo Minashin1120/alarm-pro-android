@@ -32,11 +32,34 @@ object QrUnlockManager {
 
   fun regenerate(context: Context): String {
     val token = QrUnlockPayload.generateToken()
+    saveToken(context, token)
+    return token
+  }
+
+  /**
+   * Replaces the stored token with an already-validated [token].
+   * Returns the saved token, or null if [token] is malformed.
+   */
+  fun importToken(context: Context, token: String): String? {
+    if (!QrUnlockPayload.isTokenWellFormed(token)) return null
+    saveToken(context, token)
+    return token
+  }
+
+  /**
+   * Parses a scanned/imported `MATHWAKE1:...` payload and persists its token.
+   * Returns the saved token, or null if [scannedPayload] is not a valid MathWake QR code.
+   */
+  fun importPayload(context: Context, scannedPayload: String?): String? {
+    val token = QrUnlockPayload.extractToken(scannedPayload) ?: return null
+    return importToken(context, token)
+  }
+
+  private fun saveToken(context: Context, token: String) {
     context.applicationContext
       .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putString(KEY_TOKEN, token)
       .commit()
-    return token
   }
 }

@@ -40,6 +40,23 @@ object QrUnlockPayload {
   fun encode(token: String): String = PREFIX + token
 
   /**
+   * Extracts the raw 32-character unlock token from a scanned or imported MathWake QR payload.
+   * Returns null when [scanned] does not match the `MATHWAKE1:<32-char>` format.
+   */
+  fun extractToken(scanned: String?): String? {
+    val normalized = scanned?.trim() ?: return null
+    if (!normalized.startsWith(PREFIX)) return null
+    val candidate = normalized.removePrefix(PREFIX)
+    return if (isTokenWellFormed(candidate)) candidate else null
+  }
+
+  /** Formats a short masked identifier (e.g. `ABCD••••WXYZ`) for UI confirmation. */
+  fun formatShortFingerprint(token: String): String {
+    if (token.length <= 8) return token
+    return "${token.take(4)}••••${token.takeLast(4)}"
+  }
+
+  /**
    * Returns true only when [scanned] is exactly the payload issued for [token].
    * Comparison is length-checked and constant-time-ish so a scanned payload cannot
    * be guessed from timing behaviour.

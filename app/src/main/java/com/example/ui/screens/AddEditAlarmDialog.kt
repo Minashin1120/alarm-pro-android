@@ -538,7 +538,7 @@ fun AddEditAlarmDialog(
                     qrRequired = false
                     Toast.makeText(
                       context,
-                      "先にアラーム一覧右上のQRボタンから、QRコードを発行・印刷してください",
+                      "先にアラーム一覧右上のQRボタンから、QRコードを発行またはインポートしてください",
                       Toast.LENGTH_LONG
                     ).show()
                   } else if (CameraPermission.isGranted(context)) {
@@ -568,7 +568,7 @@ fun AddEditAlarmDialog(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-              text = "QRコードの発行・印刷は、アラーム一覧右上のQRボタンから行えます。",
+              text = "QRコードの発行・印刷・既存QRのインポートは、アラーム一覧右上のQRボタンから行えます。",
               fontSize = 10.sp,
               color = Slate400,
               lineHeight = 14.sp
