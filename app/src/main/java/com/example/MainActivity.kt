@@ -248,6 +248,9 @@ fun MathWakeApp(
         onDeleteAlarm = { alarm ->
           viewModel.deleteAlarm(alarm)
         },
+        onRestoreAlarm = { alarm ->
+          viewModel.restoreAlarm(alarm)
+        },
         onTestAlarmClick = { ctx, alarm ->
           viewModel.testAlarm(ctx, alarm)
         },

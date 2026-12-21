@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
 import android.content.Context
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,25 +52,39 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +97,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.AlarmEntity
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
+import com.example.ui.theme.CrimsonDark
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.OrangeAccent
 import com.example.ui.theme.SkyInfo
@@ -91,6 +110,7 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.util.CameraPermission
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,12 +123,15 @@ fun AlarmListScreen(
   onEditAlarmClick: (AlarmEntity) -> Unit,
   onToggleAlarm: (AlarmEntity, Boolean) -> Unit,
   onDeleteAlarm: (AlarmEntity) -> Unit,
+  onRestoreAlarm: (AlarmEntity) -> Unit = {},
   onTestAlarmClick: (Context, AlarmEntity) -> Unit,
   onTestLockScreenAlarmClick: (Context, AlarmEntity) -> Unit = { _, _ -> },
   onPracticeClick: () -> Unit
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  val snackbarHostState = remember { SnackbarHostState() }
+  val coroutineScope = rememberCoroutineScope()
   val fullyLocked = permissionStatus.isFullLockdownGranted
   val fallbackReady = permissionStatus.allCriticalGranted
   // Safety net: a QR alarm cannot be dismissed if the camera permission was revoked later.
@@ -128,7 +151,33 @@ fun AlarmListScreen(
   var alarmToDelete by remember { mutableStateOf<AlarmEntity?>(null) }
   var testAlarmTarget by remember { mutableStateOf<AlarmEntity?>(null) }
 
+  fun deleteWithUndo(alarm: AlarmEntity) {
+    onDeleteAlarm(alarm)
+    coroutineScope.launch {
+      snackbarHostState.currentSnackbarData?.dismiss()
+      val result = snackbarHostState.showSnackbar(
+        message = "${alarm.formattedTime} のアラームを削除しました",
+        actionLabel = "元に戻す",
+        duration = SnackbarDuration.Short
+      )
+      if (result == SnackbarResult.ActionPerformed) {
+        onRestoreAlarm(alarm)
+      }
+    }
+  }
+
   Scaffold(
+    snackbarHost = {
+      SnackbarHost(hostState = snackbarHostState) { data ->
+        Snackbar(
+          snackbarData = data,
+          containerColor = Slate800,
+          contentColor = Slate100,
+          actionColor = AmberPrimary,
+          shape = RoundedCornerShape(14.dp)
+        )
+      }
+    },
     topBar = {
       TopAppBar(
         title = {
@@ -420,12 +469,22 @@ fun AlarmListScreen(
           verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
           item {
-            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+              text = "← 左にスワイプでアラームを削除",
+              fontSize = 11.sp,
+              color = Slate600,
+              textAlign = TextAlign.End,
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp, end = 4.dp)
+            )
           }
 
           items(alarms, key = { it.id }) { alarm ->
-            AlarmCard(
+            SwipeToDeleteAlarmCard(
               alarm = alarm,
+              modifier = Modifier.animateItem(),
+              onSwipeDelete = { deleteWithUndo(alarm) },
               onToggle = { onToggleAlarm(alarm, it) },
               onEdit = { onEditAlarmClick(alarm) },
               onDelete = { alarmToDelete = alarm },
@@ -583,6 +642,108 @@ fun AlarmListScreen(
         }
       }
     }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeToDeleteAlarmCard(
+  alarm: AlarmEntity,
+  onSwipeDelete: () -> Unit,
+  onToggle: (Boolean) -> Unit,
+  onEdit: () -> Unit,
+  onDelete: () -> Unit,
+  onTest: () -> Unit,
+  modifier: Modifier = Modifier
+) {
+  val hapticFeedback = LocalHapticFeedback.current
+  val currentOnSwipeDelete by rememberUpdatedState(onSwipeDelete)
+  val dismissState = rememberSwipeToDismissBoxState(
+    confirmValueChange = { targetValue ->
+      targetValue == SwipeToDismissBoxValue.EndToStart
+    },
+    positionalThreshold = { totalDistance -> totalDistance * 0.35f }
+  )
+
+  LaunchedEffect(dismissState.targetValue) {
+    if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart) {
+      hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+  }
+
+  LaunchedEffect(dismissState.currentValue) {
+    if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {
+      currentOnSwipeDelete()
+    }
+  }
+
+  val isSwipingToDelete = dismissState.dismissDirection == SwipeToDismissBoxValue.EndToStart
+  val isArmedForDelete = dismissState.targetValue == SwipeToDismissBoxValue.EndToStart
+
+  val backgroundColor by animateColorAsState(
+    targetValue = when {
+      !isSwipingToDelete -> Color.Transparent
+      isArmedForDelete -> CrimsonAlarm
+      else -> CrimsonDark.copy(alpha = 0.85f)
+    },
+    label = "swipe_delete_bg"
+  )
+
+  val iconScale by animateFloatAsState(
+    targetValue = if (isArmedForDelete) 1.15f else 0.9f,
+    animationSpec = spring(
+      dampingRatio = Spring.DampingRatioMediumBouncy,
+      stiffness = Spring.StiffnessMedium
+    ),
+    label = "swipe_delete_icon_scale"
+  )
+
+  SwipeToDismissBox(
+    state = dismissState,
+    modifier = modifier
+      .fillMaxWidth()
+      .testTag("swipe_dismiss_alarm_${alarm.id}"),
+    enableDismissFromStartToEnd = false,
+    enableDismissFromEndToStart = true,
+    backgroundContent = {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .clip(RoundedCornerShape(20.dp))
+          .background(backgroundColor)
+          .padding(horizontal = 24.dp),
+        contentAlignment = Alignment.CenterEnd
+      ) {
+        if (isSwipingToDelete) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.scale(iconScale)
+          ) {
+            Text(
+              text = "削除",
+              color = Color.White,
+              fontSize = 14.sp,
+              fontWeight = FontWeight.Bold
+            )
+            Icon(
+              imageVector = Icons.Default.Delete,
+              contentDescription = "スワイプで削除",
+              tint = Color.White,
+              modifier = Modifier.size(24.dp)
+            )
+          }
+        }
+      }
+    }
+  ) {
+    AlarmCard(
+      alarm = alarm,
+      onToggle = onToggle,
+      onEdit = onEdit,
+      onDelete = onDelete,
+      onTest = onTest
+    )
   }
 }
 

@@ -109,6 +109,17 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun restoreAlarm(alarm: AlarmEntity) {
+    if (AntiOversleepManager.isLocked(getApplication())) return
+    viewModelScope.launch {
+      val restoredId = repository.insert(alarm)
+      val restored = alarm.copy(id = restoredId)
+      if (restored.isEnabled) {
+        AlarmScheduler.scheduleAlarm(getApplication(), restored)
+      }
+    }
+  }
+
   fun testAlarm(context: Context, alarm: AlarmEntity) {
     if (AntiOversleepManager.isLocked(getApplication())) return
     val triggerId = AlarmScheduler.nextTriggerId()
