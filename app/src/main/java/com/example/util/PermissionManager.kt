@@ -22,7 +22,8 @@ data class LockdownPermissionStatus(
   val isDeviceAdminActive: Boolean,
   val isAccessibilityEnabled: Boolean,
   val isAccessibilityControlGranted: Boolean,
-  val isDeviceOwner: Boolean
+  val isDeviceOwner: Boolean,
+  val isAccessibilityServiceRunning: Boolean = isAccessibilityEnabled,
 ) {
   /**
    * Minimum setup for reliable alarm delivery and lock-screen takeover.
@@ -111,6 +112,7 @@ object PermissionManager {
     // 7. Accessibility Service (optional fallback for non-Device-Owner installs)
     val isAccessibilityEnabled = AccessibilityController.isServiceEnabled(context)
     val isAccessibilityControlGranted = AccessibilityController.hasSecureSettingsPermission(context)
+    val isAccessibilityServiceRunning = AccessibilityController.isServiceRunning(context)
 
     return LockdownPermissionStatus(
       isOverlayGranted = isOverlayGranted,
@@ -120,7 +122,8 @@ object PermissionManager {
       isDeviceAdminActive = isDeviceAdminActive,
       isAccessibilityEnabled = isAccessibilityEnabled,
       isAccessibilityControlGranted = isAccessibilityControlGranted,
-      isDeviceOwner = isDeviceOwner
+      isDeviceOwner = isDeviceOwner,
+      isAccessibilityServiceRunning = isAccessibilityServiceRunning,
     )
   }
 

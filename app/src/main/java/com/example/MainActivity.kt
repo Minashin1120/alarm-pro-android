@@ -183,7 +183,7 @@ fun MathWakeApp(
       if (latestSession != null &&
         !latest.isDeviceOwner &&
         latest.isAccessibilityControlGranted &&
-        !latest.isAccessibilityEnabled
+        (!latest.isAccessibilityEnabled || !latest.isAccessibilityServiceRunning)
       ) {
         AntiOversleepLockdownController.syncWithSession(context)
       }

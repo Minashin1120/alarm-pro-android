@@ -78,6 +78,11 @@ data class AntiOversleepSession(
   val remainingRepeats: Int
     get() = (totalRepeats - completedRepeats).coerceAtLeast(0)
 
+  /** True while either the initial alarm or a follow-up alarm is actively ringing. */
+  val isRinging: Boolean
+    get() = phase == AntiOversleepPhase.INITIAL_RINGING ||
+      phase == AntiOversleepPhase.FOLLOWUP_RINGING
+
   /** True when dismissing the final alarm of the current stage transitions into third-sleep. */
   val hasPendingThirdSleep: Boolean
     get() = stage == AntiOversleepStage.SECOND_SLEEP && thirdSleepEnabled

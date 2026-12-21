@@ -11,17 +11,38 @@ object AccessibilityServiceList {
   private const val SEPARATOR = ':'
 
   fun parse(raw: String?): List<String> =
-    raw.orEmpty().split(SEPARATOR).filter { it.isNotBlank() }
+    raw.orEmpty()
+      .split(SEPARATOR)
+      .map { it.trim() }
+      .filter { it.isNotEmpty() }
+
+  /** Returns true if [raw] contains [component] in either full or short (`pkg/.Class`) form. */
+  fun contains(raw: String?, component: String): Boolean {
+    val target = canonicalize(component)
+    return parse(raw).any { canonicalize(it).equals(target, ignoreCase = true) }
+  }
 
   /** Adds [component] while preserving every other enabled service. */
   fun add(raw: String?, component: String): String {
-    val services = parse(raw).filterNot { it.equals(component, ignoreCase = true) }
-    return (services + component).joinToString(SEPARATOR.toString())
+    val target = canonicalize(component)
+    val services = parse(raw).filterNot { canonicalize(it).equals(target, ignoreCase = true) }
+    return (services + component.trim()).joinToString(SEPARATOR.toString())
   }
 
   /** Removes only [component]; other services stay enabled. */
-  fun remove(raw: String?, component: String): String =
-    parse(raw)
-      .filterNot { it.equals(component, ignoreCase = true) }
+  fun remove(raw: String?, component: String): String {
+    val target = canonicalize(component)
+    return parse(raw)
+      .filterNot { canonicalize(it).equals(target, ignoreCase = true) }
       .joinToString(SEPARATOR.toString())
+  }
+
+  internal fun canonicalize(entry: String): String {
+    val trimmed = entry.trim()
+    val slash = trimmed.indexOf('/')
+    if (slash <= 0 || slash >= trimmed.lastIndex) return trimmed
+    val pkg = trimmed.substring(0, slash)
+    val cls = trimmed.substring(slash + 1)
+    return if (cls.startsWith(".")) "$pkg/$pkg$cls" else "$pkg/$cls"
+  }
 }

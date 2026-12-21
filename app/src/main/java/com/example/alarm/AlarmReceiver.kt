@@ -50,11 +50,7 @@ class AlarmReceiver : BroadcastReceiver() {
           }
         }
 
-        val activeSession = if (isExistingSessionTrigger) {
-          AntiOversleepManager.getActiveSession(appContext)
-        } else {
-          null
-        }
+        val activeSession = AntiOversleepManager.getActiveSession(appContext)
         val pendingBootRecovery = if (isBootRecovery) {
           RebootRecoveryManager.getPendingRingingAlarm(appContext)
         } else {
@@ -90,6 +86,13 @@ class AlarmReceiver : BroadcastReceiver() {
           AlarmTriggerDecision.IgnoreAndCancelBootRecovery -> {
             AlarmScheduler.cancelBootRecoveryAlarm(appContext)
             RebootRecoveryManager.clearRingingAlarm(appContext)
+          }
+
+          is AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging -> {
+            executePostFireDbAction(appContext, db, decision.postFireAction)
+            if (!AlarmService.isAlarmActive) {
+              AntiOversleepManager.resumeRingingAlarm(appContext)
+            }
           }
 
           is AlarmTriggerDecision.Fire -> {
@@ -214,6 +217,19 @@ class AlarmReceiver : BroadcastReceiver() {
       }
     }
 
+    // Re-check for a concurrent anti-oversleep alarm that started ringing while this broadcast
+    // was reading Room DB, so a secondary alarm can never overwrite it.
+    if (activeSessionId <= 0L) {
+      val concurrentSession = AntiOversleepManager.getActiveSession(context)
+      if (concurrentSession?.isRinging == true) {
+        executePostFireDbAction(context, db, decision.postFireAction)
+        if (!AlarmService.isAlarmActive) {
+          AntiOversleepManager.resumeRingingAlarm(context)
+        }
+        return
+      }
+    }
+
     val triggerId = AlarmScheduler.nextTriggerId()
 
     // 1. Start AlarmService (Foreground Service)
@@ -272,8 +288,16 @@ class AlarmReceiver : BroadcastReceiver() {
     context.startActivity(activityIntent)
 
     // 3. Reschedule repeating alarm or mark one-time alarm as disabled
+    executePostFireDbAction(context, db, decision.postFireAction)
+  }
+
+  private suspend fun executePostFireDbAction(
+    context: Context,
+    db: AppDatabase,
+    action: AlarmPostFireAction,
+  ) {
     try {
-      when (val action = decision.postFireAction) {
+      when (action) {
         is AlarmPostFireAction.RescheduleRepeating -> {
           AlarmScheduler.scheduleAlarm(context, action.alarm)
         }

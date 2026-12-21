@@ -1,6 +1,7 @@
 package com.example.util
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -8,7 +9,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
 import com.example.alarm.PowerMenuBlockerAccessibilityService
 
@@ -34,6 +37,10 @@ object AccessibilityController {
 
   private const val PREFS_NAME = "mathwake_accessibility"
   private const val KEY_MASTER_WAS_ENABLED = "master_was_enabled"
+  private const val FORCE_REBIND_MIN_INTERVAL_MS = 3_000L
+
+  @Volatile
+  private var lastForceRebindAtMs: Long = 0L
 
   fun componentName(context: Context): ComponentName =
     ComponentName(context, PowerMenuBlockerAccessibilityService::class.java)
@@ -52,8 +59,29 @@ object AccessibilityController {
       context.contentResolver,
       Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
     )
-    return AccessibilityServiceList.parse(enabled)
-      .any { it.equals(target, ignoreCase = true) }
+    return AccessibilityServiceList.contains(enabled, target)
+  }
+
+  /**
+   * True when our accessibility service is actually bound/running, not merely written to
+   * `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES`. On Android 13+, a sideloaded app without
+   * `ACCESS_RESTRICTED_SETTINGS` can appear in `Settings.Secure` without ever binding.
+   */
+  fun isServiceRunning(context: Context): Boolean {
+    if (PowerMenuBlockerAccessibilityService.isConnected) return true
+    val am = context.applicationContext.getSystemService(Context.ACCESSIBILITY_SERVICE)
+      as? AccessibilityManager ?: return false
+    val target = componentName(context)
+    return try {
+      val running = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+      running.any { info ->
+        val si = info.resolveInfo?.serviceInfo ?: return@any false
+        si.packageName.equals(target.packageName, ignoreCase = true) &&
+          si.name.equals(target.className, ignoreCase = true)
+      }
+    } catch (_: Exception) {
+      false
+    }
   }
 
   /** Granted from a PC with `adb shell pm grant ... WRITE_SECURE_SETTINGS`. */
@@ -83,18 +111,38 @@ object AccessibilityController {
    *
    * Returns false when the app cannot (or does not need to) enable it.
    */
-  fun enableForAlarm(context: Context): Boolean = enableForLockdown(context)
+  fun enableForAlarm(context: Context): Boolean =
+    enableForLockdown(context, forceRebindIfDisconnected = true)
 
   /**
    * Enables the accessibility blocker while an alarm is ringing or an anti-oversleep lock
    * session is active.
    *
+   * When [forceRebindIfDisconnected] is true and the service is listed in `Settings.Secure` but
+   * not actually bound/connected (e.g. after a crash or OEM kill), re-toggles our entry in
+   * `ENABLED_ACCESSIBILITY_SERVICES` (throttled) so Android rebinds the service.
+   *
    * Returns false when the app cannot (or does not need to) enable it.
    */
-  fun enableForLockdown(context: Context): Boolean {
+  @Synchronized
+  fun enableForLockdown(
+    context: Context,
+    forceRebindIfDisconnected: Boolean = false,
+  ): Boolean {
     if (isDeviceOwner(context)) return false
     if (!hasSecureSettingsPermission(context)) return false
-    if (isServiceEnabled(context)) return true
+
+    val alreadyListed = isServiceEnabled(context)
+    if (alreadyListed) {
+      if (!forceRebindIfDisconnected || isServiceRunning(context)) {
+        return true
+      }
+      val now = SystemClock.uptimeMillis()
+      if (now - lastForceRebindAtMs < FORCE_REBIND_MIN_INTERVAL_MS) {
+        return true
+      }
+      lastForceRebindAtMs = now
+    }
 
     return try {
       val resolver = context.contentResolver
@@ -109,6 +157,20 @@ object AccessibilityController {
       }
 
       val target = componentName(context).flattenToString()
+      val currentList = Settings.Secure.getString(
+        resolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+      )
+      if (alreadyListed) {
+        // Briefly remove our entry while keeping other services intact so AccessibilityManagerService
+        // observes a settings transition and rebinds our disconnected service.
+        val withoutOurs = AccessibilityServiceList.remove(currentList, target)
+        Settings.Secure.putString(
+          resolver,
+          Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+          withoutOurs
+        )
+      }
       val listWritten = Settings.Secure.putString(
         resolver,
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -135,6 +197,7 @@ object AccessibilityController {
    * Removes this app's service from the enabled list while preserving other services.
    * Does nothing when the app lacks [Manifest.permission.WRITE_SECURE_SETTINGS].
    */
+  @Synchronized
   fun disable(context: Context): Boolean {
     if (!hasSecureSettingsPermission(context)) return false
 
@@ -145,8 +208,7 @@ object AccessibilityController {
         resolver,
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
       )
-      val isListed = AccessibilityServiceList.parse(current)
-        .any { it.equals(target, ignoreCase = true) }
+      val isListed = AccessibilityServiceList.contains(current, target)
       val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
       if (isListed) {
@@ -170,21 +232,27 @@ object AccessibilityController {
   }
 
   /**
-   * Re-enables the service shortly after it was disabled externally while an alarm or
-   * anti-oversleep lock is still active (only possible when WRITE_SECURE_SETTINGS was granted).
+   * Re-enables the service immediately and via staggered retries if it was disabled externally
+   * while an alarm or anti-oversleep lock is still active (requires WRITE_SECURE_SETTINGS).
    */
   fun scheduleReenableIfNeeded(context: Context, shouldRemainEnabled: () -> Boolean) {
     val appContext = context.applicationContext
     if (isDeviceOwner(appContext) || !hasSecureSettingsPermission(appContext)) return
+    if (shouldRemainEnabled()) {
+      enableForLockdown(appContext, forceRebindIfDisconnected = true)
+    }
     val handler = Handler(Looper.getMainLooper())
-    handler.postDelayed(
-      {
-        if (shouldRemainEnabled()) {
-          enableForLockdown(appContext)
-        }
-      },
-      350L,
-    )
+    val retryDelaysMs = longArrayOf(200L, 600L, 1_500L)
+    for (delayMs in retryDelaysMs) {
+      handler.postDelayed(
+        {
+          if (shouldRemainEnabled() && !isServiceRunning(appContext)) {
+            enableForLockdown(appContext, forceRebindIfDisconnected = true)
+          }
+        },
+        delayMs,
+      )
+    }
   }
 
   fun secureSettingsGrantCommand(context: Context): String = buildString {

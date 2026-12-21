@@ -15,13 +15,18 @@ object AntiOversleepSettingsBlocker {
     "com.samsung.android.settings",
     "com.samsung.accessibility",
     "com.samsung.android.lool",
+    "com.samsung.android.sm",
+    "com.samsung.android.sm_cn",
     "com.xiaomi.misettings",
     "com.miui.securitycenter",
+    "com.miui.powerkeeper",
     "com.lbe.security.miui",
     "com.coloros.settings",
     "com.oplus.settings",
     "com.coloros.safecenter",
     "com.oplus.safecenter",
+    "com.coloros.securitypermission",
+    "com.oplus.securitypermission",
     "com.oplus.battery",
     "com.coloros.appmanager",
     "com.oplus.appmanager",
@@ -56,19 +61,71 @@ object AntiOversleepSettingsBlocker {
   )
 
   private val BLOCKED_CLASS_KEYWORDS = listOf(
-    "deviceadminadd",
-    "deviceadminsettings",
-    "uninstalleractivity",
+    "deviceadmin",
+    "uninstaller",
+    "uninstallactivity",
     "uninstallalert",
+    "uninstalldialog",
+    "uninstallconfirm",
+    "uninstallapp",
+    "uninstallprompt",
+    "deletestagedfile",
     "installedappdetails",
+    "applicationdetails",
+    "appdetails",
     "appinfodashboard",
+    "appmanagement",
+    "forcestop",
     "accessibilitysettings",
+    "accessibilityservice",
+    "installedaccessibility",
+    "accessibilitydetails",
+    "accessibilitytoggle",
     "toggleaccessibilityservice",
     "manageapplications",
     "datetimesettings",
     "managepermissions",
     "appops",
   )
+
+  private val POWER_CLASS_KEYWORDS = listOf(
+    "globalactions",
+    "powermenu",
+    "powerdialog",
+    "shutdowndialog",
+    "rebootdialog",
+    "poweroffdialog",
+  )
+
+  private val POWER_PACKAGE_KEYWORDS = listOf(
+    "samsung.android.app.power",
+    "samsung.android.globalactions",
+    "oplus.globalactions",
+    "coloros.globalactions",
+  )
+
+  /**
+   * Returns true when the given window represents the system power / reboot menu and must be
+   * dismissed. Applies both while an alarm is ringing and during an active anti-oversleep lock
+   * session so the user cannot bypass follow-up alarms via the power menu.
+   */
+  fun shouldBlockPowerMenu(
+    packageName: CharSequence?,
+    className: CharSequence?,
+    isRinging: Boolean,
+    isAntiOversleepLocked: Boolean,
+  ): Boolean {
+    if (!isRinging && !isAntiOversleepLocked) return false
+
+    val pkg = packageName?.toString()?.trim()?.lowercase().orEmpty()
+    val cls = className?.toString()?.trim()?.lowercase().orEmpty()
+    if (pkg.isEmpty() && cls.isEmpty()) return false
+
+    if (POWER_PACKAGE_KEYWORDS.any { pkg.contains(it) }) return true
+    if (POWER_CLASS_KEYWORDS.any { cls.contains(it) }) return true
+    if (isSystemUiOrFrameworkPackage(pkg) && cls.contains("actionsdialog")) return true
+    return false
+  }
 
   /**
    * Returns true when the given window should be blocked.
@@ -106,6 +163,7 @@ object AntiOversleepSettingsBlocker {
     if (pkgLower.startsWith("com.android.settings.")) return true
     if (pkgLower.startsWith("com.samsung.android.settings.")) return true
     if (pkgLower.contains("packageinstaller")) return true
+    if (pkgLower.contains("uninstaller")) return true
     if (pkgLower.contains("permissioncontroller")) return true
     if (pkgLower.contains("appdetail")) return true
     if (pkgLower.contains("settings") && OEM_SETTINGS_PREFIXES.any { pkgLower.startsWith(it) }) {
@@ -118,6 +176,11 @@ object AntiOversleepSettingsBlocker {
     if (clsLower.isEmpty()) return false
     return BLOCKED_CLASS_KEYWORDS.any { clsLower.contains(it) }
   }
+
+  private fun isSystemUiOrFrameworkPackage(pkgLower: String): Boolean =
+    pkgLower == "android" ||
+      pkgLower == "com.android.systemui" ||
+      pkgLower.contains("systemui")
 
   private fun isRuntimePermissionGrantDialog(pkgLower: String, clsLower: String): Boolean =
     pkgLower.contains("permissioncontroller") && clsLower.contains("grantpermissions")

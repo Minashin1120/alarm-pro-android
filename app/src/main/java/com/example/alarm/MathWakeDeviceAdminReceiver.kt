@@ -19,7 +19,7 @@ class MathWakeDeviceAdminReceiver : DeviceAdminReceiver() {
     val isRinging = AlarmService.isAlarmActive
     val isLocked = AntiOversleepManager.isLocked(context)
     if (isRinging || isLocked) {
-      AccessibilityController.enableForLockdown(context)
+      AccessibilityController.enableForLockdown(context, forceRebindIfDisconnected = true)
       if (isRinging) {
         AlarmService.notifyActivityPaused(context)
       } else {

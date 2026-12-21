@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.alarm.ActiveAlarmDismissGuard
 import com.example.alarm.ActiveAlarmIntentDecider
 import com.example.alarm.ActiveAlarmParams
 import com.example.alarm.AlarmPostFireAction
@@ -1121,6 +1122,575 @@ class MathWakeUnitTest {
         isAntiOversleepLocked = false,
       )
     )
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_blocksOverlappingNonQrAlarmWhileAntiOversleepRings() {
+    val initial = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 500L,
+      sourceAlarmId = 1L,
+      label = "朝の起床",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 10_000L,
+    )!!
+    val waiting = AntiOversleepStateMachine.onAlarmDismissed(initial, 500L, 0, 20_000L)!!
+    val followupRinging = AntiOversleepStateMachine.onFollowupTriggered(waiting, 500L, 1)!!
+
+    val regularNoQrAlarm = AlarmEntity(
+      id = 2L,
+      hour = 7,
+      minute = 5,
+      label = "サブアラーム",
+      isEnabled = true,
+      daysOfWeek = 127,
+      difficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCorrectCount = 1,
+      qrRequired = false,
+      antiOversleepEnabled = false,
+    )
+    val regularIntent = AlarmTriggerPayload.fromAlarmEntity(regularNoQrAlarm)
+
+    // While initial alarm is ringing, another non-QR alarm must NOT hijack it,
+    // while still returning RescheduleRepeating so the secondary alarm stays scheduled.
+    val whileInitialRinging = AlarmTriggerResolver.resolve(
+      intentPayload = regularIntent,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = regularNoQrAlarm,
+      dbLookupSucceeded = true,
+      activeSession = initial,
+    )
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(
+        AlarmPostFireAction.RescheduleRepeating(regularNoQrAlarm)
+      ),
+      whileInitialRinging,
+    )
+
+    // While follow-up is ringing, a one-time non-QR alarm must also NOT hijack it.
+    val oneTimeNoQr = regularNoQrAlarm.copy(id = 3L, daysOfWeek = 0)
+    val whileFollowupRinging = AlarmTriggerResolver.resolve(
+      intentPayload = AlarmTriggerPayload.fromAlarmEntity(oneTimeNoQr),
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = oneTimeNoQr,
+      dbLookupSucceeded = true,
+      activeSession = followupRinging,
+    )
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(
+        AlarmPostFireAction.DisableOneTime(oneTimeNoQr)
+      ),
+      whileFollowupRinging,
+    )
+
+    // While waiting between follow-ups (not ringing), a regular alarm may still fire
+    // without starting a second anti-oversleep session.
+    val whileWaiting = AlarmTriggerResolver.resolve(
+      intentPayload = regularIntent,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = regularNoQrAlarm.copy(antiOversleepEnabled = true),
+      dbLookupSucceeded = true,
+      activeSession = waiting,
+    )
+    assertTrue(whileWaiting is AlarmTriggerDecision.Fire)
+    assertFalse((whileWaiting as AlarmTriggerDecision.Fire).shouldStartAntiOversleepSession)
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_rejectsStaleOrOutOfRangeFollowupSteps() {
+    val initial = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 600L,
+      sourceAlarmId = 1L,
+      label = "起床",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = true,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 10_000L,
+    )!!
+    val waitingStep2 = AntiOversleepStateMachine.onAlarmDismissed(
+      AntiOversleepStateMachine.onFollowupTriggered(
+        AntiOversleepStateMachine.onAlarmDismissed(initial, 600L, 0, 20_000L)!!,
+        600L,
+        1,
+      )!!,
+      600L,
+      1,
+      30_000L,
+    )!!
+    assertEquals(2, waitingStep2.currentStep)
+
+    val staleStep1Intent = AlarmTriggerPayload.fromAntiOversleepSession(waitingStep2, step = 1)
+    assertEquals(
+      AlarmTriggerDecision.IgnoreAndCancelFollowup,
+      AlarmTriggerResolver.resolve(
+        intentPayload = staleStep1Intent,
+        isLockScreenTest = false,
+        isExistingSessionTrigger = true,
+        dbAlarm = null,
+        dbLookupSucceeded = false,
+        activeSession = waitingStep2,
+      ),
+    )
+
+    val outOfRangeStep3Intent = AlarmTriggerPayload.fromAntiOversleepSession(waitingStep2, step = 3)
+    assertEquals(
+      AlarmTriggerDecision.IgnoreAndCancelFollowup,
+      AlarmTriggerResolver.resolve(
+        intentPayload = outOfRangeStep3Intent,
+        isLockScreenTest = false,
+        isExistingSessionTrigger = true,
+        dbAlarm = null,
+        dbLookupSucceeded = false,
+        activeSession = waitingStep2,
+      ),
+    )
+
+    // Matching step 2 must fire with qrRequired=true preserved from activeSession even if intent had false.
+    val matchingIntentWithStaleQrFalse =
+      AlarmTriggerPayload.fromAntiOversleepSession(waitingStep2, step = 2).copy(qrRequired = false)
+    val decision = AlarmTriggerResolver.resolve(
+      intentPayload = matchingIntentWithStaleQrFalse,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = true,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
+      activeSession = waitingStep2,
+    )
+    assertTrue(decision is AlarmTriggerDecision.Fire)
+    assertTrue((decision as AlarmTriggerDecision.Fire).payload.qrRequired)
+  }
+
+  @Test
+  fun testActiveAlarmIntentDecider_protectsActiveAntiOversleepQrAlarmFromDowngrade() {
+    val activeQrFollowup = ActiveAlarmParams(
+      alarmId = 1L,
+      triggerId = 2001L,
+      label = "朝の起床",
+      baseDifficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      qrRequired = true,
+      antiOversleepSessionId = 900L,
+      antiOversleepStep = 1,
+      antiOversleepTotal = 3,
+      antiOversleepIntervalMinutes = 5,
+      launchNonce = 1L,
+    )
+
+    // Unrelated non-QR alarm cannot replace active anti-oversleep alarm.
+    val unrelatedNoQr = activeQrFollowup.copy(
+      alarmId = 2L,
+      triggerId = 2002L,
+      qrRequired = false,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      launchNonce = 2L,
+    )
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = activeQrFollowup,
+        hasDismissed = false,
+        incoming = unrelatedNoQr,
+        isFocusReclaim = false,
+      )
+    )
+
+    // Same session intent that drops qrRequired to false must be rejected.
+    val downgradedQr = activeQrFollowup.copy(
+      triggerId = 2003L,
+      qrRequired = false,
+      launchNonce = 3L,
+    )
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = activeQrFollowup,
+        hasDismissed = false,
+        incoming = downgradedQr,
+        isFocusReclaim = false,
+      )
+    )
+
+    // Stale earlier step of the same session must be rejected.
+    val staleStep0 = activeQrFollowup.copy(
+      triggerId = 2004L,
+      antiOversleepStep = 0,
+      launchNonce = 4L,
+    )
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = activeQrFollowup,
+        hasDismissed = false,
+        incoming = staleStep0,
+        isFocusReclaim = false,
+      )
+    )
+  }
+
+  @Test
+  fun testReconcileWithActiveSession_restoresQrRequiredFromRingingAntiOversleepSession() {
+    val ringingSession = AntiOversleepStateMachine.onFollowupTriggered(
+      AntiOversleepStateMachine.onAlarmDismissed(
+        AntiOversleepStateMachine.startInitialSession(
+          existing = null,
+          sessionId = 808L,
+          sourceAlarmId = 4L,
+          label = "起床",
+          difficulty = MathProblemGenerator.DIFF_EXPERT,
+          requiredCorrectCount = 4,
+          useDeviceVolume = false,
+          volumePercent = 95,
+          vibrate = true,
+          qrRequired = true,
+          intervalMinutes = 5,
+          repeatCount = 3,
+          nowMillis = 1_000L,
+        )!!,
+        808L,
+        0,
+        2_000L,
+      )!!,
+      808L,
+      1,
+    )!!
+
+    val staleParams = ActiveAlarmParams(
+      alarmId = 99L,
+      triggerId = 3001L,
+      label = "古いアラーム",
+      baseDifficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCount = 1,
+      useDeviceVolume = true,
+      volumePercent = 30,
+      qrRequired = false,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 10L,
+    )
+    val reconciledParams = staleParams.reconcileWithActiveSession(ringingSession)
+    assertTrue(reconciledParams.qrRequired)
+    assertEquals(808L, reconciledParams.antiOversleepSessionId)
+    assertEquals(1, reconciledParams.antiOversleepStep)
+    assertEquals(3, reconciledParams.antiOversleepTotal)
+    assertEquals(MathProblemGenerator.DIFF_EXPERT, reconciledParams.baseDifficulty)
+    assertEquals(4, reconciledParams.requiredCount)
+
+    val staleServicePayload = AlarmTriggerPayload(
+      alarmId = 99L,
+      label = "古いアラーム",
+      difficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCorrectCount = 1,
+      useDeviceVolume = true,
+      volumePercent = 30,
+      vibrate = false,
+      qrRequired = false,
+    )
+    val reconciledPayload = staleServicePayload.reconcileWithActiveSession(ringingSession)
+    assertTrue(reconciledPayload.qrRequired)
+    assertEquals(808L, reconciledPayload.antiOversleepSessionId)
+    assertEquals(1, reconciledPayload.antiOversleepStep)
+  }
+
+  @Test
+  fun testActiveAlarmDismissGuard_refusesDismissalWithoutVerifiedQr() {
+    val ringingQrSession = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 909L,
+      sourceAlarmId = 7L,
+      label = "起床",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = true,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 5_000L,
+    )!!
+    val paramsWithMissingQrFlag = ActiveAlarmParams(
+      alarmId = 7L,
+      triggerId = 4001L,
+      label = "起床",
+      baseDifficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = false,
+      antiOversleepSessionId = 909L,
+      antiOversleepStep = 0,
+      antiOversleepTotal = 2,
+      antiOversleepIntervalMinutes = 5,
+      launchNonce = 1L,
+    )
+
+    // Even if params.qrRequired was false, the ringing anti-oversleep session requires QR:
+    // dismissal must be refused until QR is verified.
+    assertFalse(
+      ActiveAlarmDismissGuard.canDismiss(
+        params = paramsWithMissingQrFlag,
+        activeSession = ringingQrSession,
+        hasIssuedQrToken = true,
+        isMathCompleted = true,
+        isQrVerified = false,
+      )
+    )
+
+    // Math not completed -> refused even if QR verified.
+    assertFalse(
+      ActiveAlarmDismissGuard.canDismiss(
+        params = paramsWithMissingQrFlag.copy(qrRequired = true),
+        activeSession = ringingQrSession,
+        hasIssuedQrToken = true,
+        isMathCompleted = false,
+        isQrVerified = true,
+      )
+    )
+
+    // Both math and QR verified -> allowed.
+    assertTrue(
+      ActiveAlarmDismissGuard.canDismiss(
+        params = paramsWithMissingQrFlag.copy(qrRequired = true),
+        activeSession = ringingQrSession,
+        hasIssuedQrToken = true,
+        isMathCompleted = true,
+        isQrVerified = true,
+      )
+    )
+
+    // Safety fallback when no QR token has ever been issued on the device -> math-only allowed.
+    assertTrue(
+      ActiveAlarmDismissGuard.canDismiss(
+        params = paramsWithMissingQrFlag.copy(qrRequired = true),
+        activeSession = ringingQrSession,
+        hasIssuedQrToken = false,
+        isMathCompleted = true,
+        isQrVerified = false,
+      )
+    )
+  }
+
+  @Test
+  fun testThirdSleepStage_preservesQrEnforcementAndRejectsStaleSecondSleepTrigger() {
+    val initial = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 950L,
+      sourceAlarmId = 8L,
+      label = "起床",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
+      intervalMinutes = 5,
+      repeatCount = 1,
+      nowMillis = 1_000L,
+      thirdSleepEnabled = true,
+      thirdSleepIntervalMinutes = 10,
+      thirdSleepRepeatCount = 2,
+    )!!
+    val waitingSecond1 = AntiOversleepStateMachine.onAlarmDismissed(initial, 950L, 0, 2_000L)!!
+    val ringingSecond1 = AntiOversleepStateMachine.onFollowupTriggered(waitingSecond1, 950L, 1)!!
+    val waitingThird1 = AntiOversleepStateMachine.onAlarmDismissed(ringingSecond1, 950L, 1, 3_000L)!!
+    assertEquals(AntiOversleepStage.THIRD_SLEEP, waitingThird1.stage)
+    assertTrue(waitingThird1.qrRequired)
+
+    // Stale SECOND_SLEEP trigger must be rejected once session has transitioned to THIRD_SLEEP.
+    val staleSecondIntent = AlarmTriggerPayload.fromAntiOversleepSession(waitingThird1, step = 1).copy(
+      antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+    )
+    assertEquals(
+      AlarmTriggerDecision.IgnoreAndCancelFollowup,
+      AlarmTriggerResolver.resolve(
+        intentPayload = staleSecondIntent,
+        isLockScreenTest = false,
+        isExistingSessionTrigger = true,
+        dbAlarm = null,
+        dbLookupSucceeded = false,
+        activeSession = waitingThird1,
+      ),
+    )
+
+    // Matching THIRD_SLEEP trigger with stale qrRequired=false must preserve qrRequired=true and stage.
+    val thirdTrigger = AlarmTriggerPayload.fromAntiOversleepSession(waitingThird1, step = 1).copy(
+      qrRequired = false,
+    )
+    val decision = AlarmTriggerResolver.resolve(
+      intentPayload = thirdTrigger,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = true,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
+      activeSession = waitingThird1,
+    )
+    assertTrue(decision is AlarmTriggerDecision.Fire)
+    val fire = decision as AlarmTriggerDecision.Fire
+    assertTrue(fire.payload.qrRequired)
+    assertEquals(AntiOversleepStage.THIRD_SLEEP, fire.payload.antiOversleepStage)
+
+    // Reconciling stale activity params against ringing THIRD_SLEEP session restores QR and stage.
+    val ringingThird1 = AntiOversleepStateMachine.onFollowupTriggered(waitingThird1, 950L, 1)!!
+    val staleParams = ActiveAlarmParams(
+      alarmId = 99L,
+      triggerId = 5001L,
+      label = "古いアラーム",
+      baseDifficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCount = 1,
+      useDeviceVolume = true,
+      volumePercent = 40,
+      qrRequired = false,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 1L,
+      antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+    )
+    val reconciled = staleParams.reconcileWithActiveSession(ringingThird1)
+    assertTrue(reconciled.qrRequired)
+    assertEquals(AntiOversleepStage.THIRD_SLEEP, reconciled.antiOversleepStage)
+    assertEquals(10, reconciled.antiOversleepIntervalMinutes)
+    assertEquals(2, reconciled.antiOversleepTotal)
+    assertTrue(reconciled.thirdSleepEnabled)
+
+    // Active THIRD_SLEEP screen must reject backward SECOND_SLEEP incoming intent.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = reconciled,
+        hasDismissed = false,
+        incoming = reconciled.copy(
+          triggerId = 5002L,
+          antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+          launchNonce = 2L,
+        ),
+        isFocusReclaim = false,
+      )
+    )
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_blocksPowerMenuDuringAntiOversleepWaitingAndRinging() {
+    val powerWindows = listOf(
+      "com.android.systemui" to "com.android.systemui.globalactions.GlobalActionsDialogLite\$ActionsDialogLite",
+      "com.android.systemui" to "com.android.systemui.globalactions.ActionsDialogLite",
+      "com.samsung.android.globalactions" to "android.app.Dialog",
+      "com.samsung.android.app.power" to "android.app.Dialog",
+      "com.oplus.globalactions" to "android.app.Dialog",
+      "com.coloros.globalactions" to "android.app.Dialog",
+      "android" to "com.android.server.power.ShutdownDialog",
+      "com.unknown.oem" to "com.unknown.oem.PowerMenuDialog",
+      "com.unknown.oem" to "com.unknown.oem.RebootDialog",
+    )
+
+    for ((pkg, cls) in powerWindows) {
+      // Must NOT block when idle.
+      assertFalse(
+        "Expected $pkg / $cls to be allowed when idle",
+        AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+          packageName = pkg,
+          className = cls,
+          isRinging = false,
+          isAntiOversleepLocked = false,
+        )
+      )
+      // Must block during anti-oversleep waiting period (even when not ringing).
+      assertTrue(
+        "Expected $pkg / $cls to be blocked during anti-oversleep wait",
+        AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+          packageName = pkg,
+          className = cls,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+        )
+      )
+      // Must also block while ringing.
+      assertTrue(
+        "Expected $pkg / $cls to be blocked while ringing",
+        AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+          packageName = pkg,
+          className = cls,
+          isRinging = true,
+          isAntiOversleepLocked = false,
+        )
+      )
+    }
+
+    // Normal apps and notification shade must NOT trigger power-menu blocking.
+    val nonPowerWindows = listOf(
+      "com.android.systemui" to "com.android.systemui.shade.NotificationShadeWindowView",
+      "com.google.android.apps.nexuslauncher" to "com.android.launcher3.uioverrides.QuickstepLauncher",
+      "com.example.game" to "com.example.game.ActionsDialog",
+      "com.android.chrome" to "org.chromium.chrome.browser.ChromeTabbedActivity",
+    )
+    for ((pkg, cls) in nonPowerWindows) {
+      assertFalse(
+        "Expected $pkg / $cls not to be treated as power menu",
+        AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+          packageName = pkg,
+          className = cls,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+        )
+      )
+    }
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_blocksOemLauncherUninstallDialogsAndSecurityPackages() {
+    val ownPkg = "com.aistudio.mathwake.qvxn"
+    val extraBlockedCases = listOf(
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.DeleteStagedFileOnResult",
+      "com.sec.android.app.launcher" to "com.android.launcher3.UninstallDialog",
+      "com.miui.home" to "com.miui.home.launcher.uninstall.UninstallConfirmDialog",
+      "com.samsung.android.sm" to "com.samsung.android.sm.ui.AppManagementActivity",
+      "com.oplus.securitypermission" to "com.oplus.securitypermission.PermissionActivity",
+      "com.miui.powerkeeper" to "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+      "com.unknown.oem" to "com.unknown.oem.DeviceAdminUninstaller",
+      "com.unknown.oem" to "com.unknown.oem.AccessibilityServiceSettings",
+      "com.unknown.oem" to "com.unknown.oem.ForceStopDialog",
+    )
+    for ((pkg, cls) in extraBlockedCases) {
+      assertTrue(
+        "Expected $pkg / $cls to be blocked during anti-oversleep lock",
+        AntiOversleepSettingsBlocker.shouldBlockWindow(
+          packageName = pkg,
+          className = cls,
+          ownPackageName = ownPkg,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+        )
+      )
+    }
+  }
+
+  @Test
+  fun testAccessibilityServiceList_matchesShortAndFullComponentForms() {
+    val shortForm = "com.google.android.marvin.talkback/.TalkBackService"
+    val fullForm = "com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService"
+
+    assertTrue(AccessibilityServiceList.contains(shortForm, fullForm))
+    assertTrue(AccessibilityServiceList.contains(fullForm, shortForm))
+    assertEquals(fullForm, AccessibilityServiceList.add(" $shortForm ", fullForm))
+    assertEquals("", AccessibilityServiceList.remove(shortForm, fullForm))
   }
 }
 

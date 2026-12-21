@@ -60,9 +60,7 @@ object AntiOversleepManager {
     val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
     val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
     if (AntiOversleepStateMachine.shouldDiscardStaleSession(session, currentBoot, resumeEnabled)) {
-      val wasRinging = session.phase == AntiOversleepPhase.INITIAL_RINGING ||
-        session.phase == AntiOversleepPhase.FOLLOWUP_RINGING
-      abortSessionAfterReboot(appContext, clearKeyguardLock = wasRinging)
+      abortSessionAfterReboot(appContext, clearKeyguardLock = session.isRinging)
       return null
     }
     return session
@@ -248,9 +246,7 @@ object AntiOversleepManager {
         AntiOversleepLockdownController.syncWithSession(appContext)
       }
       AntiOversleepBootAction.ClearSession -> {
-        val wasRinging = session.phase == AntiOversleepPhase.INITIAL_RINGING ||
-          session.phase == AntiOversleepPhase.FOLLOWUP_RINGING
-        abortSessionAfterReboot(appContext, clearKeyguardLock = wasRinging)
+        abortSessionAfterReboot(appContext, clearKeyguardLock = session.isRinging)
       }
       is AntiOversleepBootAction.ScheduleFollowup -> {
         val refreshed = action.session.copy(bootCount = RebootRecoveryManager.currentBootCount(appContext))
@@ -314,21 +310,24 @@ object AntiOversleepManager {
   @Synchronized
   fun resumeRingingAlarm(context: Context) {
     val session = getActiveSession(context) ?: return
-    if (session.phase == AntiOversleepPhase.INITIAL_RINGING ||
-      session.phase == AntiOversleepPhase.FOLLOWUP_RINGING
-    ) {
+    if (session.isRinging) {
       launchRingingAlarm(context, session)
     }
   }
 
   private fun launchRingingAlarm(context: Context, session: AntiOversleepSession) {
     val appContext = context.applicationContext
-    val triggerId = if (AlarmService.isAlarmActive && AlarmService.currentTriggerId > 0L) {
+    val serviceMatchesSession = AlarmService.isAlarmActive &&
+      AlarmService.currentAntiOversleepSessionId == session.sessionId &&
+      AlarmService.currentAntiOversleepStep == session.currentStep &&
+      AlarmService.currentAntiOversleepStage == session.stage &&
+      AlarmService.currentQrRequired == session.qrRequired
+    val triggerId = if (serviceMatchesSession && AlarmService.currentTriggerId > 0L) {
       AlarmService.currentTriggerId
     } else {
       AlarmScheduler.nextTriggerId()
     }
-    if (!AlarmService.isAlarmActive) {
+    if (!serviceMatchesSession) {
       val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
         action = AlarmService.ACTION_START_ALARM
         putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)

@@ -24,6 +24,8 @@ import com.example.R
 import com.example.util.AccessibilityController
 import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
+import com.example.util.AntiOversleepStage
+import com.example.util.AntiOversleepStateMachine
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +62,22 @@ class AlarmService : Service() {
 
     @Volatile
     var currentTriggerId: Long = 0L
+      private set
+
+    @Volatile
+    var currentQrRequired: Boolean = false
+      private set
+
+    @Volatile
+    var currentAntiOversleepSessionId: Long = 0L
+      private set
+
+    @Volatile
+    var currentAntiOversleepStep: Int = -1
+      private set
+
+    @Volatile
+    var currentAntiOversleepStage: AntiOversleepStage = AntiOversleepStage.SECOND_SLEEP
       private set
 
     @Volatile
@@ -182,36 +200,77 @@ class AlarmService : Service() {
 
     val incomingTriggerId = intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_ID, 0L)
     val triggerId = if (incomingTriggerId > 0L) incomingTriggerId else AlarmScheduler.nextTriggerId()
-    val alarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L)
-    cachedLabel = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム"
-    cachedDifficulty = AlarmTriggerResolver.normalizeDifficulty(
-      intent.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY)
+    val rawStage = try {
+      AntiOversleepStage.valueOf(
+        intent.getStringExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE)
+          ?: AntiOversleepStage.SECOND_SLEEP.name
+      )
+    } catch (_: IllegalArgumentException) {
+      AntiOversleepStage.SECOND_SLEEP
+    }
+    val rawPayload = AlarmTriggerPayload(
+      alarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L),
+      label = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム",
+      difficulty = AlarmTriggerResolver.normalizeDifficulty(
+        intent.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY)
+      ),
+      requiredCorrectCount = intent.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3)
+        .coerceAtLeast(1),
+      useDeviceVolume = intent.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false),
+      volumePercent = intent.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85),
+      vibrate = intent.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true),
+      qrRequired = intent.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false),
+      antiOversleepEnabled = intent.getLongExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID,
+        0L
+      ) > 0L,
+      antiOversleepIntervalMinutes = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES,
+        0
+      ),
+      antiOversleepRepeatCount = intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0),
+      antiOversleepSessionId = intent.getLongExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID,
+        0L
+      ),
+      antiOversleepStep = intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1),
+      antiOversleepTotal = intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0),
+      antiOversleepStage = rawStage,
+      thirdSleepEnabled = intent.getBooleanExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, false),
+      thirdSleepIntervalMinutes = intent.getIntExtra(
+        AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES,
+        AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES
+      ),
+      thirdSleepRepeatCount = intent.getIntExtra(
+        AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
+        AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
+      ),
     )
-    cachedRequiredCount = intent.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3)
-      .coerceAtLeast(1)
-    cachedUseDeviceVolume = intent.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false)
-    cachedVolumePercent = intent.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85)
-    cachedQrRequired = intent.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false)
-    cachedAntiOversleepSessionId =
-      intent.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
-    cachedAntiOversleepStep =
-      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
-    cachedAntiOversleepTotal =
-      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, 0)
-    cachedAntiOversleepIntervalMinutes =
-      intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, 0)
-    cachedAntiOversleepStage =
-      intent.getStringExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE) ?: "SECOND_SLEEP"
-    cachedThirdSleepEnabled =
-      intent.getBooleanExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, false)
-    cachedThirdSleepIntervalMinutes =
-      intent.getIntExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, 5)
-    cachedThirdSleepRepeatCount =
-      intent.getIntExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, 3)
-    val shouldVibrate = intent.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true)
-    val isTestAlarm = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false) ||
-      alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID ||
-      alarmId <= 0L
+    val resolvedPayload = rawPayload.reconcileWithActiveSession(
+      AntiOversleepManager.getActiveSession(this)
+    )
+
+    val alarmId = resolvedPayload.alarmId
+    cachedLabel = resolvedPayload.label
+    cachedDifficulty = resolvedPayload.difficulty
+    cachedRequiredCount = resolvedPayload.requiredCorrectCount
+    cachedUseDeviceVolume = resolvedPayload.useDeviceVolume
+    cachedVolumePercent = resolvedPayload.volumePercent
+    cachedQrRequired = resolvedPayload.qrRequired
+    cachedAntiOversleepSessionId = resolvedPayload.antiOversleepSessionId
+    cachedAntiOversleepStep = resolvedPayload.antiOversleepStep
+    cachedAntiOversleepTotal = resolvedPayload.antiOversleepTotal
+    cachedAntiOversleepIntervalMinutes = resolvedPayload.antiOversleepIntervalMinutes
+    cachedAntiOversleepStage = resolvedPayload.antiOversleepStage.name
+    cachedThirdSleepEnabled = resolvedPayload.thirdSleepEnabled
+    cachedThirdSleepIntervalMinutes = resolvedPayload.thirdSleepIntervalMinutes
+    cachedThirdSleepRepeatCount = resolvedPayload.thirdSleepRepeatCount
+    val shouldVibrate = resolvedPayload.vibrate
+    val isTestAlarm = cachedAntiOversleepSessionId <= 0L && (
+      intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false) ||
+        alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID ||
+        alarmId <= 0L
+      )
 
     if (!isTestAlarm && cachedAntiOversleepSessionId <= 0L) {
       RebootRecoveryManager.recordRingingAlarm(
@@ -232,6 +291,10 @@ class AlarmService : Service() {
 
     currentAlarmId = alarmId
     currentTriggerId = triggerId
+    currentQrRequired = cachedQrRequired
+    currentAntiOversleepSessionId = cachedAntiOversleepSessionId
+    currentAntiOversleepStep = cachedAntiOversleepStep
+    currentAntiOversleepStage = resolvedPayload.antiOversleepStage
     isAlarmActive = true
 
     // Enable the optional accessibility fallback only for the duration of this alarm.
@@ -551,6 +614,10 @@ class AlarmService : Service() {
     isAlarmActive = false
     currentAlarmId = -1L
     currentTriggerId = 0L
+    currentQrRequired = false
+    currentAntiOversleepSessionId = 0L
+    currentAntiOversleepStep = -1
+    currentAntiOversleepStage = AntiOversleepStage.SECOND_SLEEP
     isActivityForeground = false
 
     // Remove the accessibility fallback again so payment apps stop warning while idle,

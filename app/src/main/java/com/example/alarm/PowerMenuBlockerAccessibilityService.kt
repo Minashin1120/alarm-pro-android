@@ -60,12 +60,18 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   private var topShieldView: View? = null
   private var powerBlockerView: View? = null
   private var powerBlockerHideAt = 0L
-  private var powerBlockerConsumed = false
   private var settingsBlockerView: View? = null
   private var settingsBlockerHideAt = 0L
 
+  @Volatile
+  private var activeBlockedWindow: Boolean = false
+
+  @Volatile
+  private var activePowerMenuBlock: Boolean = false
+
   override fun onServiceConnected() {
     super.onServiceConnected()
+    isConnected = true
 
     // Subscribe to window changes only. No content retrieval / key filtering is requested here.
     serviceInfo?.let { info ->
@@ -85,26 +91,37 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     if (!isRinging && !isAntiOversleepLocked) return
 
     val pkg = event?.packageName?.toString()
+    val cls = event?.className?.toString()
+    if (pkg.isNullOrBlank() && cls.isNullOrBlank()) return
+
     if (pkg != null && pkg.equals(packageName, ignoreCase = true)) {
-      // Returned to MathWake itself; lift the temporary touch blocker immediately.
+      // Returned to MathWake itself; lift temporary blockers immediately.
+      activeBlockedWindow = false
+      activePowerMenuBlock = false
       removeSettingsBlocker()
+      removePowerBlocker()
       return
     }
 
-    // Some OEMs use a non-SystemUI package for the power dialog, so check the class first.
-    val className = event?.className?.toString()?.lowercase().orEmpty()
-    if (isRinging) {
-      when {
-        isPowerClass(className) -> {
-          showPowerBlocker()
-          closePowerMenu()
-          return
-        }
-        isShadeClass(className) && isSystemUiPackage(event?.packageName) -> {
-          closeNotificationShade()
-          return
-        }
-      }
+    // Power / reboot menu must be dismissed both while ringing and during anti-oversleep lock.
+    if (
+      AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+        packageName = event?.packageName,
+        className = event?.className,
+        isRinging = isRinging,
+        isAntiOversleepLocked = isAntiOversleepLocked,
+      )
+    ) {
+      activePowerMenuBlock = true
+      showPowerBlocker()
+      closePowerMenu()
+      return
+    }
+
+    val className = cls?.lowercase().orEmpty()
+    if (isRinging && isShadeClass(className) && isSystemUiPackage(event?.packageName)) {
+      closeNotificationShade()
+      return
     }
 
     if (
@@ -116,7 +133,18 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         isAntiOversleepLocked = isAntiOversleepLocked,
       )
     ) {
+      activeBlockedWindow = true
       blockSettingsWindow(isRinging = isRinging)
+      return
+    }
+
+    // A non-blocked, non-power foreground window appeared (e.g. Launcher or normal app):
+    // lift temporary blockers so normal phone use during anti-oversleep waiting is unaffected.
+    if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !pkg.isNullOrBlank()) {
+      activeBlockedWindow = false
+      activePowerMenuBlock = false
+      removeSettingsBlocker()
+      removePowerBlocker()
     }
   }
 
@@ -125,17 +153,20 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   }
 
   override fun onUnbind(intent: Intent?): Boolean {
+    isConnected = false
     reenableIfStillLocked()
     return super.onUnbind(intent)
   }
 
   override fun onDestroy() {
+    isConnected = false
+    activeBlockedWindow = false
+    activePowerMenuBlock = false
     monitorJob?.cancel()
     monitorJob = null
     removeTopShield()
     removePowerBlocker()
     removeSettingsBlocker()
-    powerBlockerConsumed = false
     serviceScope.cancel()
     reenableIfStillLocked()
     super.onDestroy()
@@ -152,6 +183,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   private fun startMonitor() {
     monitorJob?.cancel()
     monitorJob = serviceScope.launch {
+      var consecutiveIdlePolls = 0
       while (isActive) {
         val isRinging = AlarmService.isAlarmActive
         val isAntiOversleepLocked =
@@ -161,34 +193,38 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         if (settingsBlockerView != null && now >= settingsBlockerHideAt) {
           removeSettingsBlocker()
         }
+        if (powerBlockerView != null && now >= powerBlockerHideAt) {
+          removePowerBlocker()
+        }
 
         if (isRinging) {
+          consecutiveIdlePolls = 0
           ensureTopShield()
-
-          if (powerBlockerView != null && now >= powerBlockerHideAt) {
-            removePowerBlocker()
-          }
           delay(ACTIVE_POLL_INTERVAL_MS)
         } else if (isAntiOversleepLocked) {
+          consecutiveIdlePolls = 0
           // During anti-oversleep waiting period, keep the service alive to block Settings,
-          // Accessibility toggle, Force Stop, and Uninstall without blocking normal phone use.
+          // Accessibility toggle, Force Stop, Uninstall, and Power Menu without blocking normal
+          // notification shade / normal app use.
           removeTopShield()
-          removePowerBlocker()
-          powerBlockerConsumed = false
           delay(ACTIVE_POLL_INTERVAL_MS)
         } else {
           removeTopShield()
           removePowerBlocker()
           removeSettingsBlocker()
-          powerBlockerConsumed = false
+          activeBlockedWindow = false
+          activePowerMenuBlock = false
 
           // Never stay enabled outside an alarm or anti-oversleep lock: payment apps and Play
           // Integrity flag any enabled accessibility service, even though this one does not read
-          // screen contents. Skipped when the app would not be able to re-enable it later.
+          // screen contents. Confirm across two polls to avoid racing a freshly starting alarm.
           if (AccessibilityController.canDisableWhileIdle(this@PowerMenuBlockerAccessibilityService)) {
-            AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)
-            disableSelf()
-            return@launch
+            consecutiveIdlePolls += 1
+            if (consecutiveIdlePolls >= IDLE_DISABLE_CONFIRM_POLLS) {
+              AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)
+              disableSelf()
+              return@launch
+            }
           }
           delay(IDLE_POLL_INTERVAL_MS)
         }
@@ -252,12 +288,12 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Full-screen touch shield shown only for a short moment when the power menu appears.
+   * Full-screen touch shield shown while the power menu is being dismissed.
    * It prevents an immediate tap on "Restart"/"Power off" while the back action closes it.
    */
   private fun showPowerBlocker() {
-    if (powerBlockerConsumed) return
-    powerBlockerConsumed = true
+    powerBlockerHideAt = SystemClock.uptimeMillis() + POWER_BLOCKER_DURATION_MS
+    if (powerBlockerView != null) return
 
     val windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
     val blocker = View(this).apply {
@@ -278,9 +314,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     try {
       windowManager.addView(blocker, params)
       powerBlockerView = blocker
-      powerBlockerHideAt = SystemClock.uptimeMillis() + 700L
     } catch (_: Exception) {
-      powerBlockerConsumed = false
     }
   }
 
@@ -296,7 +330,8 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   /**
    * Immediately blocks taps on Settings / Uninstall / Accessibility / Device Admin windows,
-   * dismisses them with Back + Home, and returns the user to MathWake's lock or alarm screen.
+   * dismisses them with staged Back + Home retries, and returns the user to MathWake's lock or
+   * alarm screen. Retries stop automatically as soon as a non-blocked window takes foreground.
    */
   private fun blockSettingsWindow(isRinging: Boolean) {
     val now = SystemClock.uptimeMillis()
@@ -305,15 +340,36 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     lastSettingsBlockAt = now
 
     performGlobalAction(GLOBAL_ACTION_BACK)
-    performGlobalAction(GLOBAL_ACTION_HOME)
 
     serviceScope.launch {
-      delay(120L)
-      if (isRinging && AlarmService.isAlarmActive) {
-        AlarmService.notifyActivityPaused(this@PowerMenuBlockerAccessibilityService)
-      } else if (AntiOversleepManager.isLocked(this@PowerMenuBlockerAccessibilityService)) {
-        launchAntiOversleepLockScreen()
+      delay(60L)
+      if (!isLockdownActive() || !activeBlockedWindow) return@launch
+      performGlobalAction(GLOBAL_ACTION_HOME)
+
+      delay(140L)
+      if (!isLockdownActive()) return@launch
+      if (activeBlockedWindow) {
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        performGlobalAction(GLOBAL_ACTION_HOME)
       }
+      returnToMathWake(isRinging = isRinging)
+
+      delay(240L)
+      if (!isLockdownActive() || !activeBlockedWindow) return@launch
+      performGlobalAction(GLOBAL_ACTION_BACK)
+      performGlobalAction(GLOBAL_ACTION_HOME)
+      returnToMathWake(isRinging = isRinging)
+    }
+  }
+
+  private fun isLockdownActive(): Boolean =
+    AlarmService.isAlarmActive || AntiOversleepManager.isLocked(this)
+
+  private fun returnToMathWake(isRinging: Boolean) {
+    if (isRinging && AlarmService.isAlarmActive) {
+      AlarmService.notifyActivityPaused(this)
+    } else if (AntiOversleepManager.isLocked(this)) {
+      launchAntiOversleepLockScreen()
     }
   }
 
@@ -396,17 +452,16 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
     performGlobalAction(GLOBAL_ACTION_BACK)
     serviceScope.launch {
-      delay(60L)
-      if (AlarmService.isAlarmActive) {
+      delay(70L)
+      if (isLockdownActive() && activePowerMenuBlock) {
+        performGlobalAction(GLOBAL_ACTION_BACK)
+      }
+      delay(150L)
+      if (isLockdownActive() && activePowerMenuBlock) {
         performGlobalAction(GLOBAL_ACTION_BACK)
       }
     }
   }
-
-  private fun isPowerClass(className: String): Boolean =
-    className.contains("globalactions") ||
-      className.contains("powermenu") ||
-      className.contains("powerdialog")
 
   private fun isShadeClass(className: String): Boolean =
     className.contains("shade") ||
@@ -424,10 +479,16 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       pkg.contains("samsung.android.globalactions")
   }
 
-  private companion object {
-    const val ACTIVE_POLL_INTERVAL_MS = 150L
-    const val IDLE_POLL_INTERVAL_MS = 500L
-    const val SETTINGS_BLOCK_DEBOUNCE_MS = 200L
-    const val SETTINGS_BLOCKER_DURATION_MS = 700L
+  companion object {
+    @Volatile
+    var isConnected: Boolean = false
+      private set
+
+    private const val ACTIVE_POLL_INTERVAL_MS = 150L
+    private const val IDLE_POLL_INTERVAL_MS = 250L
+    private const val IDLE_DISABLE_CONFIRM_POLLS = 2
+    private const val SETTINGS_BLOCK_DEBOUNCE_MS = 150L
+    private const val SETTINGS_BLOCKER_DURATION_MS = 1_500L
+    private const val POWER_BLOCKER_DURATION_MS = 1_000L
   }
 }

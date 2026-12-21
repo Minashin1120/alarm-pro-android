@@ -94,6 +94,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.alarm.ActiveAlarmDismissGuard
 import com.example.alarm.ActiveAlarmIntentDecider
 import com.example.alarm.ActiveAlarmParams
 import com.example.alarm.AlarmScheduler
@@ -126,8 +127,15 @@ import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 class ActiveAlarmActivity : ComponentActivity() {
+
+  companion object {
+    private val launchNonceCounter = AtomicLong(0L)
+
+    private fun nextLaunchNonce(): Long = launchNonceCounter.incrementAndGet()
+  }
 
   private var useDeviceVolume: Boolean = false
   private var statusBarBlockerView: View? = null
@@ -168,8 +176,11 @@ class ActiveAlarmActivity : ComponentActivity() {
             thirdSleepEnabled = params.thirdSleepEnabled,
             thirdSleepIntervalMinutes = params.thirdSleepIntervalMinutes,
             thirdSleepRepeatCount = params.thirdSleepRepeatCount,
-            onDismissAlarm = {
-              dismissAlarmAndExit()
+            onDismissAlarm = { isMathCompleted, isQrVerified ->
+              dismissAlarmAndExit(
+                isMathCompleted = isMathCompleted,
+                isQrVerified = isQrVerified,
+              )
             }
           )
         }
@@ -179,7 +190,6 @@ class ActiveAlarmActivity : ComponentActivity() {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
-    setIntent(intent)
     val incoming = extractParams(intent)
     val isFocusReclaim = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
     if (
@@ -190,13 +200,14 @@ class ActiveAlarmActivity : ComponentActivity() {
         isFocusReclaim = isFocusReclaim,
       )
     ) {
+      setIntent(intent)
       hasDismissed = false
       applyIntentParams(incoming)
     }
   }
 
   private fun extractParams(source: Intent): ActiveAlarmParams {
-    return ActiveAlarmParams(
+    val rawParams = ActiveAlarmParams(
       alarmId = source.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L),
       triggerId = source.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_ID, 0L),
       label = source.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム",
@@ -234,8 +245,9 @@ class ActiveAlarmActivity : ComponentActivity() {
         AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
         AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
       ),
-      launchNonce = System.nanoTime(),
+      launchNonce = nextLaunchNonce(),
     )
+    return rawParams.reconcileWithActiveSession(AntiOversleepManager.getActiveSession(this))
   }
 
   private fun applyIntentParams(params: ActiveAlarmParams) {
@@ -245,6 +257,15 @@ class ActiveAlarmActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    if (!hasDismissed) {
+      val current = alarmParams
+      val reconciled = current?.reconcileWithActiveSession(
+        AntiOversleepManager.getActiveSession(this)
+      )
+      if (current != null && reconciled != null && !current.hasSameAlarmConfig(reconciled)) {
+        applyIntentParams(reconciled.copy(launchNonce = nextLaunchNonce()))
+      }
+    }
     // Device Owner: enter fully-locked kiosk mode (blocks power menu, shade and keyguard).
     // Non-Device-Owner installs fall back to the accessibility service.
     LockTaskController.enter(this)
@@ -267,7 +288,9 @@ class ActiveAlarmActivity : ComponentActivity() {
   override fun onPause() {
     super.onPause()
     focusWatchdogJob?.cancel()
-    AlarmService.notifyActivityPaused(this)
+    if (!hasDismissed) {
+      AlarmService.notifyActivityPaused(this)
+    }
   }
 
   override fun onDestroy() {
@@ -400,7 +423,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     super.onWindowFocusChanged(hasFocus)
     if (hasFocus) {
       applyImmersiveSystemBars()
-    } else {
+    } else if (!hasDismissed) {
       // Immediately collapse status bar / quick settings multiple times during pull down
       collapseStatusBar()
       window.decorView.postDelayed({ collapseStatusBar() }, 50)
@@ -448,11 +471,38 @@ class ActiveAlarmActivity : ComponentActivity() {
     return super.onKeyUp(keyCode, event)
   }
 
-  private fun dismissAlarmAndExit() {
+  private fun dismissAlarmAndExit(
+    isMathCompleted: Boolean,
+    isQrVerified: Boolean,
+  ) {
     if (hasDismissed) return
+
+    val activeSession = AntiOversleepManager.getActiveSession(this)
+    val currentParams = alarmParams
+    val reconciledParams = currentParams?.reconcileWithActiveSession(activeSession)
+    val hasIssuedQrToken = QrUnlockManager.getToken(this) != null
+    if (
+      !ActiveAlarmDismissGuard.canDismiss(
+        params = reconciledParams,
+        activeSession = activeSession,
+        hasIssuedQrToken = hasIssuedQrToken,
+        isMathCompleted = isMathCompleted,
+        isQrVerified = isQrVerified,
+      )
+    ) {
+      if (
+        currentParams != null &&
+        reconciledParams != null &&
+        !currentParams.hasSameAlarmConfig(reconciledParams)
+      ) {
+        applyIntentParams(reconciledParams.copy(launchNonce = nextLaunchNonce()))
+      }
+      return
+    }
+
     hasDismissed = true
 
-    val params = alarmParams
+    val params = reconciledParams ?: currentParams
     if (params != null && params.antiOversleepSessionId > 0L && params.antiOversleepStep >= 0) {
       AntiOversleepManager.handleAlarmDismissed(
         context = this,
@@ -490,7 +540,7 @@ fun ActiveAlarmScreen(
   thirdSleepEnabled: Boolean = false,
   thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
   thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
-  onDismissAlarm: () -> Unit
+  onDismissAlarm: (isMathCompleted: Boolean, isQrVerified: Boolean) -> Unit
 ) {
   val context = LocalContext.current
   val difficulty = remember(initialDifficulty) {
@@ -502,15 +552,15 @@ fun ActiveAlarmScreen(
   // Two-stage dismissal: solve the math streak, then scan the printed QR sheet.
   // If no QR has ever been issued (no token on this device), no printable sheet can exist,
   // so fall back to math-only instead of trapping the user in an undismissable alarm.
-  val qrToken = remember { QrUnlockManager.getToken(context) }
+  val qrToken = remember(qrRequired) { QrUnlockManager.getToken(context) }
   val isQrStageRequired = qrRequired && qrToken != null
   var isMathCompleted by remember { mutableStateOf(false) }
-  var isQrVerified by remember { mutableStateOf(!isQrStageRequired) }
+  var isQrVerified by remember { mutableStateOf(false) }
   var isScannerOpen by remember { mutableStateOf(false) }
   var qrFeedbackMessage by remember { mutableStateOf<String?>(null) }
   var isCameraDenied by remember { mutableStateOf(false) }
 
-  val isCompleted = isMathCompleted && isQrVerified
+  val isCompleted = isMathCompleted && (!isQrStageRequired || isQrVerified)
   val isAntiOversleepActive =
     antiOversleepSessionId > 0L && antiOversleepStep >= 0 && antiOversleepTotal > 0
   val isStageLastStep = isAntiOversleepActive && antiOversleepStep >= antiOversleepTotal
@@ -686,7 +736,7 @@ fun ActiveAlarmScreen(
           }
           Spacer(modifier = Modifier.height(32.dp))
           Button(
-            onClick = onDismissAlarm,
+            onClick = { onDismissAlarm(isMathCompleted, isQrVerified) },
             modifier = Modifier
               .fillMaxWidth(0.85f)
               .height(56.dp)

@@ -432,9 +432,15 @@ fun AntiOversleepLockScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         // System Tamper Protection Status Card
+        val isAccessibilityRunning = permissionStatus.isAccessibilityServiceRunning
+        val isAccessibilityDetached =
+          !permissionStatus.isDeviceOwner &&
+            !isAccessibilityRunning &&
+            permissionStatus.isAccessibilityControlGranted
         val protectionColor = when {
           permissionStatus.isDeviceOwner -> EmeraldSuccess
-          permissionStatus.isAccessibilityFallbackActive -> EmeraldSuccess
+          isAccessibilityRunning -> EmeraldSuccess
+          isAccessibilityDetached -> CrimsonAlarm
           else -> AmberPrimary
         }
         Card(
@@ -453,7 +459,7 @@ fun AntiOversleepLockScreen(
             verticalAlignment = Alignment.Top,
           ) {
             Icon(
-              imageVector = if (permissionStatus.isDeviceOwner || permissionStatus.isAccessibilityFallbackActive) {
+              imageVector = if (permissionStatus.isDeviceOwner || isAccessibilityRunning) {
                 Icons.Default.Security
               } else {
                 Icons.Default.Warning
@@ -469,8 +475,9 @@ fun AntiOversleepLockScreen(
               Text(
                 text = when {
                   permissionStatus.isDeviceOwner -> "OSレベル設定・アンインストール保護 有効"
-                  permissionStatus.isAccessibilityFallbackActive -> "設定・アンインストール画面ブロック 有効"
-                  else -> "端末設定画面のブロックは未有効"
+                  isAccessibilityRunning -> "設定・アンインストール・電源メニューブロック 有効"
+                  isAccessibilityDetached -> "ユーザー補助サービスが動作していません"
+                  else -> "端末設定・電源メニューのブロックは未有効"
                 },
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
@@ -481,10 +488,12 @@ fun AntiOversleepLockScreen(
                 text = when {
                   permissionStatus.isDeviceOwner ->
                     "Device Owner権限により、アンインストール・強制停止・データ消去・権限変更・日時変更・セーフモード起動をOSレベルで禁止中です。完了後に自動解除されます。"
-                  permissionStatus.isAccessibilityFallbackActive ->
-                    "設定アプリ・ユーザー補助設定・アンインストール・権限管理画面を開くと即座に閉じます。最後の${finalStageLabel}アラーム解除後に自動でオフになります。"
+                  isAccessibilityRunning ->
+                    "設定アプリ・ユーザー補助設定・アンインストール・権限管理・電源メニューが開かれると即座に閉じます。最後の${finalStageLabel}アラーム解除後に自動でオフになります。"
+                  isAccessibilityDetached ->
+                    "自動切替権限はありますが、ユーザー補助サービスが起動できていません。Android 13以降では「制限付き設定の許可（ACCESS_RESTRICTED_SETTINGS）」が必要な場合があります。ロック解除後に脱出防止セットアップのADBコマンドを再実行してください。"
                   else ->
-                    "Device Ownerまたはユーザー補助が未設定のため、端末の設定画面自体はブロックできません（ロック解除後に脱出防止セットアップから設定できます）。"
+                    "Device Ownerまたはユーザー補助が未設定のため、端末の設定画面・アンインストール・電源メニューはブロックできません（ロック解除後に脱出防止セットアップから設定できます）。"
                 },
                 fontSize = 11.sp,
                 color = Slate400,

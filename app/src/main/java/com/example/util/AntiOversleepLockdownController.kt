@@ -50,8 +50,8 @@ object AntiOversleepLockdownController {
     if (LockTaskController.isDeviceOwner(appContext)) {
       applyDeviceOwnerRestrictions(appContext)
     } else {
-      // Enable the accessibility blocker automatically when WRITE_SECURE_SETTINGS was granted.
-      AccessibilityController.enableForLockdown(appContext)
+      // Enable (or rebind if detached) the accessibility blocker when WRITE_SECURE_SETTINGS was granted.
+      AccessibilityController.enableForLockdown(appContext, forceRebindIfDisconnected = true)
     }
   }
 

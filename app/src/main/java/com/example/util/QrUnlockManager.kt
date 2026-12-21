@@ -36,7 +36,7 @@ object QrUnlockManager {
       .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putString(KEY_TOKEN, token)
-      .apply()
+      .commit()
     return token
   }
 }
