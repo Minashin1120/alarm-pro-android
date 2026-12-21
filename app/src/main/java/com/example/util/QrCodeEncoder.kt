@@ -10,7 +10,8 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 /** Renders the unlock payload as a printable QR bitmap. */
 object QrCodeEncoder {
 
-  private const val QUIET_ZONE_MODULES = 2
+  // Use the standard 4-module quiet zone so exported/shared QR images decode reliably.
+  private const val QUIET_ZONE_MODULES = 4
 
   fun generate(payload: String, sizePx: Int = 900): Bitmap {
     val dimension = sizePx.coerceAtLeast(128)

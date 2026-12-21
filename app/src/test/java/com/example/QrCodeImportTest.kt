@@ -1,16 +1,24 @@
 package com.example
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.example.util.QrCodeDecoder
 import com.example.util.QrCodeEncoder
 import com.example.util.QrUnlockManager
 import com.example.util.QrUnlockPayload
+import com.example.util.addWhiteBorder
 import com.example.util.calculateInSampleSize
 import com.example.util.decodeArgbPixels
 import com.example.util.flattenArgbOnWhite
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -106,6 +114,72 @@ class QrCodeImportTest {
     assertEquals(0xFF123456.toInt(), flattened[1])
     val r = (flattened[2] ushr 16) and 0xFF
     assertTrue("Expected semi-transparent black over white to blend to gray, got $r", r in 120..135)
+  }
+
+  @Test
+  fun addWhiteBorder_padsImageWithOpaqueWhitePixels() {
+    val input = intArrayOf(
+      0xFF000000.toInt(), 0xFF112233.toInt(),
+      0xFF445566.toInt(), 0xFF778899.toInt(),
+    )
+    val padded = addWhiteBorder(input, width = 2, height = 2, borderPx = 1)
+    assertEquals(16, padded.size)
+    // Top row is all white
+    assertEquals(0xFFFFFFFF.toInt(), padded[0])
+    assertEquals(0xFFFFFFFF.toInt(), padded[3])
+    // Center 2x2 matches input
+    assertEquals(0xFF000000.toInt(), padded[1 * 4 + 1])
+    assertEquals(0xFF112233.toInt(), padded[1 * 4 + 2])
+    assertEquals(0xFF445566.toInt(), padded[2 * 4 + 1])
+    assertEquals(0xFF778899.toInt(), padded[2 * 4 + 2])
+    // Bottom row is all white
+    assertEquals(0xFFFFFFFF.toInt(), padded[12])
+    assertEquals(0xFFFFFFFF.toInt(), padded[15])
+  }
+
+  @Test
+  fun decodeArgbPixels_decodesZeroMarginCroppedQrCode() {
+    val token = QrUnlockPayload.generateToken(Random(404))
+    val payload = QrUnlockPayload.encode(token)
+    val size = 320
+    val matrix = QRCodeWriter().encode(
+      payload,
+      BarcodeFormat.QR_CODE,
+      size,
+      size,
+      mapOf(EncodeHintType.MARGIN to 0),
+    )
+    val zeroMarginPixels = IntArray(size * size) { i ->
+      val x = i % size
+      val y = i / size
+      if (matrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+    }
+    assertEquals(payload, decodeArgbPixels(zeroMarginPixels, size, size))
+  }
+
+  @Test
+  fun decodeUri_roundTripsShared1024PngFile() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val token = QrUnlockPayload.generateToken(Random(505))
+    val payload = QrUnlockPayload.encode(token)
+    val bitmap = QrCodeEncoder.generate(payload, 1024)
+
+    // Verify in-memory PNG compression round-trip matches QrCodeExporter.share()
+    val pngBytes = ByteArrayOutputStream().use { out ->
+      assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+      out.toByteArray()
+    }
+    val reloaded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+    assertNotNull(reloaded)
+    assertEquals(payload, QrCodeDecoder.decodeBitmap(reloaded))
+
+    val tempFile = File.createTempFile("mathwake_qr_test", ".png", context.cacheDir)
+    try {
+      FileOutputStream(tempFile).use { it.write(pngBytes) }
+      assertEquals(payload, QrCodeDecoder.decodeUri(context, Uri.fromFile(tempFile)))
+    } finally {
+      tempFile.delete()
+    }
   }
 
   @Test

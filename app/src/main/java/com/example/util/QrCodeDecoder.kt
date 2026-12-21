@@ -3,17 +3,22 @@ package com.example.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
+import com.google.zxing.LuminanceSource
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 
 /**
@@ -29,9 +34,10 @@ import java.nio.ByteBuffer
  */
 object QrCodeDecoder {
 
+  private const val TAG = "QrCodeDecoder"
   private const val MAX_PHOTO_DECODE_DIMENSION = 2048
-  private const val FALLBACK_DOWNSCALE_THRESHOLD = 960
-  private const val FALLBACK_DOWNSCALE_TARGET = 800
+  private const val MAX_SINGLE_READ_BYTES = 24 * 1024 * 1024
+  private val FALLBACK_DOWNSCALE_TARGETS = intArrayOf(1024, 800, 512, 360)
 
   fun decode(image: ImageProxy): String? {
     val plane = image.planes.firstOrNull() ?: return null
@@ -51,19 +57,96 @@ object QrCodeDecoder {
 
   /**
    * Decodes a QR code from an image [Uri] (for example, returned by Android Photo Picker).
-   * Bounds-checks and downsamples large photos to avoid OutOfMemoryError.
+   *
+   * Reads the stream in a single pass when possible to avoid failures on content providers
+   * that reject reopening the same URI, falls back to two-pass decoding for very large files,
+   * and falls back to [ImageDecoder] on Android 9+ for formats [BitmapFactory] cannot decode.
    */
   fun decodeUri(context: Context, uri: Uri): String? {
+    val bitmap = loadBitmapFromUri(context, uri) ?: return null
+    return try {
+      decodeBitmap(bitmap)
+    } finally {
+      bitmap.recycle()
+    }
+  }
+
+  private fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
     val resolver = context.contentResolver
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    try {
+
+    // Prefer a single openInputStream() call so single-use content URIs work reliably.
+    val singlePassBytes = try {
       resolver.openInputStream(uri)?.use { stream ->
-        BitmapFactory.decodeStream(stream, null, bounds)
-      } ?: return null
-    } catch (_: Exception) {
-      return null
+        readBoundedBytes(stream, MAX_SINGLE_READ_BYTES)
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to read image stream from URI", e)
+      null
     }
 
+    if (singlePassBytes != null && singlePassBytes.isNotEmpty()) {
+      val decoded = try {
+        decodeBitmapBytes(singlePassBytes)
+      } catch (e: Exception) {
+        Log.w(TAG, "BitmapFactory failed on single-pass bytes", e)
+        null
+      }
+      if (decoded != null) return decoded
+    }
+
+    // Two-pass fallback for files exceeding MAX_SINGLE_READ_BYTES or unusual streams.
+    val twoPassBitmap = try {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      resolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, bounds)
+      }
+      if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+        val decodeOptions = BitmapFactory.Options().apply {
+          inSampleSize = calculateInSampleSize(
+            width = bounds.outWidth,
+            height = bounds.outHeight,
+            maxDimension = MAX_PHOTO_DECODE_DIMENSION,
+          )
+          inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        resolver.openInputStream(uri)?.use { stream ->
+          BitmapFactory.decodeStream(stream, null, decodeOptions)
+        }
+      } else {
+        null
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Two-pass BitmapFactory decode failed", e)
+      null
+    }
+    if (twoPassBitmap != null) return twoPassBitmap
+
+    // Final fallback on API 28+ for HEIC/AVIF/animated or special Photo Picker images.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      return try {
+        val source = ImageDecoder.createSource(resolver, uri)
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+          decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          val sample = calculateInSampleSize(
+            width = info.size.width,
+            height = info.size.height,
+            maxDimension = MAX_PHOTO_DECODE_DIMENSION,
+          )
+          if (sample > 1) {
+            decoder.setTargetSampleSize(sample)
+          }
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "ImageDecoder fallback failed", e)
+        null
+      }
+    }
+    return null
+  }
+
+  private fun decodeBitmapBytes(bytes: ByteArray): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
     val decodeOptions = BitmapFactory.Options().apply {
@@ -74,27 +157,28 @@ object QrCodeDecoder {
       )
       inPreferredConfig = Bitmap.Config.ARGB_8888
     }
-
-    val bitmap = try {
-      resolver.openInputStream(uri)?.use { stream ->
-        BitmapFactory.decodeStream(stream, null, decodeOptions)
-      }
-    } catch (_: Exception) {
-      null
-    } ?: return null
-
-    return try {
-      decodeBitmap(bitmap)
-    } finally {
-      bitmap.recycle()
-    }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
   }
 
-  /** Decodes a QR code from a [Bitmap], retrying on a downscaled copy for noisy high-res photos. */
+  private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray? {
+    val buffer = ByteArrayOutputStream()
+    val chunk = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+      val read = stream.read(chunk)
+      if (read < 0) break
+      total += read
+      if (total > maxBytes) return null
+      buffer.write(chunk, 0, read)
+    }
+    return buffer.toByteArray()
+  }
+
+  /** Decodes a QR code from a [Bitmap], retrying on downscaled copies for noisy or dense images. */
   fun decodeBitmap(bitmap: Bitmap): String? {
-    val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-      bitmap.config == Bitmap.Config.HARDWARE
-    ) {
+    val needsCopy = bitmap.config != Bitmap.Config.ARGB_8888 ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE)
+    val readable = if (needsCopy) {
       bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
     } else {
       bitmap
@@ -103,19 +187,21 @@ object QrCodeDecoder {
     try {
       decodeReadableBitmap(readable)?.let { return it }
 
-      // High-res camera photos of printed paper can confuse ZXing's finder pattern detector
-      // due to paper grain or slight blur; a single downscaled pass smooths out noise.
+      // Retry at progressively smaller dimensions to smooth paper grain, blur, or unusual
+      // module-to-pixel ratios that can confuse ZXing's finder pattern detector.
       val maxSide = maxOf(readable.width, readable.height)
-      if (maxSide > FALLBACK_DOWNSCALE_THRESHOLD) {
-        val scale = FALLBACK_DOWNSCALE_TARGET.toFloat() / maxSide.toFloat()
+      for (target in FALLBACK_DOWNSCALE_TARGETS) {
+        if (maxSide <= target) continue
+        val scale = target.toFloat() / maxSide.toFloat()
         val scaledWidth = (readable.width * scale).toInt().coerceAtLeast(1)
         val scaledHeight = (readable.height * scale).toInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(readable, scaledWidth, scaledHeight, true)
-        return try {
+        val decoded = try {
           decodeReadableBitmap(scaled)
         } finally {
           if (scaled !== readable) scaled.recycle()
         }
+        if (decoded != null) return decoded
       }
       return null
     } finally {
@@ -138,6 +224,16 @@ private val QR_HINTS: Map<DecodeHintType, Any> = mapOf(
   DecodeHintType.CHARACTER_SET to "UTF-8",
   DecodeHintType.TRY_HARDER to true,
 )
+
+private val QR_PURE_HINTS: Map<DecodeHintType, Any> = mapOf(
+  DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+  DecodeHintType.CHARACTER_SET to "UTF-8",
+  DecodeHintType.PURE_BARCODE to true,
+)
+
+private const val MAX_BORDER_SOURCE_DIMENSION = 1280
+private const val MIN_WHITE_BORDER_PX = 16
+private const val MAX_WHITE_BORDER_PX = 96
 
 /**
  * Computes a power-of-two `inSampleSize` so the decoded image fits within [maxDimension]
@@ -180,8 +276,29 @@ internal fun flattenArgbOnWhite(argbPixels: IntArray): IntArray {
 }
 
 /**
- * Decodes a QR code from ARGB pixel data using HybridBinarizer first, then
- * GlobalHistogramBinarizer, and finally an inverted luminance pass.
+ * Adds an opaque white quiet-zone border around [argbPixels] so tightly cropped QR codes
+ * or images with narrow margins (e.g. 2-module quiet zones) can still be detected by ZXing.
+ */
+internal fun addWhiteBorder(
+  argbPixels: IntArray,
+  width: Int,
+  height: Int,
+  borderPx: Int,
+): IntArray {
+  val paddedWidth = width + borderPx * 2
+  val paddedHeight = height + borderPx * 2
+  val output = IntArray(paddedWidth * paddedHeight) { 0xFFFFFFFF.toInt() }
+  for (y in 0 until height) {
+    val srcOffset = y * width
+    val dstOffset = (y + borderPx) * paddedWidth + borderPx
+    System.arraycopy(argbPixels, srcOffset, output, dstOffset, width)
+  }
+  return output
+}
+
+/**
+ * Decodes a QR code from ARGB pixel data using HybridBinarizer, GlobalHistogramBinarizer,
+ * PURE_BARCODE mode, inverted luminance, and a white quiet-zone padded retry.
  * Kept free of Android types so it is covered by JVM unit tests.
  */
 internal fun decodeArgbPixels(argbPixels: IntArray, width: Int, height: Int): String? {
@@ -189,17 +306,32 @@ internal fun decodeArgbPixels(argbPixels: IntArray, width: Int, height: Int): St
   if (argbPixels.size < width * height) return null
 
   val opaquePixels = flattenArgbOnWhite(argbPixels)
-  val source = RGBLuminanceSource(width, height, opaquePixels)
-  val reader = MultiFormatReader()
-  reader.setHints(QR_HINTS)
+  tryDecodeSource(RGBLuminanceSource(width, height, opaquePixels))?.let { return it }
 
-  val candidates = listOf(
-    BinaryBitmap(HybridBinarizer(source)),
-    BinaryBitmap(GlobalHistogramBinarizer(source)),
-    BinaryBitmap(HybridBinarizer(source.invert())),
+  // Retry with an explicit white quiet-zone border for tightly cropped or narrow-margin images.
+  val maxSide = maxOf(width, height)
+  if (maxSide <= MAX_BORDER_SOURCE_DIMENSION) {
+    val border = (maxSide / 10).coerceIn(MIN_WHITE_BORDER_PX, MAX_WHITE_BORDER_PX)
+    val padded = addWhiteBorder(opaquePixels, width, height, border)
+    val paddedSource = RGBLuminanceSource(width + border * 2, height + border * 2, padded)
+    tryDecodeSource(paddedSource)?.let { return it }
+  }
+  return null
+}
+
+private fun tryDecodeSource(source: LuminanceSource): String? {
+  val reader = MultiFormatReader()
+  val attempts = listOf(
+    QR_HINTS to BinaryBitmap(HybridBinarizer(source)),
+    QR_HINTS to BinaryBitmap(GlobalHistogramBinarizer(source)),
+    QR_PURE_HINTS to BinaryBitmap(HybridBinarizer(source)),
+    QR_PURE_HINTS to BinaryBitmap(GlobalHistogramBinarizer(source)),
+    QR_HINTS to BinaryBitmap(HybridBinarizer(source.invert())),
+    QR_HINTS to BinaryBitmap(GlobalHistogramBinarizer(source.invert())),
   )
-  for (bitmap in candidates) {
+  for ((hints, bitmap) in attempts) {
     try {
+      reader.setHints(hints)
       return reader.decodeWithState(bitmap).text
     } catch (_: Exception) {
       reader.reset()
