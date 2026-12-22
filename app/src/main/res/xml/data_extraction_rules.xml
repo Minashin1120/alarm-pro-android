@@ -5,15 +5,20 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- Exclude device-only QR unlock secret and transient/device-local runtime state -->
+        <exclude domain="sharedpref" path="mathwake_qr_unlock.xml" />
+        <exclude domain="sharedpref" path="mathwake_anti_oversleep.xml" />
+        <exclude domain="sharedpref" path="mathwake_anti_oversleep_lockdown.xml" />
+        <exclude domain="sharedpref" path="mathwake_active_ringing_alarm.xml" />
+        <exclude domain="sharedpref" path="mathwake_audio_restore.xml" />
+        <exclude domain="sharedpref" path="mathwake_accessibility.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="mathwake_qr_unlock.xml" />
+        <exclude domain="sharedpref" path="mathwake_anti_oversleep.xml" />
+        <exclude domain="sharedpref" path="mathwake_anti_oversleep_lockdown.xml" />
+        <exclude domain="sharedpref" path="mathwake_active_ringing_alarm.xml" />
+        <exclude domain="sharedpref" path="mathwake_audio_restore.xml" />
+        <exclude domain="sharedpref" path="mathwake_accessibility.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

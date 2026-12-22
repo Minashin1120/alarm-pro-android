@@ -121,7 +121,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testAlarm(context: Context, alarm: AlarmEntity) {
-    if (AntiOversleepManager.isLocked(getApplication())) return
+    if (AntiOversleepManager.isLocked(getApplication()) || AlarmService.isAlarmActive) return
     val triggerId = AlarmScheduler.nextTriggerId()
     // Immediate test: Start service and launch ActiveAlarmActivity
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
@@ -167,7 +167,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testLockScreenAlarm(context: Context, alarm: AlarmEntity) {
-    if (AntiOversleepManager.isLocked(getApplication())) return
+    if (AntiOversleepManager.isLocked(getApplication()) || AlarmService.isAlarmActive) return
     AlarmScheduler.scheduleLockScreenTest(context, alarm, 5)
   }
 }

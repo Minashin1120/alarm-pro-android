@@ -30,6 +30,8 @@ import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -144,7 +146,7 @@ class AlarmService : Service() {
   private var vibrator: Vibrator? = null
   private var volumeLockJob: Job? = null
   private var foregroundEnforcerJob: Job? = null
-  private val serviceScope = CoroutineScope(Dispatchers.Default)
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
   private var cachedLabel: String = "アラーム"
   private var cachedDifficulty: String = "MEDIUM"
@@ -246,9 +248,37 @@ class AlarmService : Service() {
         AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
       ),
     )
-    val resolvedPayload = rawPayload.reconcileWithActiveSession(
+    val baseResolvedPayload = rawPayload.reconcileWithActiveSession(
       AntiOversleepManager.getActiveSession(this)
     )
+    if (isAlarmActive && currentQrRequired && !baseResolvedPayload.qrRequired) {
+      if (baseResolvedPayload.antiOversleepSessionId <= 0L) {
+        // Keep the active QR alarm untouched; re-post foreground notification to satisfy
+        // startForegroundService() timing contract without overwriting cached state.
+        val existingNotification = buildAlarmNotification(
+          currentTriggerId,
+          currentAlarmId,
+          cachedLabel,
+          cachedDifficulty,
+          cachedRequiredCount,
+          cachedUseDeviceVolume,
+          cachedVolumePercent,
+          cachedQrRequired,
+          cachedAntiOversleepSessionId,
+          cachedAntiOversleepStep,
+          cachedAntiOversleepTotal,
+          cachedAntiOversleepIntervalMinutes,
+          cachedAntiOversleepStage
+        )
+        startForeground(NOTIFICATION_ID, existingNotification)
+        return START_NOT_STICKY
+      }
+    }
+    val resolvedPayload = if (isAlarmActive && currentQrRequired && !baseResolvedPayload.qrRequired) {
+      baseResolvedPayload.copy(qrRequired = true)
+    } else {
+      baseResolvedPayload
+    }
 
     val alarmId = resolvedPayload.alarmId
     cachedLabel = resolvedPayload.label
@@ -478,7 +508,7 @@ class AlarmService : Service() {
 
   private fun startSoundPlayback() {
     try {
-      mediaPlayer?.release()
+      releaseMediaPlayer()
 
       var alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
       if (alarmUri == null) {
@@ -487,21 +517,43 @@ class AlarmService : Service() {
       if (alarmUri == null) {
         alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
       }
+      if (alarmUri == null) return
 
-      mediaPlayer = MediaPlayer().apply {
-        setDataSource(this@AlarmService, alarmUri)
-        setAudioAttributes(
+      val player = MediaPlayer()
+      try {
+        player.setDataSource(this@AlarmService, alarmUri)
+        player.setAudioAttributes(
           AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ALARM)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         )
-        isLooping = true
-        prepare()
-        start()
+        player.isLooping = true
+        player.prepare()
+        player.start()
+        mediaPlayer = player
+      } catch (e: Exception) {
+        try {
+          player.release()
+        } catch (_: Exception) {
+        }
+        throw e
       }
     } catch (e: Exception) {
       Log.e("AlarmService", "Failed to start media player", e)
+    }
+  }
+
+  private fun releaseMediaPlayer() {
+    val player = mediaPlayer ?: return
+    mediaPlayer = null
+    try {
+      player.stop()
+    } catch (_: Exception) {
+    }
+    try {
+      player.release()
+    } catch (_: Exception) {
     }
   }
 
@@ -549,12 +601,13 @@ class AlarmService : Service() {
 
     if (!useDeviceVolume) {
       val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-      val targetVol = ((maxVol * volumePercent) / 100).coerceIn(1, maxVol)
-
-      try {
-        audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
-      } catch (e: Exception) {
-        Log.w("AlarmService", "Could not set initial alarm volume", e)
+      if (maxVol > 0) {
+        val targetVol = ((maxVol * volumePercent) / 100).coerceIn(1, maxVol)
+        try {
+          audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
+        } catch (e: Exception) {
+          Log.w("AlarmService", "Could not set initial alarm volume", e)
+        }
       }
     }
 
@@ -569,10 +622,12 @@ class AlarmService : Service() {
 
           if (!useDeviceVolume) {
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-            val targetVol = ((maxVol * volumePercent) / 100).coerceIn(1, maxVol)
-            val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
-            if (currentVol < targetVol) {
-              audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
+            if (maxVol > 0) {
+              val targetVol = ((maxVol * volumePercent) / 100).coerceIn(1, maxVol)
+              val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+              if (currentVol < targetVol) {
+                audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
+              }
             }
           }
         } catch (_: Exception) {
@@ -610,7 +665,7 @@ class AlarmService : Service() {
     systemAudioStateSaved = false
   }
 
-  private fun stopAlarm() {
+  private fun stopAlarm(shouldStopSelf: Boolean = true) {
     isAlarmActive = false
     currentAlarmId = -1L
     currentTriggerId = 0L
@@ -636,12 +691,7 @@ class AlarmService : Service() {
     // Put the device's own alarm volume / ringer mode back after the forced override.
     restoreSystemAudioState()
 
-    try {
-      mediaPlayer?.stop()
-      mediaPlayer?.release()
-    } catch (_: Exception) {
-    }
-    mediaPlayer = null
+    releaseMediaPlayer()
 
     try {
       vibrator?.cancel()
@@ -649,7 +699,9 @@ class AlarmService : Service() {
     }
 
     stopForeground(STOP_FOREGROUND_REMOVE)
-    stopSelf()
+    if (shouldStopSelf) {
+      stopSelf()
+    }
   }
 
   private fun createNotificationChannel() {
@@ -670,7 +722,10 @@ class AlarmService : Service() {
   }
 
   override fun onDestroy() {
-    stopAlarm()
+    if (isAlarmActive || mediaPlayer != null || systemAudioStateSaved) {
+      stopAlarm(shouldStopSelf = false)
+    }
+    serviceScope.cancel()
     super.onDestroy()
   }
 }

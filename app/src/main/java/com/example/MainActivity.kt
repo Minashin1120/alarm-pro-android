@@ -155,7 +155,13 @@ fun MathWakeApp(
 
   // Active status poll to guarantee instant UI update on returning from Settings
   LaunchedEffect(Unit) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      AntiOversleepManager.getActiveSession(context) == null &&
+      ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.POST_NOTIFICATIONS
+      ) != PackageManager.PERMISSION_GRANTED
+    ) {
       permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
     // Prompt lockdown setup if a required permission is missing.

@@ -200,18 +200,16 @@ object MathProblemGenerator {
         question = "$a² - $b² + $c × $d = ?"
         answer = diffOfSquares + prod
       }
-      else -> { // (A × B - C) ÷ D + E
+      else -> { // (A × B - C) ÷ D + E (guaranteed exact integer division)
         val d = Random.nextInt(6, 14)
-        val quotient = Random.nextInt(25, 75)
-        val numerator = d * quotient
-        val c = Random.nextInt(80, 280)
-        val product = numerator + c
-        // pick a, b factors
         val a = Random.nextInt(18, 38)
-        val b = product / a
-        val adjustedProduct = a * b
-        val adjustedNumerator = adjustedProduct - c
-        val actualQuotient = adjustedNumerator / d
+        val b = Random.nextInt(18, 38)
+        val product = a * b
+        val maxC = (product - d * 12).coerceAtMost(280).coerceAtLeast(81)
+        val rawC = Random.nextInt(80, maxC)
+        val remainder = (product - rawC) % d
+        val c = rawC + remainder
+        val actualQuotient = (product - c) / d
         val e = Random.nextInt(35, 120)
         question = "($a × $b - $c) ÷ $d + $e = ?"
         answer = actualQuotient + e

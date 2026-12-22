@@ -154,10 +154,14 @@ object PermissionManager {
       try {
         context.startActivity(intent)
       } catch (_: Exception) {
-        val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
-          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+          val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          context.startActivity(fallback)
+        } catch (_: Exception) {
+          openAppDetails(context)
         }
-        context.startActivity(fallback)
       }
     }
   }
@@ -189,10 +193,14 @@ object PermissionManager {
       try {
         context.startActivity(intent)
       } catch (_: Exception) {
-        val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+          val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          context.startActivity(fallback)
+        } catch (_: Exception) {
+          openAppDetails(context)
         }
-        context.startActivity(fallback)
       }
     }
   }
@@ -262,6 +270,9 @@ object PermissionManager {
       data = Uri.parse("package:${context.packageName}")
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    context.startActivity(intent)
+    try {
+      context.startActivity(intent)
+    } catch (_: Exception) {
+    }
   }
 }

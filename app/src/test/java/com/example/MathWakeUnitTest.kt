@@ -1692,6 +1692,192 @@ class MathWakeUnitTest {
     assertEquals(fullForm, AccessibilityServiceList.add(" $shortForm ", fullForm))
     assertEquals("", AccessibilityServiceList.remove(shortForm, fullForm))
   }
+
+  @Test
+  fun testNightmareDivisionProblems_alwaysDivideEvenlyWithExactAnswer() {
+    val divisionPattern = Regex("""^\((\d+) × (\d+) - (\d+)\) ÷ (\d+) \+ (\d+) = \?$""")
+    var divisionCount = 0
+
+    repeat(300) {
+      val problem = MathProblemGenerator.generate(MathProblemGenerator.DIFF_NIGHTMARE)
+      val match = divisionPattern.matchEntire(problem.questionText)
+      if (match != null) {
+        divisionCount++
+        val a = match.groupValues[1].toInt()
+        val b = match.groupValues[2].toInt()
+        val c = match.groupValues[3].toInt()
+        val d = match.groupValues[4].toInt()
+        val e = match.groupValues[5].toInt()
+        val numerator = a * b - c
+        assertTrue("Numerator must be positive: ${problem.questionText}", numerator > 0)
+        assertEquals(
+          "Division must be exact with zero remainder: ${problem.questionText}",
+          0,
+          numerator % d
+        )
+        assertEquals(
+          "Correct answer must match exact evaluation: ${problem.questionText}",
+          numerator / d + e,
+          problem.correctAnswer
+        )
+      }
+    }
+
+    assertTrue("Expected NIGHTMARE division problems to be exercised", divisionCount > 0)
+  }
+
+  @Test
+  fun testAntiOversleepStateMachine_ignoresStaleOrDuplicateDismissWhileWaitingOrMismatchedStep() {
+    val initial = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 777L,
+      sourceAlarmId = 10L,
+      label = "起床",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = false,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 1_000L,
+    )!!
+
+    // Mismatched step while initial (step 0) is ringing must not prematurely finish or jump steps.
+    val afterWrongStep = AntiOversleepStateMachine.onAlarmDismissed(initial, 777L, 2, 2_000L)
+    assertEquals(initial, afterWrongStep)
+
+    // Valid dismissal of step 0 transitions to WAITING_NEXT for step 1.
+    val waitingStep1 = AntiOversleepStateMachine.onAlarmDismissed(initial, 777L, 0, 2_000L)!!
+    assertEquals(AntiOversleepPhase.WAITING_NEXT, waitingStep1.phase)
+    assertEquals(1, waitingStep1.currentStep)
+
+    // Duplicate/stale dismissal while WAITING_NEXT must be ignored (must not skip step 1 or clear lock).
+    val afterDuplicateWhileWaiting =
+      AntiOversleepStateMachine.onAlarmDismissed(waitingStep1, 777L, 1, 3_000L)
+    assertEquals(waitingStep1, afterDuplicateWhileWaiting)
+
+    val afterStaleStep0WhileWaiting =
+      AntiOversleepStateMachine.onAlarmDismissed(waitingStep1, 777L, 0, 3_000L)
+    assertEquals(waitingStep1, afterStaleStep0WhileWaiting)
+  }
+
+  @Test
+  fun testRegularQrAlarm_isProtectedFromNonQrOverwriteAndDowngrade() {
+    val nonQrRepeatingAlarm = AlarmEntity(
+      id = 20L,
+      hour = 7,
+      minute = 1,
+      label = "予備アラーム",
+      isEnabled = true,
+      daysOfWeek = 127,
+      difficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCorrectCount = 1,
+      useDeviceVolume = true,
+      volumePercent = 50,
+      vibrate = false,
+      qrRequired = false,
+      antiOversleepEnabled = false,
+    )
+    val nonQrPayload = AlarmTriggerPayload.fromAlarmEntity(nonQrRepeatingAlarm)
+
+    // While a regular QR alarm is ringing, a non-QR DB alarm must be ignored without hijacking,
+    // while still returning its RescheduleRepeating post-fire housekeeping action.
+    val dbDecision = AlarmTriggerResolver.resolve(
+      intentPayload = nonQrPayload,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = nonQrRepeatingAlarm,
+      dbLookupSucceeded = true,
+      activeSession = null,
+      isQrAlarmCurrentlyRinging = true,
+    )
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(
+        AlarmPostFireAction.RescheduleRepeating(nonQrRepeatingAlarm)
+      ),
+      dbDecision,
+    )
+
+    // Non-QR lock-screen test alarm must also be ignored while a regular QR alarm is ringing.
+    val testDecision = AlarmTriggerResolver.resolve(
+      intentPayload = nonQrPayload.copy(alarmId = AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID),
+      isLockScreenTest = true,
+      isExistingSessionTrigger = false,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
+      activeSession = null,
+      isQrAlarmCurrentlyRinging = true,
+    )
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None),
+      testDecision,
+    )
+
+    // ActiveAlarmIntentDecider must block replacing an active regular (non-anti-oversleep) QR alarm
+    // with a non-QR incoming intent, but still allow a new non-QR alarm after dismissal.
+    val activeRegularQr = ActiveAlarmParams(
+      alarmId = 10L,
+      triggerId = 6001L,
+      label = "メイン起床",
+      baseDifficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 1L,
+    )
+    val incomingNonQr = activeRegularQr.copy(
+      alarmId = 20L,
+      triggerId = 6002L,
+      label = "予備アラーム",
+      qrRequired = false,
+      launchNonce = 2L,
+    )
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = activeRegularQr,
+        hasDismissed = false,
+        incoming = incomingNonQr,
+        isFocusReclaim = false,
+      )
+    )
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = activeRegularQr,
+        hasDismissed = true,
+        incoming = incomingNonQr,
+        isFocusReclaim = false,
+      )
+    )
+
+    // ActiveAlarmDismissGuard must refuse dismissal when active service requires QR and QR is unverified.
+    assertFalse(
+      ActiveAlarmDismissGuard.canDismiss(
+        params = incomingNonQr,
+        activeSession = null,
+        hasIssuedQrToken = true,
+        isMathCompleted = true,
+        isQrVerified = false,
+        isServiceQrRequired = true,
+      )
+    )
+    assertTrue(
+      ActiveAlarmDismissGuard.canDismiss(
+        params = incomingNonQr,
+        activeSession = null,
+        hasIssuedQrToken = true,
+        isMathCompleted = true,
+        isQrVerified = true,
+        isServiceQrRequired = true,
+      )
+    )
+  }
 }
 
 private const val QR_TEST_SIZE = 480

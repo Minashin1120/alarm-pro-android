@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -297,6 +298,9 @@ class ActiveAlarmActivity : ComponentActivity() {
     super.onDestroy()
     focusWatchdogJob?.cancel()
     removeStatusBarBlocker()
+    if (isFinishing || hasDismissed || !AlarmService.isAlarmActive) {
+      LockTaskController.exit(this)
+    }
   }
 
   private fun setupStatusBarBlocker() {
@@ -481,6 +485,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     val currentParams = alarmParams
     val reconciledParams = currentParams?.reconcileWithActiveSession(activeSession)
     val hasIssuedQrToken = QrUnlockManager.getToken(this) != null
+    val isServiceQrRequired = AlarmService.isAlarmActive && AlarmService.currentQrRequired
     if (
       !ActiveAlarmDismissGuard.canDismiss(
         params = reconciledParams,
@@ -488,14 +493,20 @@ class ActiveAlarmActivity : ComponentActivity() {
         hasIssuedQrToken = hasIssuedQrToken,
         isMathCompleted = isMathCompleted,
         isQrVerified = isQrVerified,
+        isServiceQrRequired = isServiceQrRequired,
       )
     ) {
+      val upgradedParams = if (reconciledParams != null && isServiceQrRequired && !reconciledParams.qrRequired) {
+        reconciledParams.copy(qrRequired = true)
+      } else {
+        reconciledParams
+      }
       if (
         currentParams != null &&
-        reconciledParams != null &&
-        !currentParams.hasSameAlarmConfig(reconciledParams)
+        upgradedParams != null &&
+        !currentParams.hasSameAlarmConfig(upgradedParams)
       ) {
-        applyIntentParams(reconciledParams.copy(launchNonce = nextLaunchNonce()))
+        applyIntentParams(upgradedParams.copy(launchNonce = nextLaunchNonce()))
       }
       return
     }
@@ -519,7 +530,11 @@ class ActiveAlarmActivity : ComponentActivity() {
     val stopIntent = Intent(this, AlarmService::class.java).apply {
       action = AlarmService.ACTION_STOP_ALARM
     }
-    startService(stopIntent)
+    try {
+      startService(stopIntent)
+    } catch (_: Exception) {
+      stopService(Intent(this, AlarmService::class.java))
+    }
     finishAndRemoveTask()
   }
 }
@@ -1186,6 +1201,7 @@ fun QuizOptionCard(
 ) {
   Box(
     modifier = modifier
+      .heightIn(min = 64.dp)
       .clip(RoundedCornerShape(16.dp))
       .background(Slate900)
       .border(1.5.dp, Slate700, RoundedCornerShape(16.dp))

@@ -73,6 +73,7 @@ class AlarmReceiver : BroadcastReceiver() {
             isBootRecovery = isBootRecovery,
             pendingBootRecovery = pendingBootRecovery,
             resumeAfterRebootEnabled = resumeAfterRebootEnabled,
+            isQrAlarmCurrentlyRinging = AlarmService.isAlarmActive && AlarmService.currentQrRequired,
           )
         ) {
           is AlarmTriggerDecision.IgnoreAndCancelAlarm -> {
@@ -93,6 +94,10 @@ class AlarmReceiver : BroadcastReceiver() {
             if (!AlarmService.isAlarmActive) {
               AntiOversleepManager.resumeRingingAlarm(appContext)
             }
+          }
+
+          is AlarmTriggerDecision.IgnoreWhileQrAlarmRinging -> {
+            executePostFireDbAction(appContext, db, decision.postFireAction)
           }
 
           is AlarmTriggerDecision.Fire -> {
@@ -217,8 +222,8 @@ class AlarmReceiver : BroadcastReceiver() {
       }
     }
 
-    // Re-check for a concurrent anti-oversleep alarm that started ringing while this broadcast
-    // was reading Room DB, so a secondary alarm can never overwrite it.
+    // Re-check for a concurrent anti-oversleep or QR-required alarm that started ringing while
+    // this broadcast was reading Room DB, so a secondary non-QR alarm can never overwrite it.
     if (activeSessionId <= 0L) {
       val concurrentSession = AntiOversleepManager.getActiveSession(context)
       if (concurrentSession?.isRinging == true) {
@@ -226,6 +231,10 @@ class AlarmReceiver : BroadcastReceiver() {
         if (!AlarmService.isAlarmActive) {
           AntiOversleepManager.resumeRingingAlarm(context)
         }
+        return
+      }
+      if (!payload.qrRequired && AlarmService.isAlarmActive && AlarmService.currentQrRequired) {
+        executePostFireDbAction(context, db, decision.postFireAction)
         return
       }
     }
@@ -285,7 +294,11 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, activeThirdSleepRepeatCount)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
-    context.startActivity(activityIntent)
+    try {
+      context.startActivity(activityIntent)
+    } catch (_: Exception) {
+      // AlarmService still posts the high-priority full-screen alarm notification.
+    }
 
     // 3. Reschedule repeating alarm or mark one-time alarm as disabled
     executePostFireDbAction(context, db, decision.postFireAction)

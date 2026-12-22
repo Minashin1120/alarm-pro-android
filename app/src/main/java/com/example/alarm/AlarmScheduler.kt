@@ -179,11 +179,19 @@ object AlarmScheduler {
   ) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       if (alarmManager.canScheduleExactAlarms()) {
-        alarmManager.setExactAndAllowWhileIdle(
-          AlarmManager.RTC_WAKEUP,
-          triggerAtMillis,
-          pendingIntent
-        )
+        try {
+          alarmManager.setExactAndAllowWhileIdle(
+            AlarmManager.RTC_WAKEUP,
+            triggerAtMillis,
+            pendingIntent
+          )
+        } catch (_: SecurityException) {
+          alarmManager.setAndAllowWhileIdle(
+            AlarmManager.RTC_WAKEUP,
+            triggerAtMillis,
+            pendingIntent
+          )
+        }
       } else {
         alarmManager.setAndAllowWhileIdle(
           AlarmManager.RTC_WAKEUP,

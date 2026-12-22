@@ -61,5 +61,6 @@ object QrUnlockManager {
       .edit()
       .putString(KEY_TOKEN, token)
       .commit()
+    QrCodeExporter.clearCachedExport(context)
   }
 }

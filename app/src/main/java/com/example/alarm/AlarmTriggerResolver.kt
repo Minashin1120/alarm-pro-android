@@ -149,6 +149,15 @@ sealed class AlarmTriggerDecision {
   data class IgnoreWhileAntiOversleepRinging(
     val postFireAction: AlarmPostFireAction,
   ) : AlarmTriggerDecision()
+
+  /**
+   * A non-QR alarm or test alarm fired while a regular QR-required alarm is actively ringing.
+   * Keep the ringing QR alarm intact so it cannot be dismissed without scanning QR, while still
+   * executing any DB/reschedule housekeeping for the secondary alarm.
+   */
+  data class IgnoreWhileQrAlarmRinging(
+    val postFireAction: AlarmPostFireAction,
+  ) : AlarmTriggerDecision()
 }
 
 /**
@@ -170,12 +179,16 @@ object AlarmTriggerResolver {
     isBootRecovery: Boolean = false,
     pendingBootRecovery: RingingAlarmSnapshot? = null,
     resumeAfterRebootEnabled: Boolean = false,
+    isQrAlarmCurrentlyRinging: Boolean = false,
   ): AlarmTriggerDecision {
     if (isBootRecovery) {
       if (activeSession?.isRinging == true) {
         return AlarmTriggerDecision.IgnoreAndCancelBootRecovery
       }
       if (!resumeAfterRebootEnabled || pendingBootRecovery == null) {
+        return AlarmTriggerDecision.IgnoreAndCancelBootRecovery
+      }
+      if (isQrAlarmCurrentlyRinging && !pendingBootRecovery.qrRequired) {
         return AlarmTriggerDecision.IgnoreAndCancelBootRecovery
       }
       return AlarmTriggerDecision.Fire(
@@ -196,7 +209,12 @@ object AlarmTriggerResolver {
       if (step < 0 || step < activeSession.currentStep || step > activeSession.totalRepeats) {
         return AlarmTriggerDecision.IgnoreAndCancelFollowup
       }
-      val resolved = AlarmTriggerPayload.fromAntiOversleepSession(activeSession, step)
+      val baseResolved = AlarmTriggerPayload.fromAntiOversleepSession(activeSession, step)
+      val resolved = if (isQrAlarmCurrentlyRinging && !baseResolved.qrRequired) {
+        baseResolved.copy(qrRequired = true)
+      } else {
+        baseResolved
+      }
       val postAction = if (step > 0) {
         AlarmPostFireAction.MarkFollowupRinging(activeSession.sessionId, step)
       } else {
@@ -212,6 +230,9 @@ object AlarmTriggerResolver {
     if (isLockScreenTest || intentPayload.alarmId <= 0L) {
       if (activeSession?.isRinging == true) {
         return AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(AlarmPostFireAction.None)
+      }
+      if (isQrAlarmCurrentlyRinging && !intentPayload.qrRequired) {
+        return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
       }
       return AlarmTriggerDecision.Fire(
         payload = intentPayload.copy(
@@ -239,6 +260,9 @@ object AlarmTriggerResolver {
       if (activeSession?.isRinging == true) {
         return AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(postAction)
       }
+      if (isQrAlarmCurrentlyRinging && !dbAlarm.qrRequired) {
+        return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(postAction)
+      }
       val resolved = AlarmTriggerPayload.fromAlarmEntity(dbAlarm).copy(
         difficulty = normalizeDifficulty(dbAlarm.difficulty),
       )
@@ -251,6 +275,9 @@ object AlarmTriggerResolver {
 
     if (activeSession?.isRinging == true) {
       return AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(AlarmPostFireAction.None)
+    }
+    if (isQrAlarmCurrentlyRinging && !intentPayload.qrRequired) {
+      return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
     }
 
     // Safety fallback when DB lookup unexpectedly throws: still ring using the intent extras.
@@ -371,13 +398,14 @@ object ActiveAlarmIntentDecider {
       return false
     }
     if (hasDismissed) return true
+    if (current.qrRequired && !incoming.qrRequired) {
+      // Never allow any non-QR alarm (regular or anti-oversleep) to overwrite a ringing QR alarm.
+      return false
+    }
     if (current.antiOversleepSessionId > 0L) {
-      // Never allow an unrelated alarm, QR downgrade, backward stage, or stale step to replace
+      // Never allow an unrelated alarm, backward stage, or stale step to replace
       // an actively ringing anti-oversleep alarm.
       if (incoming.antiOversleepSessionId != current.antiOversleepSessionId) {
-        return false
-      }
-      if (current.qrRequired && !incoming.qrRequired) {
         return false
       }
       if (
@@ -403,8 +431,8 @@ object ActiveAlarmIntentDecider {
 /**
  * Final safety gate before dismissing an alarm in [com.example.ActiveAlarmActivity].
  *
- * Ensures an anti-oversleep alarm configured with QR unlock cannot be dismissed unless
- * both the math streak and QR verification have completed (when a QR token exists on device).
+ * Ensures any alarm configured with QR unlock (regular or anti-oversleep) cannot be dismissed
+ * unless both the math streak and QR verification have completed (when a QR token exists on device).
  */
 object ActiveAlarmDismissGuard {
 
@@ -412,11 +440,12 @@ object ActiveAlarmDismissGuard {
     params: ActiveAlarmParams?,
     activeSession: AntiOversleepSession?,
     hasIssuedQrToken: Boolean,
+    isServiceQrRequired: Boolean = false,
   ): Boolean {
     if (!hasIssuedQrToken) return false
     val paramQr = params?.qrRequired == true
     val sessionQr = activeSession != null && activeSession.isRinging && activeSession.qrRequired
-    return paramQr || sessionQr
+    return paramQr || sessionQr || isServiceQrRequired
   }
 
   fun canDismiss(
@@ -425,9 +454,10 @@ object ActiveAlarmDismissGuard {
     hasIssuedQrToken: Boolean,
     isMathCompleted: Boolean,
     isQrVerified: Boolean,
+    isServiceQrRequired: Boolean = false,
   ): Boolean {
     if (!isMathCompleted) return false
-    if (isQrUnlockRequired(params, activeSession, hasIssuedQrToken) && !isQrVerified) {
+    if (isQrUnlockRequired(params, activeSession, hasIssuedQrToken, isServiceQrRequired) && !isQrVerified) {
       return false
     }
     return true
