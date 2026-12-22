@@ -1,6 +1,7 @@
 package com.example.util
 
 import android.app.AlarmManager
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.os.Build
+import android.os.PowerManager
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -507,6 +509,7 @@ object AntiOversleepV2Manager {
   }
 
   fun cancelWakeCheckNotification(context: Context) {
+    WakeCheckOverlayController.dismiss(context)
     val manager = context.applicationContext
       .getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       ?: return
@@ -536,6 +539,13 @@ object AntiOversleepV2Manager {
     )
   }
 
+  private fun isOnLockScreenOrScreenOff(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    if (pm != null && !pm.isInteractive) return true
+    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    return km?.isKeyguardLocked == true
+  }
+
   private fun dispatchWakeCheckWarning(
     context: Context,
     session: AntiOversleepV2Session,
@@ -544,11 +554,76 @@ object AntiOversleepV2Manager {
     // 1. Fire the single "ブーブー" vibration burst once.
     triggerSingleBuzzVibration(context)
 
-    // 2. Post full-screen intent notification (silent; vibration already triggered explicitly).
-    showWakeCheckFullScreenNotification(context, session, isTest = isTest)
+    // 2. When the user is already unlocked and using the phone (not on lock screen),
+    //    show a floating overlay card instead of taking over the whole screen.
+    if (!isOnLockScreenOrScreenOff(context) &&
+      WakeCheckOverlayController.show(context, session, isTest = isTest)
+    ) {
+      showWakeCheckFullScreenNotification(
+        context,
+        session,
+        isTest = isTest,
+        useFullScreenIntent = false,
+      )
+      return
+    }
 
-    // 3. Also directly launch WakeCheckActivity over the lock screen.
+    // 3. On the lock screen (or if overlay is unavailable), fall back to full-screen activity.
+    WakeCheckOverlayController.dismiss(context)
+    showWakeCheckFullScreenNotification(
+      context,
+      session,
+      isTest = isTest,
+      useFullScreenIntent = true,
+    )
     launchWakeCheckActivity(context, session, isTest = isTest, triggerVibration = false)
+  }
+
+  fun launchTestReAlarmFromSession(context: Context, session: AntiOversleepV2Session) {
+    val appContext = context.applicationContext
+    val triggerId = AlarmScheduler.nextTriggerId()
+    val alarmLabel = "${session.label} (未確認による再鳴動)"
+    val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
+      action = AlarmService.ACTION_START_ALARM
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID)
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, alarmLabel)
+      putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)
+      putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
+      putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
+      putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, session.vibrate)
+      putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
+    }
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        appContext.startForegroundService(serviceIntent)
+      } else {
+        appContext.startService(serviceIntent)
+      }
+    } catch (_: Exception) {
+    }
+
+    val activityIntent = Intent(appContext, ActiveAlarmActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+        Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID)
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, alarmLabel)
+      putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)
+      putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
+      putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
+      putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
+    }
+    try {
+      appContext.startActivity(activityIntent)
+    } catch (_: Exception) {
+    }
   }
 
   private fun buildWakeCheckIntent(
@@ -596,6 +671,7 @@ object AntiOversleepV2Manager {
     context: Context,
     session: AntiOversleepV2Session,
     isTest: Boolean,
+    useFullScreenIntent: Boolean = true,
   ) {
     val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       ?: return
@@ -624,18 +700,23 @@ object AntiOversleepV2Manager {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    val notification = NotificationCompat.Builder(context, WAKE_CHECK_CHANNEL_ID)
+    val builder = NotificationCompat.Builder(context, WAKE_CHECK_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("起きてますか？")
       .setContentText("一定時間操作がありません。${session.confirmSeconds}秒以内に確認ボタンをタップしないとアラームが再鳴動します。")
-      .setPriority(NotificationCompat.PRIORITY_MAX)
+      .setPriority(
+        if (useFullScreenIntent) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH
+      )
       .setCategory(NotificationCompat.CATEGORY_ALARM)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setOngoing(true)
       .setAutoCancel(false)
-      .setFullScreenIntent(pendingIntent, true)
       .setContentIntent(pendingIntent)
-      .build()
+
+    if (useFullScreenIntent) {
+      builder.setFullScreenIntent(pendingIntent, true)
+    }
+    val notification = builder.build()
 
     try {
       manager.notify(WAKE_CHECK_NOTIFICATION_ID, notification)

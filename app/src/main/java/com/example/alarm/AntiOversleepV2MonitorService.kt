@@ -11,14 +11,23 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
@@ -59,6 +68,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     private const val ACTIVE_TICK_MS = 1_000L
     private const val IDLE_TICK_MS = 3_000L
     private const val NOTIFICATION_REFRESH_INTERVAL_MS = 15_000L
+    private const val TOUCH_ACTIVITY_DEBOUNCE_MS = 1_000L
 
     @Volatile
     var isRunning: Boolean = false
@@ -75,6 +85,11 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
   private var receiverRegistered: Boolean = false
   private var lastNotificationUpdateAt: Long = 0L
+  private val mainHandler = Handler(Looper.getMainLooper())
+  @Volatile
+  private var touchWatcherView: View? = null
+  @Volatile
+  private var lastOutsideTouchRecordedAt: Long = 0L
 
   private val screenAndUnlockReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -117,6 +132,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     startForegroundWithNotification(session)
     registerSensors()
     registerScreenReceiver()
+    ensureTouchWatcher()
     startMonitorLoop()
 
     return START_STICKY
@@ -193,6 +209,65 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     }
   }
 
+  private fun ensureTouchWatcher() {
+    if (touchWatcherView != null) return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) return
+    val windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+
+    val watcher = View(this).apply {
+      setBackgroundColor(Color.TRANSPARENT)
+      setOnTouchListener { _, event ->
+        if (event.action == MotionEvent.ACTION_OUTSIDE && isDeviceUnlockedAndInteractive()) {
+          val now = System.currentTimeMillis()
+          if (now - lastOutsideTouchRecordedAt >= TOUCH_ACTIVITY_DEBOUNCE_MS) {
+            lastOutsideTouchRecordedAt = now
+            AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService, now)
+          }
+        }
+        false
+      }
+    }
+
+    val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    } else {
+      @Suppress("DEPRECATION")
+      WindowManager.LayoutParams.TYPE_PHONE
+    }
+    val params = WindowManager.LayoutParams(
+      1,
+      1,
+      overlayType,
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+      PixelFormat.TRANSLUCENT,
+    ).apply {
+      gravity = Gravity.TOP or Gravity.START
+    }
+
+    try {
+      windowManager.addView(watcher, params)
+      touchWatcherView = watcher
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not add 1x1 touch watcher overlay", e)
+    }
+  }
+
+  private fun removeTouchWatcher() {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { removeTouchWatcher() }
+      return
+    }
+    val view = touchWatcherView ?: return
+    touchWatcherView = null
+    try {
+      (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(view)
+    } catch (_: Exception) {
+    }
+  }
+
   private fun unregisterScreenReceiver() {
     if (!receiverRegistered) return
     try {
@@ -242,7 +317,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     if (confirmedMotion) {
       AntiOversleepV2Manager.recordPhysicalActivity(
         context = this,
-        isSoftwareCurrentlyInteractiveUnlocked = false,
+        isSoftwareCurrentlyInteractiveUnlocked = isDeviceUnlockedAndInteractive(),
         nowMillis = now,
       )
     }
@@ -280,6 +355,17 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
         }
 
         val latest = AntiOversleepV2Manager.getActiveSession(this@AntiOversleepV2MonitorService)
+        if (latest != null && latest.phase == AntiOversleepV2Phase.MONITORING) {
+          if (touchWatcherView == null) {
+            serviceScope.launch(Dispatchers.Main) {
+              ensureTouchWatcher()
+            }
+          }
+        } else if (touchWatcherView != null) {
+          serviceScope.launch(Dispatchers.Main) {
+            removeTouchWatcher()
+          }
+        }
         if (latest != null && now - lastNotificationUpdateAt >= NOTIFICATION_REFRESH_INTERVAL_MS) {
           updateMonitorNotification(latest, now)
           lastNotificationUpdateAt = now
@@ -371,6 +457,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     monitorJob = null
     unregisterSensors()
     unregisterScreenReceiver()
+    removeTouchWatcher()
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
   }
@@ -381,6 +468,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     monitorJob = null
     unregisterSensors()
     unregisterScreenReceiver()
+    removeTouchWatcher()
     serviceScope.cancel()
     super.onDestroy()
   }
