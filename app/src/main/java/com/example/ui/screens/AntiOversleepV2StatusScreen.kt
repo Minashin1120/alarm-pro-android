@@ -355,7 +355,7 @@ fun AntiOversleepV2StatusScreen(
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                  text = "スマホを手で持ち操作するとタイマーがリセットされます",
+                  text = "スマホの動き、または画面タップ操作を検知するとタイマーがリセットされます",
                   fontSize = 11.sp,
                   color = Slate400,
                   textAlign = TextAlign.Center,

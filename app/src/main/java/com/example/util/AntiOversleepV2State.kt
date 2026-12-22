@@ -350,11 +350,11 @@ object AntiOversleepV2StateMachine {
   }
 
   /**
-   * Records physical handling detected by device motion sensors.
+   * Records confirmed physical handling detected by device motion sensors.
    *
-   * Resets [AntiOversleepV2Session.lastVerifiedActivityAtMillis] when software operation is also
-   * present (either a recent software event within the correlation window, or the screen is
-   * actively unlocked and interactive while the user is handling the device).
+   * Confirmed physical motion (filtered by [PhysicalMotionFilter] to ignore single bumps and
+   * stationary noise) always counts as verified wakefulness even when the screen is off or
+   * locked (e.g., walking with the phone in a pocket).
    */
   fun recordPhysicalActivity(
     current: AntiOversleepV2Session?,
@@ -368,17 +368,7 @@ object AntiOversleepV2StateMachine {
       current.lastSoftwareActivityAtMillis
     }
     val updatedPhysical = maxOf(current.lastPhysicalActivityAtMillis, nowMillis)
-    val verifiedAt = if (
-      AntiOversleepV2ActivityEvaluator.isCombinedHumanActivity(
-        lastPhysicalAtMillis = updatedPhysical,
-        lastSoftwareAtMillis = updatedSoftware,
-        nowMillis = nowMillis,
-      )
-    ) {
-      maxOf(current.lastVerifiedActivityAtMillis, nowMillis)
-    } else {
-      current.lastVerifiedActivityAtMillis
-    }
+    val verifiedAt = maxOf(current.lastVerifiedActivityAtMillis, nowMillis)
     return current.copy(
       lastPhysicalActivityAtMillis = updatedPhysical,
       lastSoftwareActivityAtMillis = updatedSoftware,
@@ -387,10 +377,11 @@ object AntiOversleepV2StateMachine {
   }
 
   /**
-   * Records software human operation (e.g. device unlock / active interaction while unlocked).
+   * Records software human operation (e.g. tapping the screen, device unlock, or switching apps).
    *
-   * Only resets [AntiOversleepV2Session.lastVerifiedActivityAtMillis] when physical handling
-   * was ALSO detected within the correlation window.
+   * Counts as verified wakefulness on its own so using the phone while it rests flat on a desk
+   * or stand (tapping without moving it) also resets the inactivity timer. Passive screen-on
+   * events such as notifications are not passed here.
    */
   fun recordSoftwareActivity(
     current: AntiOversleepV2Session?,
@@ -398,17 +389,7 @@ object AntiOversleepV2StateMachine {
   ): AntiOversleepV2Session? {
     if (current == null || current.phase != AntiOversleepV2Phase.MONITORING) return current
     val updatedSoftware = maxOf(current.lastSoftwareActivityAtMillis, nowMillis)
-    val verifiedAt = if (
-      AntiOversleepV2ActivityEvaluator.isCombinedHumanActivity(
-        lastPhysicalAtMillis = current.lastPhysicalActivityAtMillis,
-        lastSoftwareAtMillis = updatedSoftware,
-        nowMillis = nowMillis,
-      )
-    ) {
-      maxOf(current.lastVerifiedActivityAtMillis, nowMillis)
-    } else {
-      current.lastVerifiedActivityAtMillis
-    }
+    val verifiedAt = maxOf(current.lastVerifiedActivityAtMillis, nowMillis)
     return current.copy(
       lastSoftwareActivityAtMillis = updatedSoftware,
       lastVerifiedActivityAtMillis = verifiedAt,

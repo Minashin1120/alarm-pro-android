@@ -144,7 +144,7 @@ class AntiOversleepV2UnitTest {
   }
 
   @Test
-  fun stateMachine_physicalOnlyOrSoftwareOnlyDoesNotResetInactivityTimer() {
+  fun stateMachine_physicalOrSoftwareActivityResetsTimerIndependently() {
     val t0 = 1_000_000L
     val session = AntiOversleepV2StateMachine.startSession(
       sessionId = 10L,
@@ -162,30 +162,31 @@ class AntiOversleepV2UnitTest {
       nowMillis = t0,
     )
 
-    // Physical movement while phone is locked (no software operation) at t0 + 2m.
+    // Confirmed physical movement while screen is off/locked at t0 + 2m resets the timer.
     val afterPhysicalOnly = AntiOversleepV2StateMachine.recordPhysicalActivity(
       current = session,
       nowMillis = t0 + 120_000L,
       isSoftwareCurrentlyInteractiveUnlocked = false,
     )!!
     assertEquals(t0 + 120_000L, afterPhysicalOnly.lastPhysicalActivityAtMillis)
-    assertEquals(t0, afterPhysicalOnly.lastVerifiedActivityAtMillis)
+    assertEquals(t0, afterPhysicalOnly.lastSoftwareActivityAtMillis)
+    assertEquals(t0 + 120_000L, afterPhysicalOnly.lastVerifiedActivityAtMillis)
 
-    // Software interaction much later (t0 + 4m) with no recent physical handling.
+    // Software tap/operation alone at t0 + 4m (phone resting flat without moving) also resets it.
     val afterSoftwareOnly = AntiOversleepV2StateMachine.recordSoftwareActivity(
       current = afterPhysicalOnly,
       nowMillis = t0 + 240_000L,
     )!!
     assertEquals(t0 + 240_000L, afterSoftwareOnly.lastSoftwareActivityAtMillis)
-    assertEquals(t0, afterSoftwareOnly.lastVerifiedActivityAtMillis)
+    assertEquals(t0 + 240_000L, afterSoftwareOnly.lastVerifiedActivityAtMillis)
 
-    // At t0 + 5m, inactivity threshold is still reached -> TriggerWakeCheck!
-    val tick = AntiOversleepV2StateMachine.evaluateTick(afterSoftwareOnly, t0 + 300_000L)
+    // At t0 + 9m (5m after the last software operation at t0 + 4m), wake check triggers.
+    val tick = AntiOversleepV2StateMachine.evaluateTick(afterSoftwareOnly, t0 + 540_000L)
     assertTrue(tick is AntiOversleepV2TickResult.TriggerWakeCheck)
     val pending = (tick as AntiOversleepV2TickResult.TriggerWakeCheck).session
     assertEquals(AntiOversleepV2Phase.WAKE_CHECK_PENDING, pending.phase)
     assertEquals(1, pending.wakeCheckCount)
-    assertEquals(t0 + 330_000L, pending.confirmDeadlineAtMillis)
+    assertEquals(t0 + 570_000L, pending.confirmDeadlineAtMillis)
   }
 
   @Test
