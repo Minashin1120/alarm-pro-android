@@ -1,11 +1,13 @@
 package com.example.alarm
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
@@ -60,6 +62,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   private var topShieldView: View? = null
   private var powerBlockerView: View? = null
+  private var powerBlockerShownAt = 0L
   private var powerBlockerHideAt = 0L
   private var settingsBlockerView: View? = null
   private var settingsBlockerHideAt = 0L
@@ -97,11 +100,15 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     if (pkg.isNullOrBlank() && cls.isNullOrBlank()) return
 
     if (pkg != null && pkg.equals(packageName, ignoreCase = true)) {
-      // Returned to MathWake itself; lift temporary blockers immediately.
+      // Returned to MathWake itself; lift temporary settings blocker immediately.
+      // Keep power blocker briefly if the power menu was just triggered so trailing window
+      // events during the open animation do not prematurely drop the touch shield.
       activeBlockedWindow = false
-      activePowerMenuBlock = false
       removeSettingsBlocker()
-      removePowerBlocker()
+      if (!isPowerBlockerInMinHold()) {
+        activePowerMenuBlock = false
+        removePowerBlocker()
+      }
       return
     }
 
@@ -142,16 +149,32 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
     // A non-blocked, non-power foreground window appeared (e.g. Launcher or normal app):
     // lift temporary blockers so normal phone use during anti-oversleep waiting is unaffected.
+    // Do not clear the power blocker on System UI events or during its minimum hold window,
+    // because System UI emits intermediate window events while opening the power menu.
     if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !pkg.isNullOrBlank()) {
       activeBlockedWindow = false
-      activePowerMenuBlock = false
       removeSettingsBlocker()
-      removePowerBlocker()
-      // Also record unlocked software activity for v2 monitoring when switching normal apps.
-      if (!isSystemUiPackage(event.packageName) && AntiOversleepV2Manager.isActive(this)) {
+      if (!isSystemUiPackage(event.packageName) && !isPowerBlockerInMinHold()) {
+        activePowerMenuBlock = false
+        removePowerBlocker()
+      }
+      // Also record unlocked software activity for v2 monitoring only when switching to another
+      // normal app while interactive and unlocked (own app uses MainActivity.onUserInteraction).
+      if (!isSystemUiPackage(event.packageName) &&
+        pkg != packageName &&
+        isDeviceUnlockedAndInteractive() &&
+        AntiOversleepV2Manager.isActive(this)
+      ) {
         AntiOversleepV2Manager.recordSoftwareActivity(this)
       }
     }
+  }
+
+  private fun isDeviceUnlockedAndInteractive(): Boolean {
+    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    if (!pm.isInteractive) return false
+    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return true
+    return !km.isKeyguardLocked
   }
 
   override fun onInterrupt() {
@@ -296,12 +319,18 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     return statusBarHeight + (24 * res.displayMetrics.density).toInt()
   }
 
+  private fun isPowerBlockerInMinHold(): Boolean =
+    activePowerMenuBlock &&
+      (SystemClock.uptimeMillis() - powerBlockerShownAt) < POWER_BLOCKER_MIN_HOLD_MS
+
   /**
    * Full-screen touch shield shown while the power menu is being dismissed.
    * It prevents an immediate tap on "Restart"/"Power off" while the back action closes it.
    */
   private fun showPowerBlocker() {
-    powerBlockerHideAt = SystemClock.uptimeMillis() + POWER_BLOCKER_DURATION_MS
+    val now = SystemClock.uptimeMillis()
+    powerBlockerShownAt = now
+    powerBlockerHideAt = now + POWER_BLOCKER_DURATION_MS
     if (powerBlockerView != null) return
 
     val windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
@@ -330,6 +359,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   private fun removePowerBlocker() {
     val view = powerBlockerView ?: return
     powerBlockerView = null
+    powerBlockerShownAt = 0L
     powerBlockerHideAt = 0L
     try {
       (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(view)
@@ -463,12 +493,10 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
     performGlobalAction(GLOBAL_ACTION_BACK)
     serviceScope.launch {
-      delay(70L)
-      if (isLockdownActive() && activePowerMenuBlock) {
-        performGlobalAction(GLOBAL_ACTION_BACK)
-      }
-      delay(150L)
-      if (isLockdownActive() && activePowerMenuBlock) {
+      val retryDelays = longArrayOf(70L, 90L, 120L, 170L)
+      for (waitMs in retryDelays) {
+        delay(waitMs)
+        if (!isLockdownActive() || !activePowerMenuBlock) return@launch
         performGlobalAction(GLOBAL_ACTION_BACK)
       }
     }
@@ -483,11 +511,13 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   private fun isSystemUiPackage(packageName: CharSequence?): Boolean {
     val pkg = packageName?.toString()?.lowercase() ?: return false
-    return pkg == "com.android.systemui" ||
+    return pkg == "android" ||
+      pkg == "com.android.systemui" ||
       pkg.contains("systemui") ||
       pkg == "com.miui.securitycenter" ||
-      pkg.contains("samsung.android.app.power") ||
-      pkg.contains("samsung.android.globalactions")
+      pkg.contains("globalactions") ||
+      pkg.contains("powermenu") ||
+      pkg.contains("samsung.android.app.power")
   }
 
   companion object {
@@ -501,5 +531,6 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     private const val SETTINGS_BLOCK_DEBOUNCE_MS = 150L
     private const val SETTINGS_BLOCKER_DURATION_MS = 1_500L
     private const val POWER_BLOCKER_DURATION_MS = 1_000L
+    private const val POWER_BLOCKER_MIN_HOLD_MS = 350L
   }
 }

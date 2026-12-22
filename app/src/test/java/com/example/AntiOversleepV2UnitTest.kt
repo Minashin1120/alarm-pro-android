@@ -35,16 +35,35 @@ class AntiOversleepV2UnitTest {
   }
 
   @Test
+  fun physicalMotionFilter_ignoresStationaryNoiseAndSparseSpikes() {
+    val filter = PhysicalMotionFilter()
+    var t = 1_000L
+    // Values that exceed the old overly sensitive thresholds (0.65 / 0.30) must stay ignored.
+    repeat(10) {
+      assertFalse(filter.onLinearAccelerationSample(0.9f, 0.3f, 0.2f, t))
+      assertFalse(filter.onGyroscopeSample(0.45f, 0.1f, 0.05f, t + 100L))
+      t += 400L
+    }
+
+    // Two sparse strong impulses separated beyond the burst window (5s) must not trigger.
+    assertFalse(filter.onLinearAccelerationSample(2.0f, 0f, 0f, 10_000L))
+    assertFalse(filter.onLinearAccelerationSample(2.0f, 0f, 0f, 12_000L))
+    assertFalse(filter.onLinearAccelerationSample(2.0f, 0f, 0f, 16_000L))
+  }
+
+  @Test
   fun physicalMotionFilter_rejectsSingleBedBumpAndAcceptsSustainedMovement() {
     val filter = PhysicalMotionFilter()
     // Single impulse should not confirm intentional handling.
-    assertFalse(filter.onLinearAccelerationSample(1.2f, 0f, 0f, 1_000L))
+    assertFalse(filter.onLinearAccelerationSample(2.0f, 0f, 0f, 1_000L))
     // Another spike too close (< 300ms) is ignored as the same shock.
-    assertFalse(filter.onLinearAccelerationSample(1.2f, 0f, 0f, 1_150L))
-    // A second distinct impulse >= 300ms later confirms human handling.
-    assertTrue(filter.onLinearAccelerationSample(0.9f, 0.2f, 0f, 1_500L))
+    assertFalse(filter.onLinearAccelerationSample(2.0f, 0f, 0f, 1_150L))
+    // A second distinct impulse is still not enough (requires 3 impulses).
+    assertFalse(filter.onLinearAccelerationSample(1.8f, 0.2f, 0f, 1_500L))
+    // A third distinct impulse within the burst window confirms human handling.
+    assertTrue(filter.onLinearAccelerationSample(1.9f, 0.3f, 0f, 2_000L))
     // Burst resets after confirmation, so next single impulse alone returns false.
-    assertFalse(filter.onLinearAccelerationSample(1.0f, 0f, 0f, 2_000L))
+    assertFalse(filter.onLinearAccelerationSample(2.0f, 0f, 0f, 2_500L))
   }
 
   @Test
@@ -52,17 +71,19 @@ class AntiOversleepV2UnitTest {
     val accelFilter = PhysicalMotionFilter()
     // Establish flat gravity baseline.
     assertFalse(accelFilter.onAccelerometerSample(0f, 0f, 9.81f, 1_000L))
-    // Pick up and tilt phone significantly (~45 deg) across two separated samples.
+    // Pick up and tilt phone significantly across three separated samples.
     assertFalse(accelFilter.onAccelerometerSample(0f, 6.9f, 6.9f, 1_500L))
-    assertTrue(accelFilter.onAccelerometerSample(0f, 8.5f, 4.9f, 2_000L))
+    assertFalse(accelFilter.onAccelerometerSample(0f, 8.5f, 4.9f, 2_000L))
+    assertTrue(accelFilter.onAccelerometerSample(0f, 9.2f, 3.4f, 2_500L))
 
     val gyroFilter = PhysicalMotionFilter()
-    assertFalse(gyroFilter.onGyroscopeSample(0.1f, 0.05f, 0f, 1_000L))
-    assertFalse(gyroFilter.onGyroscopeSample(0.45f, 0f, 0f, 1_500L))
-    assertTrue(gyroFilter.onGyroscopeSample(0.50f, 0.1f, 0f, 2_000L))
+    assertFalse(gyroFilter.onGyroscopeSample(0.45f, 0.05f, 0f, 1_000L))
+    assertFalse(gyroFilter.onGyroscopeSample(0.75f, 0f, 0f, 1_500L))
+    assertFalse(gyroFilter.onGyroscopeSample(0.80f, 0.1f, 0f, 2_000L))
+    assertTrue(gyroFilter.onGyroscopeSample(0.70f, 0.1f, 0f, 2_500L))
 
     gyroFilter.reset()
-    assertFalse(gyroFilter.onGyroscopeSample(0.50f, 0f, 0f, 2_500L))
+    assertFalse(gyroFilter.onGyroscopeSample(0.80f, 0f, 0f, 3_000L))
   }
 
   @Test
@@ -190,15 +211,25 @@ class AntiOversleepV2UnitTest {
       nowMillis = t0,
     )
 
-    // At t0 + 4m, user holds phone while unlocked -> both physical & software verified.
+    // At t0 + 4m, physical motion alone while the screen is merely unlocked must NOT forge
+    // software activity or reset the verified inactivity timer.
     session = AntiOversleepV2StateMachine.recordPhysicalActivity(
       current = session,
       nowMillis = t0 + 240_000L,
       isSoftwareCurrentlyInteractiveUnlocked = true,
     )!!
-    assertEquals(t0 + 240_000L, session.lastVerifiedActivityAtMillis)
+    assertEquals(t0 + 240_000L, session.lastPhysicalActivityAtMillis)
+    assertEquals(t0, session.lastSoftwareActivityAtMillis)
+    assertEquals(t0, session.lastVerifiedActivityAtMillis)
 
-    // At t0 + 6m, still well within 5m of lastVerifiedActivityAtMillis (t0 + 4m).
+    // Real software interaction shortly after physical motion DOES verify and reset the timer.
+    session = AntiOversleepV2StateMachine.recordSoftwareActivity(
+      current = session,
+      nowMillis = t0 + 245_000L,
+    )!!
+    assertEquals(t0 + 245_000L, session.lastVerifiedActivityAtMillis)
+
+    // At t0 + 6m, still well within 5m of lastVerifiedActivityAtMillis (t0 + 4m05s).
     val midTick = AntiOversleepV2StateMachine.evaluateTick(session, t0 + 360_000L)
     assertTrue(midTick is AntiOversleepV2TickResult.Continue)
 

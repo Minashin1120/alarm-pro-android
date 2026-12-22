@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.TimePickerDialog
+import android.text.format.DateFormat
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeOff
@@ -56,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -104,6 +108,7 @@ fun AddEditAlarmDialog(
   val alarmKey = initialAlarm?.id
   var hour by remember(alarmKey) { mutableIntStateOf(initialAlarm?.hour ?: 7) }
   var minute by remember(alarmKey) { mutableIntStateOf(initialAlarm?.minute ?: 0) }
+  var showTimePicker by remember(alarmKey) { mutableStateOf(false) }
   var label by remember(alarmKey) { mutableStateOf(initialAlarm?.label ?: "朝の起床") }
   var daysOfWeek by remember(alarmKey) { mutableIntStateOf(initialAlarm?.daysOfWeek ?: 127) }
   var difficulty by remember(alarmKey) { mutableStateOf(initialAlarm?.difficulty ?: "MEDIUM") }
@@ -179,6 +184,27 @@ fun AddEditAlarmDialog(
   }
 
   val context = LocalContext.current
+  if (showTimePicker) {
+    DisposableEffect(context) {
+      val dialog = TimePickerDialog(
+        context,
+        { _, selectedHour, selectedMinute ->
+          hour = selectedHour
+          minute = selectedMinute
+        },
+        hour,
+        minute,
+        DateFormat.is24HourFormat(context)
+      )
+      dialog.setOnDismissListener {
+        showTimePicker = false
+      }
+      dialog.show()
+      onDispose {
+        dialog.dismiss()
+      }
+    }
+  }
   val cameraPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission()
   ) { granted ->
@@ -241,45 +267,71 @@ fun AddEditAlarmDialog(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 1. Time Selector (Hour & Minute Picker)
+        // 1. Time Selector (Android system TimePickerDialog)
         Card(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("time_picker_button")
+            .clickable { showTimePicker = true },
           colors = CardDefaults.cardColors(containerColor = Slate950),
           shape = RoundedCornerShape(16.dp),
           border = androidx.compose.foundation.BorderStroke(1.dp, Slate800)
         ) {
-          Row(
+          Column(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(vertical = 16.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+              .padding(vertical = 18.dp, horizontal = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
           ) {
-            // Hour
-            NumberSpinner(
-              value = hour,
-              range = 0..23,
-              label = "時",
-              onValueChange = { hour = it },
-              testTag = "hour_spinner"
-            )
+            Row(
+              horizontalArrangement = Arrangement.Center,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "%02d".format(hour),
+                fontSize = 48.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                color = Slate100
+              )
 
-            Text(
-              text = ":",
-              fontSize = 36.sp,
-              fontWeight = FontWeight.Bold,
-              color = AmberPrimary,
-              modifier = Modifier.padding(horizontal = 8.dp)
-            )
+              Text(
+                text = ":",
+                fontSize = 40.sp,
+                fontWeight = FontWeight.Bold,
+                color = AmberPrimary,
+                modifier = Modifier.padding(horizontal = 6.dp)
+              )
 
-            // Minute
-            NumberSpinner(
-              value = minute,
-              range = 0..59,
-              label = "分",
-              onValueChange = { minute = it },
-              testTag = "minute_spinner"
-            )
+              Text(
+                text = "%02d".format(minute),
+                fontSize = 48.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                color = Slate100
+              )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.Center
+            ) {
+              Icon(
+                imageVector = Icons.Default.Schedule,
+                contentDescription = null,
+                tint = AmberPrimary,
+                modifier = Modifier.size(16.dp)
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = "タップして時刻を変更",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = Slate400
+              )
+            }
           }
         }
 
@@ -1310,54 +1362,6 @@ fun AddEditAlarmDialog(
           }
         }
       }
-    }
-  }
-}
-
-@Composable
-fun NumberSpinner(
-  value: Int,
-  range: IntRange,
-  label: String,
-  onValueChange: (Int) -> Unit,
-  testTag: String
-) {
-  Column(
-    horizontalAlignment = Alignment.CenterHorizontally,
-    modifier = Modifier.testTag(testTag)
-  ) {
-    IconButton(
-      onClick = {
-        val next = if (value >= range.last) range.first else value + 1
-        onValueChange(next)
-      },
-      modifier = Modifier.size(36.dp)
-    ) {
-      Text("▲", color = Slate400, fontSize = 14.sp)
-    }
-
-    Text(
-      text = "%02d".format(value),
-      fontSize = 44.sp,
-      fontWeight = FontWeight.Black,
-      fontFamily = FontFamily.Monospace,
-      color = Slate100
-    )
-
-    Text(
-      text = label,
-      fontSize = 11.sp,
-      color = Slate400
-    )
-
-    IconButton(
-      onClick = {
-        val prev = if (value <= range.first) range.last else value - 1
-        onValueChange(prev)
-      },
-      modifier = Modifier.size(36.dp)
-    ) {
-      Text("▼", color = Slate400, fontSize = 14.sp)
     }
   }
 }

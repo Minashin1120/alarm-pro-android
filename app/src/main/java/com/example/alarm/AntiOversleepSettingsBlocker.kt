@@ -90,11 +90,21 @@ object AntiOversleepSettingsBlocker {
 
   private val POWER_CLASS_KEYWORDS = listOf(
     "globalactions",
+    "globalaction",
     "powermenu",
     "powerdialog",
+    "poweroptions",
+    "poweractions",
     "shutdowndialog",
+    "shutdownmenu",
+    "shutdownview",
     "rebootdialog",
+    "rebootmenu",
+    "restartdialog",
+    "restartmenu",
     "poweroffdialog",
+    "poweroffmenu",
+    "poweroffview",
   )
 
   private val POWER_PACKAGE_KEYWORDS = listOf(
@@ -102,6 +112,24 @@ object AntiOversleepSettingsBlocker {
     "samsung.android.globalactions",
     "oplus.globalactions",
     "coloros.globalactions",
+    "globalactions",
+    "miui.powermenu",
+    "android.powermenu",
+  )
+
+  private val SYSTEM_POWER_UI_ACTION_KEYWORDS = listOf(
+    "poweroff",
+    "shutdown",
+    "restart",
+    "reboot",
+  )
+
+  private val SYSTEM_POWER_UI_CONTAINER_KEYWORDS = listOf(
+    "dialog",
+    "menu",
+    "view",
+    "panel",
+    "sheet",
   )
 
   /**
@@ -123,7 +151,12 @@ object AntiOversleepSettingsBlocker {
 
     if (POWER_PACKAGE_KEYWORDS.any { pkg.contains(it) }) return true
     if (POWER_CLASS_KEYWORDS.any { cls.contains(it) }) return true
-    if (isSystemUiOrFrameworkPackage(pkg) && cls.contains("actionsdialog")) return true
+    if (isSystemUiOrFrameworkPackage(pkg)) {
+      if (cls.contains("actionsdialog")) return true
+      val hasPowerAction = SYSTEM_POWER_UI_ACTION_KEYWORDS.any { cls.contains(it) }
+      val hasContainer = SYSTEM_POWER_UI_CONTAINER_KEYWORDS.any { cls.contains(it) }
+      if (hasPowerAction && hasContainer) return true
+    }
     return false
   }
 

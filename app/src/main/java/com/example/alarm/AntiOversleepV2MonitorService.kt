@@ -84,10 +84,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
           AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService)
         }
         Intent.ACTION_SCREEN_ON -> {
-          // If the device has no lock screen (unlocked immediately on wake), record software signal.
-          if (isDeviceUnlockedAndInteractive()) {
-            AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService)
-          }
+          // Screen-on alone (e.g. notification wake on an unlocked device) is not user operation.
         }
         Intent.ACTION_SCREEN_OFF -> {
           // Screen turned off; software activity stops until unlocked again.
@@ -243,10 +240,9 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     }
 
     if (confirmedMotion) {
-      val unlockedInteractive = isDeviceUnlockedAndInteractive()
       AntiOversleepV2Manager.recordPhysicalActivity(
         context = this,
-        isSoftwareCurrentlyInteractiveUnlocked = unlockedInteractive,
+        isSoftwareCurrentlyInteractiveUnlocked = false,
         nowMillis = now,
       )
     }
@@ -272,15 +268,6 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
         if (session == null) {
           stopMonitoringAndSelf()
           return@launch
-        }
-
-        // If the phone is actively unlocked & interactive AND physical handling was detected
-        // recently, keep software activity fresh (covers continuous reading/scrolling in hand).
-        if (session.phase == AntiOversleepV2Phase.MONITORING &&
-          isDeviceUnlockedAndInteractive() &&
-          session.hasRecentPhysicalActivity(now)
-        ) {
-          AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService, now)
         }
 
         val result = AntiOversleepV2Manager.evaluateAndAdvance(

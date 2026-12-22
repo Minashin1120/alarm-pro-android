@@ -1609,6 +1609,12 @@ class MathWakeUnitTest {
       "android" to "com.android.server.power.ShutdownDialog",
       "com.unknown.oem" to "com.unknown.oem.PowerMenuDialog",
       "com.unknown.oem" to "com.unknown.oem.RebootDialog",
+      "com.unknown.oem" to "com.unknown.oem.GlobalActionDialog",
+      "com.unknown.oem" to "com.unknown.oem.PowerOptionsDialog",
+      "com.unknown.oem" to "com.unknown.oem.RestartMenu",
+      "com.unknown.oem" to "com.unknown.oem.PowerOffView",
+      "com.oplus.globalactions" to "com.oplus.globalactions.GlobalActionsActivity",
+      "com.android.systemui" to "com.android.systemui.power.PowerOffPanel",
     )
 
     for ((pkg, cls) in powerWindows) {

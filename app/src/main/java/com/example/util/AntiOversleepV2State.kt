@@ -240,11 +240,11 @@ class PhysicalMotionFilter(
  */
 object AntiOversleepV2ActivityEvaluator {
   const val CORRELATION_WINDOW_MS = 20_000L
-  const val LINEAR_ACCEL_THRESHOLD = 0.65f
-  const val GYRO_THRESHOLD = 0.30f
-  const val TILT_DELTA_DEGREES = 10.0f
-  const val MIN_PHYSICAL_IMPULSES = 2
-  const val PHYSICAL_BURST_WINDOW_MS = 10_000L
+  const val LINEAR_ACCEL_THRESHOLD = 1.6f
+  const val GYRO_THRESHOLD = 0.65f
+  const val TILT_DELTA_DEGREES = 18.0f
+  const val MIN_PHYSICAL_IMPULSES = 3
+  const val PHYSICAL_BURST_WINDOW_MS = 5_000L
   const val MIN_IMPULSE_GAP_MS = 300L
   const val VIBRATION_SUPPRESSION_MS = 2_000L
 
@@ -352,25 +352,22 @@ object AntiOversleepV2StateMachine {
   /**
    * Records physical handling detected by device motion sensors.
    *
-   * Only resets [AntiOversleepV2Session.lastVerifiedActivityAtMillis] when software operation
-   * is ALSO present (either currently unlocked & interactive or detected within the correlation window).
+   * Only resets [AntiOversleepV2Session.lastVerifiedActivityAtMillis] when a real software
+   * operation event (touch/interaction/unlock/app switch) was ALSO recorded within the
+   * correlation window. Having the screen merely unlocked and interactive does NOT count as
+   * software operation.
    */
   fun recordPhysicalActivity(
     current: AntiOversleepV2Session?,
     nowMillis: Long,
-    isSoftwareCurrentlyInteractiveUnlocked: Boolean,
+    @Suppress("UNUSED_PARAMETER") isSoftwareCurrentlyInteractiveUnlocked: Boolean = false,
   ): AntiOversleepV2Session? {
     if (current == null || current.phase != AntiOversleepV2Phase.MONITORING) return current
-    val updatedSoftware = if (isSoftwareCurrentlyInteractiveUnlocked) {
-      maxOf(current.lastSoftwareActivityAtMillis, nowMillis)
-    } else {
-      current.lastSoftwareActivityAtMillis
-    }
     val updatedPhysical = maxOf(current.lastPhysicalActivityAtMillis, nowMillis)
     val verifiedAt = if (
       AntiOversleepV2ActivityEvaluator.isCombinedHumanActivity(
         lastPhysicalAtMillis = updatedPhysical,
-        lastSoftwareAtMillis = updatedSoftware,
+        lastSoftwareAtMillis = current.lastSoftwareActivityAtMillis,
         nowMillis = nowMillis,
       )
     ) {
@@ -380,7 +377,6 @@ object AntiOversleepV2StateMachine {
     }
     return current.copy(
       lastPhysicalActivityAtMillis = updatedPhysical,
-      lastSoftwareActivityAtMillis = updatedSoftware,
       lastVerifiedActivityAtMillis = verifiedAt,
     )
   }

@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import com.example.alarm.AlarmScheduler
 import com.example.alarm.AlarmService
 import com.example.alarm.AlarmTriggerResolver
+import com.example.alarm.LockTaskController
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.EmeraldSuccess
@@ -154,6 +155,15 @@ class WakeCheckActivity : ComponentActivity() {
     applyIncomingIntent(intent)
   }
 
+  override fun onResume() {
+    super.onResume()
+    // For real (non-test) wake checks, enter Device Owner lock task mode so the OS disables
+    // the power menu while the user is being asked to confirm they are awake.
+    if (paramsState?.isTest == false) {
+      LockTaskController.enter(this)
+    }
+  }
+
   private fun applyIncomingIntent(source: Intent) {
     val confirmSeconds = AntiOversleepV2StateMachine.clampConfirmSeconds(
       source.getIntExtra(EXTRA_CONFIRM_SECONDS, AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS)
@@ -221,6 +231,7 @@ class WakeCheckActivity : ComponentActivity() {
       }
       Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
     }
+    LockTaskController.exit(this)
     finishAndRemoveTask()
   }
 
@@ -228,6 +239,7 @@ class WakeCheckActivity : ComponentActivity() {
     if (hasResolved) return
     hasResolved = true
 
+    LockTaskController.exit(this)
     if (params.isTest) {
       AntiOversleepV2Manager.cancelWakeCheckNotification(this)
       launchTestReAlarm(params)
