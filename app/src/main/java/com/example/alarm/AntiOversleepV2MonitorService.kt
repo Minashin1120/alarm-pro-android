@@ -1,0 +1,400 @@
+package com.example.alarm
+
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2ActivityEvaluator
+import com.example.util.AntiOversleepV2Manager
+import com.example.util.AntiOversleepV2Phase
+import com.example.util.AntiOversleepV2Session
+import com.example.util.AntiOversleepV2TickResult
+import com.example.util.PhysicalMotionFilter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground service that monitors BOTH physical handling (accelerometer / linear acceleration /
+ * gyroscope) AND software interaction (screen interactive + keyguard unlocked / ACTION_USER_PRESENT)
+ * during an active Anti-Oversleep v2 session.
+ *
+ * Neither physical movement alone (e.g. rolling over in bed) nor software screen-on alone
+ * (e.g. notification waking the screen while lying flat) resets the inactivity timer.
+ */
+class AntiOversleepV2MonitorService : Service(), SensorEventListener {
+
+  companion object {
+    private const val TAG = "AntiOversleepV2Service"
+    const val CHANNEL_ID = "mathwake_v2_monitor_channel"
+    const val NOTIFICATION_ID = 1003
+
+    const val ACTION_START_MONITORING = "com.aistudio.mathwake.ACTION_V2_START_MONITORING"
+    const val ACTION_STOP_MONITORING = "com.aistudio.mathwake.ACTION_V2_STOP_MONITORING"
+
+    private const val ACTIVE_TICK_MS = 1_000L
+    private const val IDLE_TICK_MS = 3_000L
+    private const val NOTIFICATION_REFRESH_INTERVAL_MS = 15_000L
+
+    @Volatile
+    var isRunning: Boolean = false
+      private set
+  }
+
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+  private var monitorJob: Job? = null
+
+  private var sensorManager: SensorManager? = null
+  private var sensorsRegistered: Boolean = false
+  private var hasLinearAccelSensor: Boolean = false
+  private val motionFilter = PhysicalMotionFilter()
+
+  private var receiverRegistered: Boolean = false
+  private var lastNotificationUpdateAt: Long = 0L
+
+  private val screenAndUnlockReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      when (intent?.action) {
+        Intent.ACTION_USER_PRESENT -> {
+          // User actively unlocked the device — strong software human interaction signal.
+          AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService)
+        }
+        Intent.ACTION_SCREEN_ON -> {
+          // If the device has no lock screen (unlocked immediately on wake), record software signal.
+          if (isDeviceUnlockedAndInteractive()) {
+            AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService)
+          }
+        }
+        Intent.ACTION_SCREEN_OFF -> {
+          // Screen turned off; software activity stops until unlocked again.
+        }
+      }
+    }
+  }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    createNotificationChannel()
+    sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_STOP_MONITORING) {
+      stopMonitoringAndSelf()
+      return START_NOT_STICKY
+    }
+
+    val session = AntiOversleepV2Manager.getActiveSession(this)
+    if (session == null) {
+      stopMonitoringAndSelf()
+      return START_NOT_STICKY
+    }
+
+    isRunning = true
+    startForegroundWithNotification(session)
+    registerSensors()
+    registerScreenReceiver()
+    startMonitorLoop()
+
+    return START_STICKY
+  }
+
+  private fun startForegroundWithNotification(session: AntiOversleepV2Session) {
+    val notification = buildMonitorNotification(session, System.currentTimeMillis())
+    lastNotificationUpdateAt = System.currentTimeMillis()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      startForeground(
+        NOTIFICATION_ID,
+        notification,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+      )
+    } else {
+      startForeground(NOTIFICATION_ID, notification)
+    }
+  }
+
+  private fun registerSensors() {
+    if (sensorsRegistered) return
+    val manager = sensorManager ?: return
+    motionFilter.reset()
+
+    // Prefer linear acceleration (hardware-fused gravity removal), fallback to raw accelerometer.
+    val linearAccel = manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+    val accelerometer = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    val gyroscope = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+
+    hasLinearAccelSensor = linearAccel != null
+    val batchUs = 500_000 // 500ms FIFO batching to minimize battery usage
+
+    if (linearAccel != null) {
+      manager.registerListener(this, linearAccel, SensorManager.SENSOR_DELAY_NORMAL, batchUs)
+    }
+    // Always register accelerometer if linear acceleration is unavailable (also provides tilt angle).
+    if (accelerometer != null && !hasLinearAccelSensor) {
+      manager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_NORMAL, batchUs)
+    }
+    if (gyroscope != null) {
+      manager.registerListener(this, gyroscope, SensorManager.SENSOR_DELAY_NORMAL, batchUs)
+    }
+
+    sensorsRegistered = true
+  }
+
+  private fun unregisterSensors() {
+    if (!sensorsRegistered) return
+    try {
+      sensorManager?.unregisterListener(this)
+    } catch (_: Exception) {
+    }
+    sensorsRegistered = false
+    motionFilter.reset()
+  }
+
+  private fun registerScreenReceiver() {
+    if (receiverRegistered) return
+    val filter = IntentFilter().apply {
+      addAction(Intent.ACTION_USER_PRESENT)
+      addAction(Intent.ACTION_SCREEN_ON)
+      addAction(Intent.ACTION_SCREEN_OFF)
+    }
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        registerReceiver(screenAndUnlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("DEPRECATION")
+        registerReceiver(screenAndUnlockReceiver, filter)
+      }
+      receiverRegistered = true
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to register screen/unlock receiver", e)
+    }
+  }
+
+  private fun unregisterScreenReceiver() {
+    if (!receiverRegistered) return
+    try {
+      unregisterReceiver(screenAndUnlockReceiver)
+    } catch (_: Exception) {
+    }
+    receiverRegistered = false
+  }
+
+  override fun onSensorChanged(event: SensorEvent?) {
+    val ev = event ?: return
+    val now = System.currentTimeMillis()
+    // Suppress sensor spikes caused by our own "ブーブー" warning vibration.
+    if (AntiOversleepV2ActivityEvaluator.isSuppressedByVibration(
+        AntiOversleepV2Manager.lastVibrationAtMillis,
+        now
+      )
+    ) {
+      return
+    }
+
+    val confirmedMotion = when (ev.sensor.type) {
+      Sensor.TYPE_LINEAR_ACCELERATION -> {
+        if (ev.values.size >= 3) {
+          motionFilter.onLinearAccelerationSample(ev.values[0], ev.values[1], ev.values[2], now)
+        } else {
+          false
+        }
+      }
+      Sensor.TYPE_ACCELEROMETER -> {
+        if (ev.values.size >= 3) {
+          motionFilter.onAccelerometerSample(ev.values[0], ev.values[1], ev.values[2], now)
+        } else {
+          false
+        }
+      }
+      Sensor.TYPE_GYROSCOPE -> {
+        if (ev.values.size >= 3) {
+          motionFilter.onGyroscopeSample(ev.values[0], ev.values[1], ev.values[2], now)
+        } else {
+          false
+        }
+      }
+      else -> false
+    }
+
+    if (confirmedMotion) {
+      val unlockedInteractive = isDeviceUnlockedAndInteractive()
+      AntiOversleepV2Manager.recordPhysicalActivity(
+        context = this,
+        isSoftwareCurrentlyInteractiveUnlocked = unlockedInteractive,
+        nowMillis = now,
+      )
+    }
+  }
+
+  override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+    // No-op
+  }
+
+  private fun isDeviceUnlockedAndInteractive(): Boolean {
+    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    if (!pm.isInteractive) return false
+    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return true
+    return !km.isKeyguardLocked
+  }
+
+  private fun startMonitorLoop() {
+    monitorJob?.cancel()
+    monitorJob = serviceScope.launch {
+      while (isActive) {
+        val now = System.currentTimeMillis()
+        val session = AntiOversleepV2Manager.getActiveSession(this@AntiOversleepV2MonitorService)
+        if (session == null) {
+          stopMonitoringAndSelf()
+          return@launch
+        }
+
+        // If the phone is actively unlocked & interactive AND physical handling was detected
+        // recently, keep software activity fresh (covers continuous reading/scrolling in hand).
+        if (session.phase == AntiOversleepV2Phase.MONITORING &&
+          isDeviceUnlockedAndInteractive() &&
+          session.hasRecentPhysicalActivity(now)
+        ) {
+          AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService, now)
+        }
+
+        val result = AntiOversleepV2Manager.evaluateAndAdvance(
+          this@AntiOversleepV2MonitorService,
+          now
+        )
+        if (result is AntiOversleepV2TickResult.Completed) {
+          stopMonitoringAndSelf()
+          return@launch
+        }
+
+        val latest = AntiOversleepV2Manager.getActiveSession(this@AntiOversleepV2MonitorService)
+        if (latest != null && now - lastNotificationUpdateAt >= NOTIFICATION_REFRESH_INTERVAL_MS) {
+          updateMonitorNotification(latest, now)
+          lastNotificationUpdateAt = now
+        }
+
+        val sleepMs = if (latest?.phase == AntiOversleepV2Phase.WAKE_CHECK_PENDING ||
+          isDeviceUnlockedAndInteractive()
+        ) {
+          ACTIVE_TICK_MS
+        } else {
+          IDLE_TICK_MS
+        }
+        delay(sleepMs)
+      }
+    }
+  }
+
+  private fun updateMonitorNotification(session: AntiOversleepV2Session, nowMillis: Long) {
+    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    try {
+      manager.notify(NOTIFICATION_ID, buildMonitorNotification(session, nowMillis))
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun buildMonitorNotification(
+    session: AntiOversleepV2Session,
+    nowMillis: Long,
+  ): Notification {
+    val openAppIntent = Intent(this, MainActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+    }
+    val contentIntent = PendingIntent.getActivity(
+      this,
+      NOTIFICATION_ID,
+      openAppIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    val remainingMonitorMs = (session.monitorEndsAtMillis - nowMillis).coerceAtLeast(0L)
+    val remainingInactivityMs = (session.nextWakeCheckAtMillis - nowMillis).coerceAtLeast(0L)
+    val monitorText = AntiOversleepStateMachine.formatCountdown(remainingMonitorMs)
+    val inactivityText = AntiOversleepStateMachine.formatCountdown(remainingInactivityMs)
+
+    val title = when (session.phase) {
+      AntiOversleepV2Phase.MONITORING -> "二度寝対策v2 監視中（残り $monitorText）"
+      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> "起きてますか？確認待ち"
+      AntiOversleepV2Phase.RETRIGGER_RINGING -> "二度寝対策v2 アラーム再鳴動中"
+    }
+    val text = when (session.phase) {
+      AntiOversleepV2Phase.MONITORING ->
+        "物理＋画面操作を監視中・無操作警告まであと $inactivityText"
+      AntiOversleepV2Phase.WAKE_CHECK_PENDING ->
+        "確認ボタンをタップしないとアラームが再鳴動します"
+      AntiOversleepV2Phase.RETRIGGER_RINGING ->
+        "計算問題を解いてアラームを停止してください"
+    }
+
+    return NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle(title)
+      .setContentText(text)
+      .setOngoing(true)
+      .setAutoCancel(false)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setContentIntent(contentIntent)
+      .build()
+  }
+
+  private fun createNotificationChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel = NotificationChannel(
+        CHANNEL_ID,
+        "二度寝対策v2 操作監視",
+        NotificationManager.IMPORTANCE_LOW,
+      ).apply {
+        description = "アラーム解除後にスマホの物理的な動きと操作を監視して二度寝を検知します"
+        setSound(null, null)
+        enableVibration(false)
+      }
+      val manager = getSystemService(NotificationManager::class.java)
+      manager?.createNotificationChannel(channel)
+    }
+  }
+
+  private fun stopMonitoringAndSelf() {
+    isRunning = false
+    monitorJob?.cancel()
+    monitorJob = null
+    unregisterSensors()
+    unregisterScreenReceiver()
+    stopForeground(STOP_FOREGROUND_REMOVE)
+    stopSelf()
+  }
+
+  override fun onDestroy() {
+    isRunning = false
+    monitorJob?.cancel()
+    monitorJob = null
+    unregisterSensors()
+    unregisterScreenReceiver()
+    serviceScope.cancel()
+    super.onDestroy()
+  }
+}

@@ -1,0 +1,517 @@
+package com.example
+
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Vibration
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.alarm.AlarmScheduler
+import com.example.alarm.AlarmService
+import com.example.alarm.AlarmTriggerResolver
+import com.example.ui.theme.AmberPrimary
+import com.example.ui.theme.CrimsonAlarm
+import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.theme.Slate100
+import com.example.ui.theme.Slate200
+import com.example.ui.theme.Slate400
+import com.example.ui.theme.Slate800
+import com.example.ui.theme.Slate900
+import com.example.ui.theme.Slate950
+import com.example.ui.theme.TealDark
+import com.example.ui.theme.TealV2
+import com.example.util.AntiOversleepV2Manager
+import com.example.util.AntiOversleepV2StateMachine
+import kotlinx.coroutines.delay
+
+/**
+ * Lock-screen overlay Activity shown by Anti-Oversleep v2 when neither physical movement nor
+ * software operation has occurred for the configured inactivity duration.
+ *
+ * Displays "起きてますか？" over the lock screen after a single "ブーブー" vibration burst.
+ * If the user does not tap the confirmation button before the deadline expires, the full alarm
+ * re-triggers automatically.
+ */
+class WakeCheckActivity : ComponentActivity() {
+
+  companion object {
+    const val EXTRA_SESSION_ID = "extra_v2_wake_check_session_id"
+    const val EXTRA_DEADLINE_AT_MILLIS = "extra_v2_wake_check_deadline_at"
+    const val EXTRA_CONFIRM_SECONDS = "extra_v2_wake_check_confirm_seconds"
+    const val EXTRA_INACTIVITY_MINUTES = "extra_v2_wake_check_inactivity_minutes"
+    const val EXTRA_IS_TEST = "extra_v2_wake_check_is_test"
+    const val EXTRA_TRIGGER_VIBRATION = "extra_v2_wake_check_trigger_vibration"
+  }
+
+  private data class WakeCheckParams(
+    val sessionId: Long,
+    val deadlineAtMillis: Long,
+    val confirmSeconds: Int,
+    val inactivityMinutes: Int,
+    val isTest: Boolean,
+    val alarmId: Long,
+    val label: String,
+    val difficulty: String,
+    val requiredCount: Int,
+    val useDeviceVolume: Boolean,
+    val volumePercent: Int,
+    val vibrate: Boolean,
+    val qrRequired: Boolean,
+  )
+
+  private var paramsState by mutableStateOf<WakeCheckParams?>(null)
+  private var hasResolved: Boolean = false
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
+    configureShowOverLockScreen()
+
+    applyIncomingIntent(intent)
+
+    setContent {
+      MyApplicationTheme {
+        // Prevent accidental Back dismissal so the check must be explicitly confirmed.
+        BackHandler(enabled = true) {}
+
+        val params = paramsState ?: return@MyApplicationTheme
+        WakeCheckScreen(
+          label = params.label,
+          inactivityMinutes = params.inactivityMinutes,
+          confirmSeconds = params.confirmSeconds,
+          deadlineAtMillis = params.deadlineAtMillis,
+          isTest = params.isTest,
+          onConfirmAwake = { handleConfirmed(params) },
+          onDeadlineExpired = { handleExpired(params) },
+        )
+      }
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    hasResolved = false
+    applyIncomingIntent(intent)
+  }
+
+  private fun applyIncomingIntent(source: Intent) {
+    val confirmSeconds = AntiOversleepV2StateMachine.clampConfirmSeconds(
+      source.getIntExtra(EXTRA_CONFIRM_SECONDS, AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS)
+    )
+    val defaultDeadline = System.currentTimeMillis() + confirmSeconds * 1_000L
+    val deadline = source.getLongExtra(EXTRA_DEADLINE_AT_MILLIS, defaultDeadline)
+      .let { if (it <= 0L) defaultDeadline else it }
+
+    val parsed = WakeCheckParams(
+      sessionId = source.getLongExtra(EXTRA_SESSION_ID, 0L),
+      deadlineAtMillis = deadline,
+      confirmSeconds = confirmSeconds,
+      inactivityMinutes = AntiOversleepV2StateMachine.clampInactivityMinutes(
+        source.getIntExtra(
+          EXTRA_INACTIVITY_MINUTES,
+          AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES
+        )
+      ),
+      isTest = source.getBooleanExtra(EXTRA_IS_TEST, false),
+      alarmId = source.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L),
+      label = source.getStringExtra(AlarmScheduler.EXTRA_ALARM_LABEL) ?: "アラーム",
+      difficulty = AlarmTriggerResolver.normalizeDifficulty(
+        source.getStringExtra(AlarmScheduler.EXTRA_DIFFICULTY)
+      ),
+      requiredCount = source.getIntExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, 3).coerceAtLeast(1),
+      useDeviceVolume = source.getBooleanExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, false),
+      volumePercent = source.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85),
+      vibrate = source.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true),
+      qrRequired = source.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false),
+    )
+    paramsState = parsed
+
+    if (source.getBooleanExtra(EXTRA_TRIGGER_VIBRATION, false)) {
+      AntiOversleepV2Manager.triggerSingleBuzzVibration(this)
+    }
+  }
+
+  private fun configureShowOverLockScreen() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      setShowWhenLocked(true)
+      setTurnScreenOn(true)
+    } else {
+      @Suppress("DEPRECATION")
+      window.addFlags(
+        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+      )
+    }
+    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+  }
+
+  private fun handleConfirmed(params: WakeCheckParams) {
+    if (hasResolved) return
+    hasResolved = true
+
+    if (params.isTest) {
+      AntiOversleepV2Manager.cancelWakeCheckNotification(this)
+      Toast.makeText(this, "起床確認テストをクリアしました！", Toast.LENGTH_SHORT).show()
+    } else {
+      val remaining = AntiOversleepV2Manager.confirmAwake(this, params.sessionId)
+      val toastMsg = if (remaining == null) {
+        "二度寝対策v2の監視が完了しました！"
+      } else {
+        "起床を確認しました（操作監視を継続します）"
+      }
+      Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+    finishAndRemoveTask()
+  }
+
+  private fun handleExpired(params: WakeCheckParams) {
+    if (hasResolved) return
+    hasResolved = true
+
+    if (params.isTest) {
+      AntiOversleepV2Manager.cancelWakeCheckNotification(this)
+      launchTestReAlarm(params)
+    } else {
+      AntiOversleepV2Manager.triggerReAlarmNow(this, params.sessionId)
+    }
+    finishAndRemoveTask()
+  }
+
+  private fun launchTestReAlarm(params: WakeCheckParams) {
+    val triggerId = AlarmScheduler.nextTriggerId()
+    val serviceIntent = Intent(this, AlarmService::class.java).apply {
+      action = AlarmService.ACTION_START_ALARM
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID)
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${params.label} (未確認による再鳴動)")
+      putExtra(AlarmScheduler.EXTRA_DIFFICULTY, params.difficulty)
+      putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, params.requiredCount)
+      putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, params.useDeviceVolume)
+      putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, params.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, params.vibrate)
+      putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, params.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      startForegroundService(serviceIntent)
+    } else {
+      startService(serviceIntent)
+    }
+
+    val activityIntent = Intent(this, ActiveAlarmActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+        Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID)
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${params.label} (未確認による再鳴動)")
+      putExtra(AlarmScheduler.EXTRA_DIFFICULTY, params.difficulty)
+      putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, params.requiredCount)
+      putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, params.useDeviceVolume)
+      putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, params.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, params.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
+    }
+    try {
+      startActivity(activityIntent)
+    } catch (_: Exception) {
+    }
+  }
+}
+
+@Composable
+private fun WakeCheckScreen(
+  label: String,
+  inactivityMinutes: Int,
+  confirmSeconds: Int,
+  deadlineAtMillis: Long,
+  isTest: Boolean,
+  onConfirmAwake: () -> Unit,
+  onDeadlineExpired: () -> Unit,
+) {
+  var nowMillis by remember(deadlineAtMillis) { mutableLongStateOf(System.currentTimeMillis()) }
+
+  LaunchedEffect(deadlineAtMillis) {
+    while (true) {
+      val now = System.currentTimeMillis()
+      nowMillis = now
+      if (now >= deadlineAtMillis) {
+        onDeadlineExpired()
+        break
+      }
+      delay(100L)
+    }
+  }
+
+  val totalMs = (confirmSeconds * 1_000L).coerceAtLeast(1_000L)
+  val remainingMs = (deadlineAtMillis - nowMillis).coerceAtLeast(0L)
+  val remainingSeconds = ((remainingMs + 999L) / 1_000L).toInt().coerceAtLeast(0)
+  val progress = (remainingMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+  val isUrgent = remainingSeconds <= 10
+
+  val ringColor by animateColorAsState(
+    targetValue = when {
+      remainingSeconds <= 10 -> CrimsonAlarm
+      remainingSeconds <= confirmSeconds / 2 -> AmberPrimary
+      else -> TealV2
+    },
+    label = "wake_check_ring_color",
+  )
+
+  val infiniteTransition = rememberInfiniteTransition(label = "wake_check_pulse")
+  val pulseScale by infiniteTransition.animateFloat(
+    initialValue = 0.97f,
+    targetValue = 1.04f,
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = if (isUrgent) 450 else 900, easing = LinearEasing),
+      repeatMode = RepeatMode.Reverse,
+    ),
+    label = "wake_check_pulse_scale",
+  )
+
+  Surface(
+    modifier = Modifier
+      .fillMaxSize()
+      .testTag("wake_check_screen"),
+    color = Slate950,
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(
+          Brush.verticalGradient(
+            colors = listOf(
+              Slate950,
+              if (isUrgent) CrimsonAlarm.copy(alpha = 0.28f) else TealDark.copy(alpha = 0.35f),
+              Slate900,
+            )
+          )
+        ),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .widthIn(max = 560.dp)
+          .systemBarsPadding()
+          .padding(horizontal = 24.dp, vertical = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+      ) {
+        // Top Status Pill
+        Row(
+          modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Slate900.copy(alpha = 0.9f))
+            .border(1.dp, ringColor.copy(alpha = 0.6f), RoundedCornerShape(50))
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Default.Sensors,
+            contentDescription = null,
+            tint = ringColor,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = if (isTest) "二度寝対策v2・ロック画面テスト" else "二度寝対策v2・無操作検知",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = Slate100,
+          )
+        }
+
+        // Centerpiece Countdown Gauge + Headline
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Box(
+            modifier = Modifier
+              .size(216.dp)
+              .scale(if (isUrgent) pulseScale else 1f),
+            contentAlignment = Alignment.Center,
+          ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+              val strokeWidth = 14.dp.toPx()
+              drawArc(
+                color = Slate800,
+                startAngle = 0f,
+                sweepAngle = 360f,
+                useCenter = false,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
+              )
+              drawArc(
+                color = ringColor,
+                startAngle = -90f,
+                sweepAngle = 360f * progress,
+                useCenter = false,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
+              )
+            }
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                  imageVector = Icons.Default.Vibration,
+                  contentDescription = null,
+                  tint = ringColor,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                  text = "再鳴動まで",
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  color = Slate400,
+                )
+              }
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = "${remainingSeconds}",
+                fontSize = 62.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                color = Slate100,
+                modifier = Modifier.testTag("wake_check_countdown"),
+              )
+              Text(
+                text = "秒",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = ringColor,
+              )
+            }
+          }
+
+          Spacer(modifier = Modifier.height(28.dp))
+
+          Text(
+            text = "起きてますか？",
+            style = MaterialTheme.typography.headlineLarge,
+            fontWeight = FontWeight.Black,
+            fontSize = 36.sp,
+            color = Slate100,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.testTag("wake_check_title"),
+          )
+
+          Spacer(modifier = Modifier.height(12.dp))
+
+          Text(
+            text = if (isTest) {
+              "ブーブーと1回のバイブレーションでロック画面越しに警告しました。\n確認ボタンをタップしない場合、テストアラームが再鳴動します。"
+            } else {
+              "${inactivityMinutes}分間、スマホの物理的な動きと画面操作の両方が検知されませんでした。\n時間内に確認ボタンをタップしないとアラームが再鳴動します。"
+            },
+            fontSize = 14.sp,
+            color = Slate200,
+            textAlign = TextAlign.Center,
+            lineHeight = 21.sp,
+          )
+        }
+
+        // Bottom Primary Confirmation CTA
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Button(
+            onClick = onConfirmAwake,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(68.dp)
+              .testTag("wake_check_confirm_button"),
+            shape = RoundedCornerShape(20.dp),
+            colors = ButtonDefaults.buttonColors(
+              containerColor = EmeraldSuccess,
+              contentColor = Slate950,
+            ),
+          ) {
+            Icon(
+              imageVector = Icons.Default.CheckCircle,
+              contentDescription = null,
+              modifier = Modifier.size(26.dp),
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+              text = "起きています（確認）",
+              fontSize = 20.sp,
+              fontWeight = FontWeight.Black,
+            )
+          }
+
+          Spacer(modifier = Modifier.height(14.dp))
+
+          Text(
+            text = "対象アラーム: ${label.ifBlank { "アラーム" }}",
+            fontSize = 12.sp,
+            color = Slate400,
+            textAlign = TextAlign.Center,
+          )
+        }
+      }
+    }
+  }
+}

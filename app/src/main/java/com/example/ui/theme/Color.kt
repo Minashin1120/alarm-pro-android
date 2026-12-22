@@ -22,3 +22,5 @@ val CrimsonAlarm = Color(0xFFEF4444)
 val CrimsonDark = Color(0xFF7F1D1D)
 
 val SkyInfo = Color(0xFF38BDF8)
+val TealV2 = Color(0xFF14B8A6)
+val TealDark = Color(0xFF115E59)

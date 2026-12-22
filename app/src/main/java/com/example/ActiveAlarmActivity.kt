@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -119,9 +120,12 @@ import com.example.ui.theme.Slate700
 import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
+import com.example.ui.theme.TealV2
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2Manager
+import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.QrUnlockManager
 import com.example.util.QrUnlockPayload
 import kotlinx.coroutines.delay
@@ -177,6 +181,12 @@ class ActiveAlarmActivity : ComponentActivity() {
             thirdSleepEnabled = params.thirdSleepEnabled,
             thirdSleepIntervalMinutes = params.thirdSleepIntervalMinutes,
             thirdSleepRepeatCount = params.thirdSleepRepeatCount,
+            antiOversleepV2Enabled = params.antiOversleepV2Enabled && !params.isTestAlarm,
+            antiOversleepV2InactivityMinutes = params.antiOversleepV2InactivityMinutes,
+            antiOversleepV2ConfirmSeconds = params.antiOversleepV2ConfirmSeconds,
+            antiOversleepV2MonitorMinutes = params.antiOversleepV2MonitorMinutes,
+            antiOversleepV2SessionId = params.antiOversleepV2SessionId,
+            antiOversleepV2RetriggerCount = params.antiOversleepV2RetriggerCount,
             onDismissAlarm = { isMathCompleted, isQrVerified ->
               dismissAlarmAndExit(
                 isMathCompleted = isMathCompleted,
@@ -245,6 +255,32 @@ class ActiveAlarmActivity : ComponentActivity() {
       thirdSleepRepeatCount = source.getIntExtra(
         AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
         AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
+      ),
+      vibrate = source.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true),
+      isTestAlarm = source.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false),
+      antiOversleepV2Enabled = source.getBooleanExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED,
+        false
+      ),
+      antiOversleepV2InactivityMinutes = source.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES,
+        AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES
+      ),
+      antiOversleepV2ConfirmSeconds = source.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
+        AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS
+      ),
+      antiOversleepV2MonitorMinutes = source.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
+        AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES
+      ),
+      antiOversleepV2SessionId = source.getLongExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID,
+        0L
+      ),
+      antiOversleepV2RetriggerCount = source.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
+        0
       ),
       launchNonce = nextLaunchNonce(),
     )
@@ -514,11 +550,31 @@ class ActiveAlarmActivity : ComponentActivity() {
     hasDismissed = true
 
     val params = reconciledParams ?: currentParams
-    if (params != null && params.antiOversleepSessionId > 0L && params.antiOversleepStep >= 0) {
+    if (params != null && params.antiOversleepV2SessionId > 0L) {
+      AntiOversleepV2Manager.handleRetriggerAlarmDismissed(
+        context = this,
+        sessionId = params.antiOversleepV2SessionId,
+      )
+    } else if (params != null && params.antiOversleepSessionId > 0L && params.antiOversleepStep >= 0) {
       AntiOversleepManager.handleAlarmDismissed(
         context = this,
         sessionId = params.antiOversleepSessionId,
         dismissedStep = params.antiOversleepStep,
+      )
+    } else if (params != null && !params.isTestAlarm && params.antiOversleepV2Enabled) {
+      AntiOversleepV2Manager.startFromAlarmDismissal(
+        context = this,
+        sourceAlarmId = params.alarmId,
+        label = params.label,
+        difficulty = params.baseDifficulty,
+        requiredCorrectCount = params.requiredCount,
+        useDeviceVolume = params.useDeviceVolume,
+        volumePercent = params.volumePercent,
+        vibrate = params.vibrate,
+        qrRequired = params.qrRequired,
+        inactivityMinutes = params.antiOversleepV2InactivityMinutes,
+        confirmSeconds = params.antiOversleepV2ConfirmSeconds,
+        monitorMinutes = params.antiOversleepV2MonitorMinutes,
       )
     }
 
@@ -555,6 +611,12 @@ fun ActiveAlarmScreen(
   thirdSleepEnabled: Boolean = false,
   thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
   thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
+  antiOversleepV2Enabled: Boolean = false,
+  antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+  antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+  antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
+  antiOversleepV2SessionId: Long = 0L,
+  antiOversleepV2RetriggerCount: Int = 0,
   onDismissAlarm: (isMathCompleted: Boolean, isQrVerified: Boolean) -> Unit
 ) {
   val context = LocalContext.current
@@ -582,6 +644,9 @@ fun ActiveAlarmScreen(
   val willEnterThirdSleep =
     isStageLastStep && antiOversleepStage == AntiOversleepStage.SECOND_SLEEP && thirdSleepEnabled
   val isFinalAntiOversleep = isStageLastStep && !willEnterThirdSleep
+  val isV2Retrigger = antiOversleepV2SessionId > 0L
+  val willStartV2AfterDismiss = isV2Retrigger ||
+    (antiOversleepV2Enabled && (!isAntiOversleepActive || isFinalAntiOversleep))
   val stageLabel = antiOversleepStage.displayName
   val nextFollowupStep = (antiOversleepStep + 1).coerceAtLeast(1)
 
@@ -715,12 +780,12 @@ fun ActiveAlarmScreen(
                 .fillMaxWidth(0.92f)
                 .clip(RoundedCornerShape(14.dp))
                 .background(
-                  if (isFinalAntiOversleep) EmeraldDark.copy(alpha = 0.35f)
+                  if (isFinalAntiOversleep && !willStartV2AfterDismiss) EmeraldDark.copy(alpha = 0.35f)
                   else OrangeAccent.copy(alpha = 0.16f)
                 )
                 .border(
                   1.dp,
-                  if (isFinalAntiOversleep) EmeraldSuccess.copy(alpha = 0.6f)
+                  if (isFinalAntiOversleep && !willStartV2AfterDismiss) EmeraldSuccess.copy(alpha = 0.6f)
                   else OrangeAccent.copy(alpha = 0.6f),
                   RoundedCornerShape(14.dp)
                 )
@@ -728,20 +793,51 @@ fun ActiveAlarmScreen(
               verticalAlignment = Alignment.CenterVertically
             ) {
               Icon(
-                imageVector = if (isFinalAntiOversleep) Icons.Default.CheckCircle else Icons.Default.Lock,
+                imageVector = if (isFinalAntiOversleep && !willStartV2AfterDismiss) Icons.Default.CheckCircle else Icons.Default.Lock,
                 contentDescription = null,
-                tint = if (isFinalAntiOversleep) EmeraldSuccess else OrangeAccent,
+                tint = if (isFinalAntiOversleep && !willStartV2AfterDismiss) EmeraldSuccess else OrangeAccent,
                 modifier = Modifier.size(20.dp)
               )
               Spacer(modifier = Modifier.width(10.dp))
               Text(
                 text = when {
+                  isFinalAntiOversleep && willStartV2AfterDismiss ->
+                    "${stageLabel}（全 $antiOversleepTotal 回）をクリアしました。停止すると続けて二度寝対策v2（${antiOversleepV2InactivityMinutes}分無操作で警告・監視${antiOversleepV2MonitorMinutes}分）を開始します。"
                   isFinalAntiOversleep ->
                     "${stageLabel}（全 $antiOversleepTotal 回）をすべてクリアしました。停止するとアプリロックが解除されます。"
                   willEnterThirdSleep ->
                     "停止してから ${thirdSleepIntervalMinutes} 分後に三度寝対策アラーム（1/$thirdSleepRepeatCount 回目）が開始します。最後の三度寝対策アラームを停止するまでアプリはロックされます。"
                   else ->
                     "停止してから ${antiOversleepIntervalMinutes} 分後に${stageLabel}アラーム（$nextFollowupStep/$antiOversleepTotal 回目）が再鳴動します。最後のアラームを停止するまでアプリはロックされます。"
+                },
+                fontSize = 12.sp,
+                color = Slate200,
+                lineHeight = 17.sp
+              )
+            }
+          } else if (willStartV2AfterDismiss) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+              modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(TealV2.copy(alpha = 0.16f))
+                .border(1.dp, TealV2.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Icon(
+                imageVector = Icons.Default.Sensors,
+                contentDescription = null,
+                tint = TealV2,
+                modifier = Modifier.size(20.dp)
+              )
+              Spacer(modifier = Modifier.width(10.dp))
+              Text(
+                text = if (isV2Retrigger) {
+                  "停止すると二度寝対策v2の操作監視を再開します。${antiOversleepV2InactivityMinutes}分間、物理的な動きと画面操作がないと再度「起きてますか？」警告が出ます。"
+                } else {
+                  "停止すると二度寝対策v2（監視${antiOversleepV2MonitorMinutes}分間）を開始します。${antiOversleepV2InactivityMinutes}分間、物理的な動きと画面操作がないとロック画面越しに警告します。"
                 },
                 fontSize = 12.sp,
                 color = Slate200,
@@ -764,9 +860,12 @@ fun ActiveAlarmScreen(
           ) {
             Text(
               text = when {
+                isV2Retrigger -> "停止して操作監視を再開"
+                isFinalAntiOversleep && willStartV2AfterDismiss -> "停止して二度寝対策v2を開始"
                 isFinalAntiOversleep -> "停止してアプリロックを解除"
                 willEnterThirdSleep -> "停止して三度寝対策（${thirdSleepIntervalMinutes}分後）を待機"
                 isAntiOversleepActive -> "停止して次回（${antiOversleepIntervalMinutes}分後）を待機"
+                willStartV2AfterDismiss -> "停止して二度寝対策v2を開始"
                 else -> "アラームを停止して完了"
               },
               fontSize = 16.sp,
@@ -1051,6 +1150,35 @@ fun ActiveAlarmScreen(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 color = OrangeAccent
+              )
+            }
+          } else if (isV2Retrigger || antiOversleepV2Enabled) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(TealV2.copy(alpha = 0.16f))
+                .border(1.dp, TealV2.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Icon(
+                imageVector = Icons.Default.Sensors,
+                contentDescription = null,
+                tint = TealV2,
+                modifier = Modifier.size(16.dp)
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = if (isV2Retrigger) {
+                  "二度寝対策v2：起床確認の応答がなかったため再鳴動（${antiOversleepV2RetriggerCount.coerceAtLeast(1)}回目）"
+                } else {
+                  "二度寝対策v2 ON：停止後に${antiOversleepV2MonitorMinutes}分間、物理＋画面操作を監視（${antiOversleepV2InactivityMinutes}分無操作で警告）"
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = TealV2
               )
             }
           }

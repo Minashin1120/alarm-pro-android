@@ -36,7 +36,8 @@ object AntiOversleepLockdownController {
   @Synchronized
   fun syncWithSession(context: Context) {
     val appContext = context.applicationContext
-    val isLocked = AntiOversleepManager.isLocked(appContext)
+    val isLocked = AntiOversleepManager.isLocked(appContext) ||
+      AntiOversleepV2Manager.isActive(appContext)
     if (isLocked) {
       applyProtections(appContext)
     } else {

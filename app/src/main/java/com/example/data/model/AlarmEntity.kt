@@ -36,7 +36,17 @@ data class AlarmEntity(
   @ColumnInfo(defaultValue = "5")
   val thirdSleepIntervalMinutes: Int = 5,
   @ColumnInfo(defaultValue = "3")
-  val thirdSleepRepeatCount: Int = 3
+  val thirdSleepRepeatCount: Int = 3,
+  // Anti-oversleep v2: monitors combined physical motion + software operation after dismissal,
+  // issues a single buzz lock-screen wake check if inactive, and re-triggers the alarm if unconfirmed.
+  @ColumnInfo(defaultValue = "0")
+  val antiOversleepV2Enabled: Boolean = false,
+  @ColumnInfo(defaultValue = "5")
+  val antiOversleepV2InactivityMinutes: Int = 5,
+  @ColumnInfo(defaultValue = "30")
+  val antiOversleepV2ConfirmSeconds: Int = 30,
+  @ColumnInfo(defaultValue = "30")
+  val antiOversleepV2MonitorMinutes: Int = 30
 ) {
   val formattedTime: String
     get() = "%02d:%02d".format(hour, minute)

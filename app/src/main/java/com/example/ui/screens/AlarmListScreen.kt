@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
@@ -109,6 +110,7 @@ import com.example.ui.theme.Slate700
 import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
+import com.example.ui.theme.TealV2
 import com.example.util.CameraPermission
 import kotlinx.coroutines.launch
 
@@ -126,6 +128,7 @@ fun AlarmListScreen(
   onRestoreAlarm: (AlarmEntity) -> Unit = {},
   onTestAlarmClick: (Context, AlarmEntity) -> Unit,
   onTestLockScreenAlarmClick: (Context, AlarmEntity) -> Unit = { _, _ -> },
+  onTestV2WakeCheckClick: (Context, AlarmEntity) -> Unit = { _, _ -> },
   onPracticeClick: () -> Unit
 ) {
   val context = LocalContext.current
@@ -566,16 +569,19 @@ fun AlarmListScreen(
             color = Slate400
           )
 
-          if (alarm.antiOversleepEnabled) {
+          if (alarm.antiOversleepEnabled || alarm.antiOversleepV2Enabled) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-              text = if (alarm.thirdSleepEnabled) {
-              "※テスト鳴動では二度寝・三度寝対策の再鳴動・アプリ完全ロックは発動しません"
-            } else {
-              "※テスト鳴動では二度寝対策の再鳴動・アプリ完全ロックは発動しません"
-            },
+              text = when {
+                alarm.antiOversleepEnabled && alarm.thirdSleepEnabled ->
+                  "※テスト鳴動では二度寝・三度寝対策の再鳴動・アプリ完全ロックは発動しません"
+                alarm.antiOversleepEnabled ->
+                  "※テスト鳴動では二度寝対策の再鳴動・アプリ完全ロックは発動しません"
+                else ->
+                  "※テスト鳴動では二度寝対策v2の監視ロックは発動しません（下のv2テストで確認できます）"
+              },
               fontSize = 11.sp,
-              color = OrangeAccent,
+              color = if (alarm.antiOversleepEnabled) OrangeAccent else TealV2,
               textAlign = TextAlign.Center
             )
           }
@@ -624,12 +630,39 @@ fun AlarmListScreen(
               testAlarmTarget = null
               onTestAlarmClick(context, target)
             },
-            modifier = Modifier.fillMaxWidth().height(44.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
             shape = RoundedCornerShape(12.dp),
             border = androidx.compose.foundation.BorderStroke(1.dp, Slate700),
             colors = ButtonDefaults.outlinedButtonColors(contentColor = Slate200)
           ) {
             Text("今すぐアプリ内でテスト", fontSize = 13.sp)
+          }
+
+          if (alarm.antiOversleepV2Enabled) {
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+              onClick = {
+                val target = alarm
+                testAlarmTarget = null
+                onTestV2WakeCheckClick(context, target)
+                android.widget.Toast.makeText(
+                  context,
+                  "📳 5秒後に「起きてますか？」警告が出ます！画面をロックしてお待ちください",
+                  android.widget.Toast.LENGTH_LONG
+                ).show()
+              },
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("test_v2_wake_check_button"),
+              shape = RoundedCornerShape(12.dp),
+              border = androidx.compose.foundation.BorderStroke(1.dp, TealV2.copy(alpha = 0.7f)),
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = TealV2)
+            ) {
+              Icon(Icons.Default.Sensors, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("5秒後にv2「起きてますか？」テスト", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
           }
 
           Spacer(modifier = Modifier.height(8.dp))
@@ -868,6 +901,15 @@ fun AlarmCard(
               color = CrimsonAlarm
             )
           }
+        }
+
+        // Anti-oversleep v2 (physical + software inactivity wake-check) badge
+        if (alarm.antiOversleepV2Enabled) {
+          BadgeChip(
+            text = "二度寝対策v2: ${alarm.antiOversleepV2InactivityMinutes}分無操作で警告（監視${alarm.antiOversleepV2MonitorMinutes}分）",
+            icon = Icons.Default.Sensors,
+            color = TealV2
+          )
         }
 
         // Volume Mode Badge

@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.dao.AlarmDao
 import com.example.data.model.AlarmEntity
 
-@Database(entities = [AlarmEntity::class], version = 4, exportSchema = false)
+@Database(entities = [AlarmEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
   abstract fun alarmDao(): AlarmDao
 
@@ -60,6 +60,26 @@ abstract class AppDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * v5 adds anti-oversleep v2 settings (physical + software inactivity wake-check monitoring).
+     */
+    private val MIGRATION_4_5 = object : Migration(4, 5) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          "ALTER TABLE alarms ADD COLUMN antiOversleepV2Enabled INTEGER NOT NULL DEFAULT 0"
+        )
+        db.execSQL(
+          "ALTER TABLE alarms ADD COLUMN antiOversleepV2InactivityMinutes INTEGER NOT NULL DEFAULT 5"
+        )
+        db.execSQL(
+          "ALTER TABLE alarms ADD COLUMN antiOversleepV2ConfirmSeconds INTEGER NOT NULL DEFAULT 30"
+        )
+        db.execSQL(
+          "ALTER TABLE alarms ADD COLUMN antiOversleepV2MonitorMinutes INTEGER NOT NULL DEFAULT 30"
+        )
+      }
+    }
+
     @Volatile
     private var INSTANCE: AppDatabase? = null
 
@@ -70,7 +90,7 @@ abstract class AppDatabase : RoomDatabase() {
           AppDatabase::class.java,
           "mathwake_database"
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
           .build()
         INSTANCE = instance
         instance

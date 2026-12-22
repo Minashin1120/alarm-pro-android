@@ -26,6 +26,8 @@ import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2Manager
+import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -162,6 +164,14 @@ class AlarmService : Service() {
   private var cachedThirdSleepEnabled: Boolean = false
   private var cachedThirdSleepIntervalMinutes: Int = 5
   private var cachedThirdSleepRepeatCount: Int = 3
+  private var cachedVibrate: Boolean = true
+  private var cachedAntiOversleepV2Enabled: Boolean = false
+  private var cachedAntiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES
+  private var cachedAntiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS
+  private var cachedAntiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES
+  private var cachedAntiOversleepV2SessionId: Long = 0L
+  private var cachedAntiOversleepV2RetriggerCount: Int = 0
+  private var cachedIsTestAlarm: Boolean = false
   private var systemAudioStateSaved: Boolean = false
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -247,6 +257,30 @@ class AlarmService : Service() {
         AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
         AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
       ),
+      antiOversleepV2Enabled = intent.getBooleanExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED,
+        false
+      ),
+      antiOversleepV2InactivityMinutes = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES,
+        AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES
+      ),
+      antiOversleepV2ConfirmSeconds = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
+        AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS
+      ),
+      antiOversleepV2MonitorMinutes = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
+        AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES
+      ),
+      antiOversleepV2SessionId = intent.getLongExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID,
+        0L
+      ),
+      antiOversleepV2RetriggerCount = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
+        0
+      ),
     )
     val baseResolvedPayload = rawPayload.reconcileWithActiveSession(
       AntiOversleepManager.getActiveSession(this)
@@ -295,14 +329,22 @@ class AlarmService : Service() {
     cachedThirdSleepEnabled = resolvedPayload.thirdSleepEnabled
     cachedThirdSleepIntervalMinutes = resolvedPayload.thirdSleepIntervalMinutes
     cachedThirdSleepRepeatCount = resolvedPayload.thirdSleepRepeatCount
+    cachedVibrate = resolvedPayload.vibrate
+    cachedAntiOversleepV2Enabled = resolvedPayload.antiOversleepV2Enabled
+    cachedAntiOversleepV2InactivityMinutes = resolvedPayload.antiOversleepV2InactivityMinutes
+    cachedAntiOversleepV2ConfirmSeconds = resolvedPayload.antiOversleepV2ConfirmSeconds
+    cachedAntiOversleepV2MonitorMinutes = resolvedPayload.antiOversleepV2MonitorMinutes
+    cachedAntiOversleepV2SessionId = resolvedPayload.antiOversleepV2SessionId
+    cachedAntiOversleepV2RetriggerCount = resolvedPayload.antiOversleepV2RetriggerCount
     val shouldVibrate = resolvedPayload.vibrate
-    val isTestAlarm = cachedAntiOversleepSessionId <= 0L && (
+    val isTestAlarm = cachedAntiOversleepSessionId <= 0L && cachedAntiOversleepV2SessionId <= 0L && (
       intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false) ||
         alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID ||
         alarmId <= 0L
       )
+    cachedIsTestAlarm = isTestAlarm
 
-    if (!isTestAlarm && cachedAntiOversleepSessionId <= 0L) {
+    if (!isTestAlarm && cachedAntiOversleepSessionId <= 0L && cachedAntiOversleepV2SessionId <= 0L) {
       RebootRecoveryManager.recordRingingAlarm(
         context = this,
         alarmId = alarmId,
@@ -314,7 +356,7 @@ class AlarmService : Service() {
         vibrate = shouldVibrate,
         qrRequired = cachedQrRequired,
       )
-    } else if (cachedAntiOversleepSessionId > 0L) {
+    } else if (cachedAntiOversleepSessionId > 0L || cachedAntiOversleepV2SessionId > 0L) {
       // Anti-oversleep sessions manage their own reboot policy independently.
       RebootRecoveryManager.clearRingingAlarm(this)
     }
@@ -427,6 +469,26 @@ class AlarmService : Service() {
           AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
           cachedThirdSleepRepeatCount
         )
+        putExtra(AlarmScheduler.EXTRA_VIBRATE, cachedVibrate)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, cachedAntiOversleepV2Enabled)
+        putExtra(
+          AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES,
+          cachedAntiOversleepV2InactivityMinutes
+        )
+        putExtra(
+          AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
+          cachedAntiOversleepV2ConfirmSeconds
+        )
+        putExtra(
+          AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
+          cachedAntiOversleepV2MonitorMinutes
+        )
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, cachedAntiOversleepV2SessionId)
+        putExtra(
+          AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
+          cachedAntiOversleepV2RetriggerCount
+        )
+        putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, cachedIsTestAlarm)
       }
       startActivity(intent)
     } catch (e: Exception) {
@@ -470,6 +532,26 @@ class AlarmService : Service() {
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, cachedThirdSleepEnabled)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, cachedThirdSleepIntervalMinutes)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, cachedThirdSleepRepeatCount)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, cachedVibrate)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, cachedAntiOversleepV2Enabled)
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES,
+        cachedAntiOversleepV2InactivityMinutes
+      )
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
+        cachedAntiOversleepV2ConfirmSeconds
+      )
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
+        cachedAntiOversleepV2MonitorMinutes
+      )
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, cachedAntiOversleepV2SessionId)
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
+        cachedAntiOversleepV2RetriggerCount
+      )
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, cachedIsTestAlarm)
     }
 
     val pendingIntent = PendingIntent.getActivity(
@@ -480,10 +562,13 @@ class AlarmService : Service() {
     )
 
     val stageLabel = if (antiOversleepStage == "THIRD_SLEEP") "三度寝対策" else "二度寝対策"
-    val title = if (antiOversleepSessionId > 0L && antiOversleepStep > 0 && antiOversleepTotal > 0) {
-      "【MathWake】${stageLabel}アラーム鳴動中（$antiOversleepStep/${antiOversleepTotal}回目）！"
-    } else {
-      "【MathWake】アラーム鳴動中！"
+    val title = when {
+      cachedAntiOversleepV2SessionId > 0L ->
+        "【MathWake】二度寝対策v2 再鳴動中（${cachedAntiOversleepV2RetriggerCount.coerceAtLeast(1)}回目）！"
+      antiOversleepSessionId > 0L && antiOversleepStep > 0 && antiOversleepTotal > 0 ->
+        "【MathWake】${stageLabel}アラーム鳴動中（$antiOversleepStep/${antiOversleepTotal}回目）！"
+      else ->
+        "【MathWake】アラーム鳴動中！"
     }
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -677,7 +762,7 @@ class AlarmService : Service() {
 
     // Remove the accessibility fallback again so payment apps stop warning while idle,
     // except while an anti-oversleep lock session still needs Settings/Uninstall blocking.
-    if (!AntiOversleepManager.isLocked(this)) {
+    if (!AntiOversleepManager.isLocked(this) && !AntiOversleepV2Manager.isActive(this)) {
       AccessibilityController.disable(this)
     }
     AntiOversleepLockdownController.syncWithSession(this)

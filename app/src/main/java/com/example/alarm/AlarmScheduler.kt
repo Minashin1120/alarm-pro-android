@@ -32,6 +32,12 @@ object AlarmScheduler {
   const val EXTRA_THIRD_SLEEP_ENABLED = "extra_third_sleep_enabled"
   const val EXTRA_THIRD_SLEEP_INTERVAL_MINUTES = "extra_third_sleep_interval_minutes"
   const val EXTRA_THIRD_SLEEP_REPEAT_COUNT = "extra_third_sleep_repeat_count"
+  const val EXTRA_ANTI_OVERSLEEP_V2_ENABLED = "extra_anti_oversleep_v2_enabled"
+  const val EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES = "extra_anti_oversleep_v2_inactivity_minutes"
+  const val EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS = "extra_anti_oversleep_v2_confirm_seconds"
+  const val EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES = "extra_anti_oversleep_v2_monitor_minutes"
+  const val EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID = "extra_anti_oversleep_v2_session_id"
+  const val EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT = "extra_anti_oversleep_v2_retrigger_count"
   const val EXTRA_TRIGGER_ID = "extra_trigger_id"
   const val EXTRA_IS_FOCUS_RECLAIM = "extra_is_focus_reclaim"
   const val EXTRA_IS_TEST_ALARM = "extra_is_test_alarm"
@@ -77,6 +83,10 @@ object AlarmScheduler {
       putExtra(EXTRA_THIRD_SLEEP_ENABLED, alarm.antiOversleepEnabled && alarm.thirdSleepEnabled)
       putExtra(EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, alarm.thirdSleepIntervalMinutes)
       putExtra(EXTRA_THIRD_SLEEP_REPEAT_COUNT, alarm.thirdSleepRepeatCount)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_ENABLED, alarm.antiOversleepV2Enabled)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, alarm.antiOversleepV2InactivityMinutes)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, alarm.antiOversleepV2ConfirmSeconds)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, alarm.antiOversleepV2MonitorMinutes)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(
@@ -119,6 +129,10 @@ object AlarmScheduler {
       putExtra(EXTRA_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
       putExtra(EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
       putExtra(EXTRA_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_ENABLED, session.antiOversleepV2Enabled)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, session.antiOversleepV2InactivityMinutes)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, session.antiOversleepV2ConfirmSeconds)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, session.antiOversleepV2MonitorMinutes)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(
@@ -295,6 +309,7 @@ object AlarmScheduler {
       putExtra(EXTRA_QR_REQUIRED, alarm.qrRequired)
       // Do not trigger anti-oversleep lock during a manual test run.
       putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, false)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_ENABLED, false)
       putExtra(EXTRA_IS_TEST_ALARM, true)
     }
 

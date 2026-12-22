@@ -14,6 +14,7 @@ import android.view.accessibility.AccessibilityEvent
 import com.example.MainActivity
 import com.example.util.AccessibilityController
 import com.example.util.AntiOversleepManager
+import com.example.util.AntiOversleepV2Manager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -87,7 +88,8 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
     val isRinging = AlarmService.isAlarmActive
-    val isAntiOversleepLocked = AntiOversleepManager.isLocked(this)
+    val isAntiOversleepLocked = AntiOversleepManager.isLocked(this) ||
+      AntiOversleepV2Manager.isActive(this)
     if (!isRinging && !isAntiOversleepLocked) return
 
     val pkg = event?.packageName?.toString()
@@ -145,6 +147,10 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       activePowerMenuBlock = false
       removeSettingsBlocker()
       removePowerBlocker()
+      // Also record unlocked software activity for v2 monitoring when switching normal apps.
+      if (!isSystemUiPackage(event.packageName) && AntiOversleepV2Manager.isActive(this)) {
+        AntiOversleepV2Manager.recordSoftwareActivity(this)
+      }
     }
   }
 
@@ -173,9 +179,11 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   }
 
   private fun reenableIfStillLocked() {
-    if (AlarmService.isAlarmActive || AntiOversleepManager.isLocked(this)) {
+    if (isLockdownActive()) {
       AccessibilityController.scheduleReenableIfNeeded(this) {
-        AlarmService.isAlarmActive || AntiOversleepManager.isLocked(applicationContext)
+        AlarmService.isAlarmActive ||
+          AntiOversleepManager.isLocked(applicationContext) ||
+          AntiOversleepV2Manager.isActive(applicationContext)
       }
     }
   }
@@ -187,7 +195,8 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       while (isActive) {
         val isRinging = AlarmService.isAlarmActive
         val isAntiOversleepLocked =
-          AntiOversleepManager.isLocked(this@PowerMenuBlockerAccessibilityService)
+          AntiOversleepManager.isLocked(this@PowerMenuBlockerAccessibilityService) ||
+            AntiOversleepV2Manager.isActive(this@PowerMenuBlockerAccessibilityService)
         val now = SystemClock.uptimeMillis()
 
         if (settingsBlockerView != null && now >= settingsBlockerHideAt) {
@@ -363,12 +372,14 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   }
 
   private fun isLockdownActive(): Boolean =
-    AlarmService.isAlarmActive || AntiOversleepManager.isLocked(this)
+    AlarmService.isAlarmActive ||
+      AntiOversleepManager.isLocked(this) ||
+      AntiOversleepV2Manager.isActive(this)
 
   private fun returnToMathWake(isRinging: Boolean) {
     if (isRinging && AlarmService.isAlarmActive) {
       AlarmService.notifyActivityPaused(this)
-    } else if (AntiOversleepManager.isLocked(this)) {
+    } else if (AntiOversleepManager.isLocked(this) || AntiOversleepV2Manager.isActive(this)) {
       launchAntiOversleepLockScreen()
     }
   }

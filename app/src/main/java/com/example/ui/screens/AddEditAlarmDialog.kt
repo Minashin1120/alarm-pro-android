@@ -90,6 +90,7 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.CameraPermission
 import com.example.util.QrUnlockManager
 
@@ -146,6 +147,33 @@ fun AddEditAlarmDialog(
       AntiOversleepStateMachine.clampRepeatCount(
         initialAlarm?.thirdSleepRepeatCount
           ?: AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
+      )
+    )
+  }
+  var antiOversleepV2Enabled by remember(alarmKey) {
+    mutableStateOf(initialAlarm?.antiOversleepV2Enabled ?: false)
+  }
+  var antiOversleepV2InactivityMinutes by remember(alarmKey) {
+    mutableIntStateOf(
+      AntiOversleepV2StateMachine.clampInactivityMinutes(
+        initialAlarm?.antiOversleepV2InactivityMinutes
+          ?: AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES
+      )
+    )
+  }
+  var antiOversleepV2ConfirmSeconds by remember(alarmKey) {
+    mutableIntStateOf(
+      AntiOversleepV2StateMachine.clampConfirmSeconds(
+        initialAlarm?.antiOversleepV2ConfirmSeconds
+          ?: AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS
+      )
+    )
+  }
+  var antiOversleepV2MonitorMinutes by remember(alarmKey) {
+    mutableIntStateOf(
+      AntiOversleepV2StateMachine.clampMonitorMinutes(
+        initialAlarm?.antiOversleepV2MonitorMinutes
+          ?: AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES
       )
     )
   }
@@ -1047,6 +1075,27 @@ fun AddEditAlarmDialog(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        // 5.6. Anti-oversleep v2 (physical + software inactivity wake-check)
+        AntiOversleepV2SettingsCard(
+          enabled = antiOversleepV2Enabled,
+          inactivityMinutes = antiOversleepV2InactivityMinutes,
+          confirmSeconds = antiOversleepV2ConfirmSeconds,
+          monitorMinutes = antiOversleepV2MonitorMinutes,
+          onEnabledChange = { antiOversleepV2Enabled = it },
+          onInactivityMinutesChange = { mins ->
+            antiOversleepV2InactivityMinutes = mins
+            if (antiOversleepV2MonitorMinutes < mins) {
+              antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(mins)
+            }
+          },
+          onConfirmSecondsChange = { antiOversleepV2ConfirmSeconds = it },
+          onMonitorMinutesChange = { mins ->
+            antiOversleepV2MonitorMinutes = mins.coerceAtLeast(antiOversleepV2InactivityMinutes)
+          },
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+
         // 6. Volume Configuration Card (with Device Volume Respect toggle)
         Card(
           modifier = Modifier.fillMaxWidth(),
@@ -1234,7 +1283,13 @@ fun AddEditAlarmDialog(
                 antiOversleepRepeatCount = antiOversleepRepeatCount,
                 thirdSleepEnabled = antiOversleepEnabled && thirdSleepEnabled,
                 thirdSleepIntervalMinutes = thirdSleepIntervalMinutes,
-                thirdSleepRepeatCount = thirdSleepRepeatCount
+                thirdSleepRepeatCount = thirdSleepRepeatCount,
+                antiOversleepV2Enabled = antiOversleepV2Enabled,
+                antiOversleepV2InactivityMinutes = antiOversleepV2InactivityMinutes,
+                antiOversleepV2ConfirmSeconds = antiOversleepV2ConfirmSeconds,
+                antiOversleepV2MonitorMinutes = antiOversleepV2MonitorMinutes.coerceAtLeast(
+                  antiOversleepV2InactivityMinutes
+                ),
               )
               onSave(alarm)
             },

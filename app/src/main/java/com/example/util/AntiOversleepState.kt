@@ -65,6 +65,10 @@ data class AntiOversleepSession(
   val thirdSleepEnabled: Boolean = false,
   val thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
   val thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
+  val antiOversleepV2Enabled: Boolean = false,
+  val antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+  val antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+  val antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
 ) {
   /** Number of follow-up alarms already dismissed in the current stage. */
   val completedRepeats: Int
@@ -153,6 +157,10 @@ object AntiOversleepStateMachine {
     thirdSleepEnabled: Boolean = false,
     thirdSleepIntervalMinutes: Int = DEFAULT_INTERVAL_MINUTES,
     thirdSleepRepeatCount: Int = DEFAULT_REPEAT_COUNT,
+    antiOversleepV2Enabled: Boolean = false,
+    antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+    antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+    antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
   ): AntiOversleepSession? {
     if (existing != null) return null
     val safeInterval = clampIntervalMinutes(intervalMinutes)
@@ -180,6 +188,16 @@ object AntiOversleepStateMachine {
       thirdSleepEnabled = thirdSleepEnabled,
       thirdSleepIntervalMinutes = safeThirdInterval,
       thirdSleepRepeatCount = safeThirdRepeats,
+      antiOversleepV2Enabled = antiOversleepV2Enabled,
+      antiOversleepV2InactivityMinutes = AntiOversleepV2StateMachine.clampInactivityMinutes(
+        antiOversleepV2InactivityMinutes
+      ),
+      antiOversleepV2ConfirmSeconds = AntiOversleepV2StateMachine.clampConfirmSeconds(
+        antiOversleepV2ConfirmSeconds
+      ),
+      antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(
+        antiOversleepV2MonitorMinutes
+      ),
     )
   }
 

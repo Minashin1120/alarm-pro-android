@@ -13,6 +13,7 @@ import com.example.data.AppDatabase
 import com.example.data.model.AlarmEntity
 import com.example.data.repository.AlarmRepository
 import com.example.util.AntiOversleepManager
+import com.example.util.AntiOversleepV2Manager
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -68,8 +69,13 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun isAppLocked(): Boolean {
+    val app = getApplication<Application>()
+    return AntiOversleepManager.isLocked(app) || AntiOversleepV2Manager.isActive(app)
+  }
+
   fun saveAlarm(alarm: AlarmEntity) {
-    if (AntiOversleepManager.isLocked(getApplication())) return
+    if (isAppLocked()) return
     viewModelScope.launch {
       if (alarm.id == 0L) {
         val newId = repository.insert(alarm)
@@ -89,7 +95,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun toggleAlarm(alarm: AlarmEntity, enabled: Boolean) {
-    if (AntiOversleepManager.isLocked(getApplication())) return
+    if (isAppLocked()) return
     viewModelScope.launch {
       val updated = alarm.copy(isEnabled = enabled)
       repository.update(updated)
@@ -102,7 +108,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun deleteAlarm(alarm: AlarmEntity) {
-    if (AntiOversleepManager.isLocked(getApplication())) return
+    if (isAppLocked()) return
     viewModelScope.launch {
       AlarmScheduler.cancelAlarm(getApplication(), alarm)
       repository.delete(alarm)
@@ -110,7 +116,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun restoreAlarm(alarm: AlarmEntity) {
-    if (AntiOversleepManager.isLocked(getApplication())) return
+    if (isAppLocked()) return
     viewModelScope.launch {
       val restoredId = repository.insert(alarm)
       val restored = alarm.copy(id = restoredId)
@@ -121,7 +127,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testAlarm(context: Context, alarm: AlarmEntity) {
-    if (AntiOversleepManager.isLocked(getApplication()) || AlarmService.isAlarmActive) return
+    if (isAppLocked() || AlarmService.isAlarmActive) return
     val triggerId = AlarmScheduler.nextTriggerId()
     // Immediate test: Start service and launch ActiveAlarmActivity
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
@@ -167,7 +173,12 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testLockScreenAlarm(context: Context, alarm: AlarmEntity) {
-    if (AntiOversleepManager.isLocked(getApplication()) || AlarmService.isAlarmActive) return
+    if (isAppLocked() || AlarmService.isAlarmActive) return
     AlarmScheduler.scheduleLockScreenTest(context, alarm, 5)
+  }
+
+  fun testAntiOversleepV2WakeCheck(context: Context, alarm: AlarmEntity) {
+    if (isAppLocked() || AlarmService.isAlarmActive) return
+    AntiOversleepV2Manager.scheduleTestWakeCheck(context, alarm, 5)
   }
 }

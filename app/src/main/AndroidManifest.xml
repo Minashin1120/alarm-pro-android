@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -62,10 +63,30 @@
             android:screenOrientation="portrait"
             android:theme="@style/Theme.MyApplication" />
 
+        <activity
+            android:name=".WakeCheckActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:showForAllUsers="true"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.MyApplication" />
+
         <service
             android:name=".alarm.AlarmService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <service
+            android:name=".alarm.AntiOversleepV2MonitorService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Monitors physical device motion and screen interaction after alarm dismissal to detect oversleeping and issue a wake-up confirmation check." />
+        </service>
 
         <service
             android:name=".alarm.PowerMenuBlockerAccessibilityService"
@@ -84,6 +105,16 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="com.aistudio.mathwake.ACTION_ALARM_TRIGGER" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".alarm.AntiOversleepV2Receiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.aistudio.mathwake.ACTION_V2_EVALUATE_TICK" />
+                <action android:name="com.aistudio.mathwake.ACTION_V2_CONFIRM_TIMEOUT" />
+                <action android:name="com.aistudio.mathwake.ACTION_V2_TEST_WAKE_CHECK" />
             </intent-filter>
         </receiver>
 

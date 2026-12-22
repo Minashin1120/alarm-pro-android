@@ -11,6 +11,7 @@ import com.example.data.model.AlarmEntity
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -155,6 +156,22 @@ class AlarmReceiver : BroadcastReceiver() {
         AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT,
         AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT
       ),
+      antiOversleepV2Enabled = intent.getBooleanExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED,
+        false
+      ),
+      antiOversleepV2InactivityMinutes = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES,
+        AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES
+      ),
+      antiOversleepV2ConfirmSeconds = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
+        AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS
+      ),
+      antiOversleepV2MonitorMinutes = intent.getIntExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
+        AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES
+      ),
     )
   }
 
@@ -209,6 +226,10 @@ class AlarmReceiver : BroadcastReceiver() {
         thirdSleepEnabled = payload.thirdSleepEnabled,
         thirdSleepIntervalMinutes = payload.thirdSleepIntervalMinutes,
         thirdSleepRepeatCount = payload.thirdSleepRepeatCount,
+        antiOversleepV2Enabled = payload.antiOversleepV2Enabled,
+        antiOversleepV2InactivityMinutes = payload.antiOversleepV2InactivityMinutes,
+        antiOversleepV2ConfirmSeconds = payload.antiOversleepV2ConfirmSeconds,
+        antiOversleepV2MonitorMinutes = payload.antiOversleepV2MonitorMinutes,
       )
       if (started != null) {
         activeSessionId = started.sessionId
@@ -261,6 +282,19 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, activeThirdSleepEnabled)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, activeThirdSleepIntervalMinutes)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, activeThirdSleepRepeatCount)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, payload.antiOversleepV2Enabled)
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES,
+        payload.antiOversleepV2InactivityMinutes
+      )
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
+        payload.antiOversleepV2ConfirmSeconds
+      )
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
+        payload.antiOversleepV2MonitorMinutes
+      )
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
 
@@ -292,6 +326,20 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, activeThirdSleepEnabled)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, activeThirdSleepIntervalMinutes)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, activeThirdSleepRepeatCount)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, payload.antiOversleepV2Enabled)
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES,
+        payload.antiOversleepV2InactivityMinutes
+      )
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
+        payload.antiOversleepV2ConfirmSeconds
+      )
+      putExtra(
+        AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
+        payload.antiOversleepV2MonitorMinutes
+      )
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, payload.vibrate)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
     try {

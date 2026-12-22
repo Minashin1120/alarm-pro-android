@@ -52,6 +52,10 @@ object AntiOversleepManager {
   private const val KEY_THIRD_SLEEP_ENABLED = "third_sleep_enabled"
   private const val KEY_THIRD_SLEEP_INTERVAL_MINUTES = "third_sleep_interval_minutes"
   private const val KEY_THIRD_SLEEP_REPEAT_COUNT = "third_sleep_repeat_count"
+  private const val KEY_V2_ENABLED = "v2_enabled"
+  private const val KEY_V2_INACTIVITY_MINUTES = "v2_inactivity_minutes"
+  private const val KEY_V2_CONFIRM_SECONDS = "v2_confirm_seconds"
+  private const val KEY_V2_MONITOR_MINUTES = "v2_monitor_minutes"
 
   @Synchronized
   fun getActiveSession(context: Context): AntiOversleepSession? {
@@ -116,6 +120,16 @@ object AntiOversleepManager {
       thirdSleepRepeatCount = AntiOversleepStateMachine.clampRepeatCount(
         prefs.getInt(KEY_THIRD_SLEEP_REPEAT_COUNT, AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT)
       ),
+      antiOversleepV2Enabled = prefs.getBoolean(KEY_V2_ENABLED, false),
+      antiOversleepV2InactivityMinutes = AntiOversleepV2StateMachine.clampInactivityMinutes(
+        prefs.getInt(KEY_V2_INACTIVITY_MINUTES, AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES)
+      ),
+      antiOversleepV2ConfirmSeconds = AntiOversleepV2StateMachine.clampConfirmSeconds(
+        prefs.getInt(KEY_V2_CONFIRM_SECONDS, AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS)
+      ),
+      antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(
+        prefs.getInt(KEY_V2_MONITOR_MINUTES, AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES)
+      ),
     )
   }
 
@@ -141,6 +155,10 @@ object AntiOversleepManager {
     thirdSleepEnabled: Boolean = false,
     thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
     thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
+    antiOversleepV2Enabled: Boolean = false,
+    antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+    antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+    antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
   ): AntiOversleepSession? {
     val existing = getActiveSession(context)
     val now = System.currentTimeMillis()
@@ -162,6 +180,10 @@ object AntiOversleepManager {
       thirdSleepEnabled = thirdSleepEnabled,
       thirdSleepIntervalMinutes = thirdSleepIntervalMinutes,
       thirdSleepRepeatCount = thirdSleepRepeatCount,
+      antiOversleepV2Enabled = antiOversleepV2Enabled,
+      antiOversleepV2InactivityMinutes = antiOversleepV2InactivityMinutes,
+      antiOversleepV2ConfirmSeconds = antiOversleepV2ConfirmSeconds,
+      antiOversleepV2MonitorMinutes = antiOversleepV2MonitorMinutes,
     ) ?: return null
 
     persistSession(context, created)
@@ -214,7 +236,24 @@ object AntiOversleepManager {
       clearSession(context)
       AlarmScheduler.cancelAntiOversleepFollowup(context)
       cancelWaitingNotification(context)
-      AntiOversleepLockdownController.syncWithSession(context)
+      if (current.antiOversleepV2Enabled) {
+        AntiOversleepV2Manager.startFromAlarmDismissal(
+          context = context,
+          sourceAlarmId = current.sourceAlarmId,
+          label = current.label,
+          difficulty = current.difficulty,
+          requiredCorrectCount = current.requiredCorrectCount,
+          useDeviceVolume = current.useDeviceVolume,
+          volumePercent = current.volumePercent,
+          vibrate = current.vibrate,
+          qrRequired = current.qrRequired,
+          inactivityMinutes = current.antiOversleepV2InactivityMinutes,
+          confirmSeconds = current.antiOversleepV2ConfirmSeconds,
+          monitorMinutes = current.antiOversleepV2MonitorMinutes,
+        )
+      } else {
+        AntiOversleepLockdownController.syncWithSession(context)
+      }
       return null
     }
 
@@ -347,6 +386,10 @@ object AntiOversleepManager {
         putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
         putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
         putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, session.antiOversleepV2Enabled)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, session.antiOversleepV2InactivityMinutes)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, session.antiOversleepV2ConfirmSeconds)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, session.antiOversleepV2MonitorMinutes)
       }
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -380,6 +423,10 @@ object AntiOversleepManager {
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
       putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, session.antiOversleepV2Enabled)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, session.antiOversleepV2InactivityMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, session.antiOversleepV2ConfirmSeconds)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, session.antiOversleepV2MonitorMinutes)
     }
     try {
       appContext.startActivity(activityIntent)
@@ -413,6 +460,10 @@ object AntiOversleepManager {
       .putBoolean(KEY_THIRD_SLEEP_ENABLED, session.thirdSleepEnabled)
       .putInt(KEY_THIRD_SLEEP_INTERVAL_MINUTES, session.thirdSleepIntervalMinutes)
       .putInt(KEY_THIRD_SLEEP_REPEAT_COUNT, session.thirdSleepRepeatCount)
+      .putBoolean(KEY_V2_ENABLED, session.antiOversleepV2Enabled)
+      .putInt(KEY_V2_INACTIVITY_MINUTES, session.antiOversleepV2InactivityMinutes)
+      .putInt(KEY_V2_CONFIRM_SECONDS, session.antiOversleepV2ConfirmSeconds)
+      .putInt(KEY_V2_MONITOR_MINUTES, session.antiOversleepV2MonitorMinutes)
       .commit()
   }
 

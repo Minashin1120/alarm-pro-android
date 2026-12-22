@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import com.example.data.AppDatabase
 import com.example.util.AntiOversleepManager
+import com.example.util.AntiOversleepV2Manager
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +24,10 @@ class BootReceiver : BroadcastReceiver() {
           // reboot-recovery preference (defaults to discarding without retrying).
           try {
             AntiOversleepManager.recoverAfterBoot(appContext)
+          } catch (_: Exception) {
+          }
+          try {
+            AntiOversleepV2Manager.recoverAfterBoot(appContext)
           } catch (_: Exception) {
           }
           try {

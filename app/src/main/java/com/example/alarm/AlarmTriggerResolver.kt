@@ -5,6 +5,7 @@ import com.example.math.MathProblemGenerator
 import com.example.util.AntiOversleepSession
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.RingingAlarmSnapshot
 
 /**
@@ -30,6 +31,12 @@ data class AlarmTriggerPayload(
   val thirdSleepEnabled: Boolean = false,
   val thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
   val thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
+  val antiOversleepV2Enabled: Boolean = false,
+  val antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+  val antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+  val antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
+  val antiOversleepV2SessionId: Long = 0L,
+  val antiOversleepV2RetriggerCount: Int = 0,
 ) {
   /**
    * If an anti-oversleep session is currently ringing, enforce its authoritative configuration
@@ -76,6 +83,16 @@ data class AlarmTriggerPayload(
         thirdSleepRepeatCount = AntiOversleepStateMachine.clampRepeatCount(
           alarm.thirdSleepRepeatCount
         ),
+        antiOversleepV2Enabled = alarm.antiOversleepV2Enabled,
+        antiOversleepV2InactivityMinutes = AntiOversleepV2StateMachine.clampInactivityMinutes(
+          alarm.antiOversleepV2InactivityMinutes
+        ),
+        antiOversleepV2ConfirmSeconds = AntiOversleepV2StateMachine.clampConfirmSeconds(
+          alarm.antiOversleepV2ConfirmSeconds
+        ),
+        antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(
+          alarm.antiOversleepV2MonitorMinutes
+        ),
       )
     }
 
@@ -102,6 +119,10 @@ data class AlarmTriggerPayload(
         thirdSleepEnabled = session.thirdSleepEnabled,
         thirdSleepIntervalMinutes = session.thirdSleepIntervalMinutes,
         thirdSleepRepeatCount = session.thirdSleepRepeatCount,
+        antiOversleepV2Enabled = session.antiOversleepV2Enabled,
+        antiOversleepV2InactivityMinutes = session.antiOversleepV2InactivityMinutes,
+        antiOversleepV2ConfirmSeconds = session.antiOversleepV2ConfirmSeconds,
+        antiOversleepV2MonitorMinutes = session.antiOversleepV2MonitorMinutes,
       )
     }
 
@@ -242,6 +263,8 @@ object AlarmTriggerResolver {
           antiOversleepSessionId = 0L,
           antiOversleepStep = -1,
           antiOversleepTotal = 0,
+          antiOversleepV2Enabled = false,
+          antiOversleepV2SessionId = 0L,
         ),
         shouldStartAntiOversleepSession = false,
         postFireAction = AlarmPostFireAction.None,
@@ -325,6 +348,14 @@ data class ActiveAlarmParams(
   val thirdSleepEnabled: Boolean = false,
   val thirdSleepIntervalMinutes: Int = AntiOversleepStateMachine.DEFAULT_INTERVAL_MINUTES,
   val thirdSleepRepeatCount: Int = AntiOversleepStateMachine.DEFAULT_REPEAT_COUNT,
+  val vibrate: Boolean = true,
+  val isTestAlarm: Boolean = false,
+  val antiOversleepV2Enabled: Boolean = false,
+  val antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+  val antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+  val antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
+  val antiOversleepV2SessionId: Long = 0L,
+  val antiOversleepV2RetriggerCount: Int = 0,
 ) {
   fun hasSameAlarmConfig(other: ActiveAlarmParams): Boolean {
     return alarmId == other.alarmId &&
@@ -341,7 +372,13 @@ data class ActiveAlarmParams(
       antiOversleepStage == other.antiOversleepStage &&
       thirdSleepEnabled == other.thirdSleepEnabled &&
       thirdSleepIntervalMinutes == other.thirdSleepIntervalMinutes &&
-      thirdSleepRepeatCount == other.thirdSleepRepeatCount
+      thirdSleepRepeatCount == other.thirdSleepRepeatCount &&
+      antiOversleepV2Enabled == other.antiOversleepV2Enabled &&
+      antiOversleepV2InactivityMinutes == other.antiOversleepV2InactivityMinutes &&
+      antiOversleepV2ConfirmSeconds == other.antiOversleepV2ConfirmSeconds &&
+      antiOversleepV2MonitorMinutes == other.antiOversleepV2MonitorMinutes &&
+      antiOversleepV2SessionId == other.antiOversleepV2SessionId &&
+      antiOversleepV2RetriggerCount == other.antiOversleepV2RetriggerCount
   }
 
   /**
@@ -367,6 +404,7 @@ data class ActiveAlarmParams(
       requiredCount = activeSession.requiredCorrectCount.coerceAtLeast(1),
       useDeviceVolume = activeSession.useDeviceVolume,
       volumePercent = activeSession.volumePercent.coerceIn(0, 100),
+      vibrate = activeSession.vibrate,
       qrRequired = activeSession.qrRequired,
       antiOversleepSessionId = activeSession.sessionId,
       antiOversleepStep = resolvedStep,
@@ -376,6 +414,10 @@ data class ActiveAlarmParams(
       thirdSleepEnabled = activeSession.thirdSleepEnabled,
       thirdSleepIntervalMinutes = activeSession.thirdSleepIntervalMinutes,
       thirdSleepRepeatCount = activeSession.thirdSleepRepeatCount,
+      antiOversleepV2Enabled = activeSession.antiOversleepV2Enabled,
+      antiOversleepV2InactivityMinutes = activeSession.antiOversleepV2InactivityMinutes,
+      antiOversleepV2ConfirmSeconds = activeSession.antiOversleepV2ConfirmSeconds,
+      antiOversleepV2MonitorMinutes = activeSession.antiOversleepV2MonitorMinutes,
     )
   }
 }
@@ -420,6 +462,11 @@ object ActiveAlarmIntentDecider {
       ) {
         return false
       }
+    }
+    if (current.antiOversleepV2SessionId > 0L &&
+      incoming.antiOversleepV2SessionId != current.antiOversleepV2SessionId
+    ) {
+      return false
     }
     if (incoming.triggerId > 0L && current.triggerId > 0L) {
       return incoming.triggerId != current.triggerId
