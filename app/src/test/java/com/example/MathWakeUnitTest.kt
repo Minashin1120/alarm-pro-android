@@ -932,7 +932,7 @@ class MathWakeUnitTest {
 
   @Test
   fun testActiveAlarmIntentDecider_appliesNewAlarmWithSameLabelAndIgnoresFocusReclaim() {
-    val currentHardQr = ActiveAlarmParams(
+    val currentHardNoQr = ActiveAlarmParams(
       alarmId = 1L,
       triggerId = 1001L,
       label = "朝の起床",
@@ -940,27 +940,37 @@ class MathWakeUnitTest {
       requiredCount = 3,
       useDeviceVolume = false,
       volumePercent = 85,
-      qrRequired = true,
+      qrRequired = false,
       antiOversleepSessionId = 0L,
       antiOversleepStep = -1,
       antiOversleepTotal = 0,
       antiOversleepIntervalMinutes = 0,
       launchNonce = 1L,
     )
-    val incomingEasyNoQr = currentHardQr.copy(
+    val incomingEasyNoQr = currentHardNoQr.copy(
       alarmId = 2L,
       triggerId = 1002L,
       baseDifficulty = MathProblemGenerator.DIFF_EASY,
       qrRequired = false,
       launchNonce = 2L,
     )
+    val incomingEasyQr = incomingEasyNoQr.copy(qrRequired = true)
 
-    // New trigger with the same default label ("朝の起床") MUST replace old HARD/QR params.
+    // New trigger with the same default label ("朝の起床") MUST replace old params when it does
+    // not downgrade an active QR-required alarm.
     assertTrue(
       ActiveAlarmIntentDecider.shouldApplyIncoming(
-        current = currentHardQr,
+        current = currentHardNoQr,
         hasDismissed = false,
         incoming = incomingEasyNoQr,
+        isFocusReclaim = false,
+      )
+    )
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentHardNoQr,
+        hasDismissed = false,
+        incoming = incomingEasyQr,
         isFocusReclaim = false,
       )
     )
@@ -968,9 +978,9 @@ class MathWakeUnitTest {
     // Duplicate delivery of the exact same trigger (e.g. startActivity + fullScreenIntent) keeps streak.
     assertFalse(
       ActiveAlarmIntentDecider.shouldApplyIncoming(
-        current = currentHardQr,
+        current = currentHardNoQr,
         hasDismissed = false,
-        incoming = currentHardQr.copy(launchNonce = 3L),
+        incoming = currentHardNoQr.copy(launchNonce = 3L),
         isFocusReclaim = false,
       )
     )
@@ -980,7 +990,7 @@ class MathWakeUnitTest {
       ActiveAlarmIntentDecider.shouldApplyIncoming(
         current = incomingEasyNoQr,
         hasDismissed = false,
-        incoming = currentHardQr,
+        incoming = currentHardNoQr,
         isFocusReclaim = true,
       )
     )
@@ -988,9 +998,9 @@ class MathWakeUnitTest {
     // After dismissal, a genuinely new alarm trigger must still be applied.
     assertTrue(
       ActiveAlarmIntentDecider.shouldApplyIncoming(
-        current = currentHardQr,
+        current = currentHardNoQr.copy(qrRequired = true),
         hasDismissed = true,
-        incoming = currentHardQr.copy(launchNonce = 4L),
+        incoming = incomingEasyNoQr.copy(launchNonce = 4L),
         isFocusReclaim = false,
       )
     )
@@ -998,9 +1008,9 @@ class MathWakeUnitTest {
     // Legacy/external intent without triggerId still updates when difficulty or QR differs.
     assertTrue(
       ActiveAlarmIntentDecider.shouldApplyIncoming(
-        current = currentHardQr.copy(triggerId = 0L),
+        current = currentHardNoQr.copy(triggerId = 0L),
         hasDismissed = false,
-        incoming = incomingEasyNoQr.copy(triggerId = 0L),
+        incoming = incomingEasyQr.copy(triggerId = 0L),
         isFocusReclaim = false,
       )
     )
