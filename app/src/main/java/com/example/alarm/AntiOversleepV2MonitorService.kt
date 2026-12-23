@@ -37,6 +37,7 @@ import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2Phase
 import com.example.util.AntiOversleepV2Session
 import com.example.util.AntiOversleepV2TickResult
+import com.example.util.LiveUpdatesHelper
 import com.example.util.PhysicalMotionFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -424,15 +425,44 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
         "計算問題を解いてアラームを停止してください"
     }
 
-    return NotificationCompat.Builder(this, CHANNEL_ID)
+    val progress = LiveUpdatesHelper.computeTimeProgress(
+      startedAtMillis = session.startedAtMillis,
+      endsAtMillis = session.monitorEndsAtMillis,
+      nowMillis = nowMillis,
+    )
+    val chipText = when (session.phase) {
+      AntiOversleepV2Phase.MONITORING -> LiveUpdatesHelper.formatChipRemaining(remainingMonitorMs)
+      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> "確認待ち"
+      AntiOversleepV2Phase.RETRIGGER_RINGING -> "再鳴動"
+    }
+    val targetWhenMillis = when (session.phase) {
+      AntiOversleepV2Phase.MONITORING -> session.monitorEndsAtMillis.takeIf { it > nowMillis }
+      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> session.confirmDeadlineAtMillis.takeIf { it > nowMillis }
+      AntiOversleepV2Phase.RETRIGGER_RINGING -> null
+    }
+
+    val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(text)
       .setOngoing(true)
       .setAutoCancel(false)
       .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setContentIntent(contentIntent)
-      .build()
+
+    LiveUpdatesHelper.applyPromotedOngoing(
+      builder = builder,
+      shortCriticalText = chipText,
+      targetWhenMillis = targetWhenMillis,
+      onlyAlertOnce = true,
+    )
+    LiveUpdatesHelper.applyProgressStyle(
+      builder = builder,
+      progress = progress,
+      isAlertState = session.phase != AntiOversleepV2Phase.MONITORING,
+    )
+    return builder.build()
   }
 
   private fun createNotificationChannel() {

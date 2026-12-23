@@ -510,15 +510,33 @@ object AntiOversleepManager {
     }
 
     val stageLabel = session.stage.displayName
-    val notification = NotificationCompat.Builder(appContext, NOTIFICATION_CHANNEL_ID)
+    val completedSteps = (session.totalRepeats - session.remainingRepeats).coerceAtLeast(0)
+    val progress = LiveUpdatesHelper.computeStepProgress(completedSteps, session.totalRepeats)
+    val chipText = "${session.remainingRepeats}/${session.totalRepeats}回"
+    val targetWhenMillis = session.nextTriggerAtMillis.takeIf { it > 0L }
+
+    val builder = NotificationCompat.Builder(appContext, NOTIFICATION_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("${stageLabel}ロック中（残り ${session.remainingRepeats}/${session.totalRepeats} 回）")
       .setContentText("次回 $timeText に「${session.label}」が再鳴動します。完了まで設定・アンインストールを制限中です。")
       .setOngoing(true)
       .setAutoCancel(false)
       .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setContentIntent(contentIntent)
-      .build()
+
+    LiveUpdatesHelper.applyPromotedOngoing(
+      builder = builder,
+      shortCriticalText = chipText,
+      targetWhenMillis = targetWhenMillis,
+      onlyAlertOnce = true,
+    )
+    LiveUpdatesHelper.applyProgressStyle(
+      builder = builder,
+      progress = progress,
+      segmentCount = session.totalRepeats,
+    )
+    val notification = builder.build()
 
     try {
       manager.notify(NOTIFICATION_ID, notification)

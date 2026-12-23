@@ -28,6 +28,7 @@ import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
+import com.example.util.LiveUpdatesHelper
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -571,7 +572,15 @@ class AlarmService : Service() {
         "【MathWake】アラーム鳴動中！"
     }
 
-    return NotificationCompat.Builder(this, CHANNEL_ID)
+    val chipText = LiveUpdatesHelper.formatAlarmChipText(
+      antiOversleepSessionId = antiOversleepSessionId,
+      antiOversleepStep = antiOversleepStep,
+      antiOversleepTotal = antiOversleepTotal,
+      v2SessionId = cachedAntiOversleepV2SessionId,
+      v2RetriggerCount = cachedAntiOversleepV2RetriggerCount,
+    )
+
+    val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(
@@ -588,7 +597,11 @@ class AlarmService : Service() {
       .setAutoCancel(false)
       .setFullScreenIntent(pendingIntent, true)
       .setContentIntent(pendingIntent)
-      .build()
+
+    return LiveUpdatesHelper.applyPromotedOngoing(
+      builder = builder,
+      shortCriticalText = chipText,
+    ).build()
   }
 
   private fun startSoundPlayback() {

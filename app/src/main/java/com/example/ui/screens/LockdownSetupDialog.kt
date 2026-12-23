@@ -72,6 +72,7 @@ import com.example.ui.theme.Slate700
 import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
+import com.example.util.LiveUpdatesHelper
 import com.example.util.LockdownPermissionStatus
 import com.example.util.PermissionManager
 import com.example.util.RebootRecoveryManager
@@ -89,11 +90,18 @@ fun LockdownSetupDialog(
   var resumeAfterReboot by remember {
     mutableStateOf(RebootRecoveryManager.isResumeAfterRebootEnabled(context))
   }
+  val liveUpdatesSupported = remember { LiveUpdatesHelper.isSupported() }
+  var liveUpdatesAllowed by remember {
+    mutableStateOf(LiveUpdatesHelper.canPostPromotedNotifications(context))
+  }
 
   // Real-time automatic polling: updates instantly the moment user returns from Settings
   LaunchedEffect(Unit) {
     while (isActive) {
       status = PermissionManager.checkStatus(context)
+      if (liveUpdatesSupported) {
+        liveUpdatesAllowed = LiveUpdatesHelper.canPostPromotedNotifications(context)
+      }
       delay(300)
     }
   }
@@ -434,6 +442,25 @@ fun LockdownSetupDialog(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+
+        if (liveUpdatesSupported) {
+          PermissionItemCard(
+            title = "Live Updates（ステータスバー表示・任意）",
+            description = "Android 16以降の機能です。アラーム鳴動中・二度寝対策ロック中・監視中の残り時間と進捗バーを、ステータスバーのチップ・ロック画面・通知ドロワー最上部に常時表示します。",
+            isGranted = liveUpdatesAllowed,
+            icon = Icons.Default.Notifications,
+            buttonText = "Live Updates を設定",
+            isOptional = true,
+            onClick = {
+              LiveUpdatesHelper.openLiveUpdatesSettings(context)
+            },
+            actionTextWhenGranted = "Live Updates 設定を開く",
+            onActionWhenGranted = {
+              LiveUpdatesHelper.openLiveUpdatesSettings(context)
+            }
+          )
+          Spacer(modifier = Modifier.height(12.dp))
+        }
 
         // 6. Lockdown protection details explanation
         Card(

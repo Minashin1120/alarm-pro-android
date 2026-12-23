@@ -713,6 +713,13 @@ object AntiOversleepV2Manager {
       .setAutoCancel(false)
       .setContentIntent(pendingIntent)
 
+    LiveUpdatesHelper.applyPromotedOngoing(
+      builder = builder,
+      shortCriticalText = "確認待ち",
+      targetWhenMillis = session.confirmDeadlineAtMillis.takeIf { it > 0L },
+      useCountdownChronometer = session.confirmDeadlineAtMillis > 0L,
+    )
+
     if (useFullScreenIntent) {
       builder.setFullScreenIntent(pendingIntent, true)
     }
