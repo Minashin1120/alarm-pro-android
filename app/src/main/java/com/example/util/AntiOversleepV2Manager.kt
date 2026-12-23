@@ -686,8 +686,8 @@ object AntiOversleepV2Manager {
         val attack = if (i < fadeInSamples) i.toDouble() / fadeInSamples else 1.0
         val decay = exp(-t * 3.8)
         val fundamental = sin(2.0 * PI * freq * t)
-        val softOvertime = 0.15 * sin(2.0 * PI * (freq * 2.0) * t) * exp(-t * 7.0)
-        val value = (fundamental + softOvertime) * attack * decay * HEADPHONE_ALERT_PEAK_AMPLITUDE
+        val softOvertone = 0.15 * sin(2.0 * PI * (freq * 2.0) * t) * exp(-t * 7.0)
+        val value = (fundamental + softOvertone) * attack * decay * HEADPHONE_ALERT_PEAK_AMPLITUDE
         mix[sampleIndex] += value.toFloat()
       }
     }
