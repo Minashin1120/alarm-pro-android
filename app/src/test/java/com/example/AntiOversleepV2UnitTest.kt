@@ -107,10 +107,10 @@ class AntiOversleepV2UnitTest {
       )
     )
 
-    // Vibration suppression lasts for 2 seconds after our own buzz.
+    // Vibration suppression lasts for 3 seconds after our own warning buzz.
     assertTrue(AntiOversleepV2ActivityEvaluator.isSuppressedByVibration(now - 500L, now))
-    assertTrue(AntiOversleepV2ActivityEvaluator.isSuppressedByVibration(now - 2_000L, now))
-    assertFalse(AntiOversleepV2ActivityEvaluator.isSuppressedByVibration(now - 2_001L, now))
+    assertTrue(AntiOversleepV2ActivityEvaluator.isSuppressedByVibration(now - 3_000L, now))
+    assertFalse(AntiOversleepV2ActivityEvaluator.isSuppressedByVibration(now - 3_001L, now))
   }
 
   @Test
@@ -330,10 +330,14 @@ class AntiOversleepV2UnitTest {
   }
 
   @Test
-  fun stateMachine_vibrationPatternIsSingleDoublePulseBuzz() {
+  fun stateMachine_vibrationPatternIsStrongTriplePulseWithMaxAmplitude() {
     assertArrayEquals(
-      longArrayOf(0L, 320L, 180L, 320L),
+      longArrayOf(0L, 600L, 180L, 600L, 180L, 600L),
       AntiOversleepV2StateMachine.WAKE_CHECK_VIBRATION_PATTERN,
+    )
+    assertArrayEquals(
+      intArrayOf(0, 255, 0, 255, 0, 255),
+      AntiOversleepV2StateMachine.WAKE_CHECK_VIBRATION_AMPLITUDES,
     )
   }
 

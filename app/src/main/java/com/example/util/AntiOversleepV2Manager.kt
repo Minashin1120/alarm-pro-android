@@ -8,6 +8,10 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.PowerManager
 import android.os.VibrationAttributes
@@ -24,6 +28,10 @@ import com.example.alarm.AlarmService
 import com.example.alarm.AntiOversleepV2MonitorService
 import com.example.alarm.AntiOversleepV2Receiver
 import com.example.data.model.AlarmEntity
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
 
 /**
  * Coordinates persistence, scheduling, lock-screen wake-check warnings, single buzz vibration,
@@ -36,6 +44,16 @@ object AntiOversleepV2Manager {
 
   const val WAKE_CHECK_CHANNEL_ID = "mathwake_v2_wake_check_channel"
   const val WAKE_CHECK_NOTIFICATION_ID = 1004
+  const val WAKE_CHECK_WARNING_TITLE = "起きてますか？"
+  const val WAKE_CHECK_WARNING_BODY = "画面をご確認して操作しない場合、再度アラームがなります。"
+  const val WAKE_CHECK_WARNING_MESSAGE = "起きてますか？画面をご確認して操作しない場合、再度アラームがなります。"
+
+  private const val HEADPHONE_ALERT_SAMPLE_RATE = 44_100
+  private const val HEADPHONE_ALERT_PEAK_AMPLITUDE = 0.25f
+
+  private val alertSoundGeneration = AtomicInteger(0)
+  @Volatile
+  private var activeAlertTrack: AudioTrack? = null
 
   private const val EVALUATE_TICK_REQUEST_CODE = 889101
   private const val CONFIRM_TIMEOUT_REQUEST_CODE = 889102
@@ -485,14 +503,23 @@ object AntiOversleepV2Manager {
       if (!vibrator.hasVibrator()) return
 
       val pattern = AntiOversleepV2StateMachine.WAKE_CHECK_VIBRATION_PATTERN
+      val amplitudes = AntiOversleepV2StateMachine.WAKE_CHECK_VIBRATION_AMPLITUDES
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val effect = VibrationEffect.createWaveform(pattern, -1)
+        val effect = if (vibrator.hasAmplitudeControl()) {
+          VibrationEffect.createWaveform(pattern, amplitudes, -1)
+        } else {
+          VibrationEffect.createWaveform(pattern, -1)
+        }
         val attrs = VibrationAttributes.Builder()
           .setUsage(VibrationAttributes.USAGE_ALARM)
           .build()
         vibrator.vibrate(effect, attrs)
       } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val effect = VibrationEffect.createWaveform(pattern, -1)
+        val effect = if (vibrator.hasAmplitudeControl()) {
+          VibrationEffect.createWaveform(pattern, amplitudes, -1)
+        } else {
+          VibrationEffect.createWaveform(pattern, -1)
+        }
         val audioAttrs = AudioAttributes.Builder()
           .setUsage(AudioAttributes.USAGE_ALARM)
           .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -508,7 +535,173 @@ object AntiOversleepV2Manager {
     }
   }
 
+  /**
+   * Returns true if wired, Bluetooth, USB, or BLE headphones/headsets are currently connected.
+   */
+  fun isHeadphonesConnected(context: Context): Boolean {
+    val audioManager = context.applicationContext
+      .getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      ?: return false
+    val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    return outputs.any { isHeadphoneOutputType(it.type) }
+  }
+
+  internal fun isHeadphoneOutputType(type: Int): Boolean {
+    return when (type) {
+      AudioDeviceInfo.TYPE_WIRED_HEADSET,
+      AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+      AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+      AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+      AudioDeviceInfo.TYPE_USB_HEADSET -> true
+      else -> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+          type == AudioDeviceInfo.TYPE_HEARING_AID
+        ) {
+          true
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+          type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        ) {
+          true
+        } else {
+          false
+        }
+      }
+    }
+  }
+
+  /**
+   * Plays a gentle, non-scary 3-note chime (C5 -> E5 -> G5) when headphones are connected.
+   * Does nothing when no headphone/earphone output device is attached.
+   */
+  fun playGentleHeadphoneAlertSoundIfConnected(context: Context) {
+    val appContext = context.applicationContext
+    if (!isHeadphonesConnected(appContext)) return
+
+    stopHeadphoneAlertSound()
+    val gen = alertSoundGeneration.incrementAndGet()
+
+    Thread({
+      var track: AudioTrack? = null
+      try {
+        val pcm = buildGentleChimePcm()
+        if (alertSoundGeneration.get() != gen) return@Thread
+
+        val audioAttrs = AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_ALARM)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+          .build()
+        val format = AudioFormat.Builder()
+          .setSampleRate(HEADPHONE_ALERT_SAMPLE_RATE)
+          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+          .build()
+
+        val byteSize = pcm.size * 2
+        val minBuf = AudioTrack.getMinBufferSize(
+          HEADPHONE_ALERT_SAMPLE_RATE,
+          AudioFormat.CHANNEL_OUT_MONO,
+          AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(byteSize)
+
+        track = AudioTrack.Builder()
+          .setAudioAttributes(audioAttrs)
+          .setAudioFormat(format)
+          .setBufferSizeInBytes(maxOf(byteSize, minBuf))
+          .setTransferMode(AudioTrack.MODE_STATIC)
+          .build()
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+          track.release()
+          return@Thread
+        }
+        if (alertSoundGeneration.get() != gen) {
+          track.release()
+          return@Thread
+        }
+
+        track.write(pcm, 0, pcm.size)
+        track.setVolume(1.0f)
+        activeAlertTrack = track
+        track.play()
+
+        val durationMs = (pcm.size * 1_000L) / HEADPHONE_ALERT_SAMPLE_RATE + 150L
+        val started = System.currentTimeMillis()
+        while (alertSoundGeneration.get() == gen &&
+          System.currentTimeMillis() - started < durationMs
+        ) {
+          Thread.sleep(50L)
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not play gentle headphone alert sound", e)
+      } finally {
+        if (activeAlertTrack === track) {
+          activeAlertTrack = null
+        }
+        try {
+          track?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+          track?.release()
+        } catch (_: Exception) {
+        }
+      }
+    }, "MathWake-GentleAlert").start()
+  }
+
+  /**
+   * Stops any currently playing gentle headphone alert chime immediately.
+   */
+  fun stopHeadphoneAlertSound() {
+    alertSoundGeneration.incrementAndGet()
+    val track = activeAlertTrack
+    activeAlertTrack = null
+    if (track != null) {
+      try {
+        track.stop()
+      } catch (_: Exception) {
+      }
+      try {
+        track.release()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  private fun buildGentleChimePcm(): ShortArray {
+    // Soft C5 -> E5 -> G5 ascending chime with gentle fade-in and exponential decay.
+    val notesHz = doubleArrayOf(523.25, 659.25, 783.99)
+    val noteStepSamples = (HEADPHONE_ALERT_SAMPLE_RATE * 0.22).toInt()
+    val noteDecaySamples = (HEADPHONE_ALERT_SAMPLE_RATE * 0.90).toInt()
+    val totalSamples = noteStepSamples * (notesHz.size - 1) + noteDecaySamples
+    val fadeInSamples = (HEADPHONE_ALERT_SAMPLE_RATE * 0.025).toInt()
+    val mix = FloatArray(totalSamples)
+
+    for ((idx, freq) in notesHz.withIndex()) {
+      val offset = idx * noteStepSamples
+      for (i in 0 until noteDecaySamples) {
+        val sampleIndex = offset + i
+        if (sampleIndex >= totalSamples) break
+        val t = i.toDouble() / HEADPHONE_ALERT_SAMPLE_RATE
+        val attack = if (i < fadeInSamples) i.toDouble() / fadeInSamples else 1.0
+        val decay = exp(-t * 3.8)
+        val fundamental = sin(2.0 * PI * freq * t)
+        val softOvertime = 0.15 * sin(2.0 * PI * (freq * 2.0) * t) * exp(-t * 7.0)
+        val value = (fundamental + softOvertime) * attack * decay * HEADPHONE_ALERT_PEAK_AMPLITUDE
+        mix[sampleIndex] += value.toFloat()
+      }
+    }
+
+    val pcm = ShortArray(totalSamples)
+    for (i in 0 until totalSamples) {
+      val clamped = mix[i].coerceIn(-1f, 1f)
+      pcm[i] = (clamped * Short.MAX_VALUE).toInt().toShort()
+    }
+    return pcm
+  }
+
   fun cancelWakeCheckNotification(context: Context) {
+    stopHeadphoneAlertSound()
     WakeCheckOverlayController.dismiss(context)
     val manager = context.applicationContext
       .getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -551,8 +744,10 @@ object AntiOversleepV2Manager {
     session: AntiOversleepV2Session,
     isTest: Boolean,
   ) {
-    // 1. Fire the single "ブーブー" vibration burst once.
+    // 1. Fire the strong triple-pulse vibration burst once.
     triggerSingleBuzzVibration(context)
+    // 1b. If headphones are connected, play a gentle non-scary chime alert.
+    playGentleHeadphoneAlertSoundIfConnected(context)
 
     // 2. When the user is already unlocked and using the phone (not on lock screen),
     //    show a floating overlay card instead of taking over the whole screen.
@@ -702,8 +897,8 @@ object AntiOversleepV2Manager {
 
     val builder = NotificationCompat.Builder(context, WAKE_CHECK_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("起きてますか？")
-      .setContentText("一定時間操作がありません。${session.confirmSeconds}秒以内に確認ボタンをタップしないとアラームが再鳴動します。")
+      .setContentTitle(WAKE_CHECK_WARNING_TITLE)
+      .setContentText(WAKE_CHECK_WARNING_BODY)
       .setPriority(
         if (useFullScreenIntent) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH
       )

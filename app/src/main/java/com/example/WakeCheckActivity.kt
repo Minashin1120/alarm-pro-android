@@ -198,6 +198,7 @@ class WakeCheckActivity : ComponentActivity() {
 
     if (source.getBooleanExtra(EXTRA_TRIGGER_VIBRATION, false)) {
       AntiOversleepV2Manager.triggerSingleBuzzVibration(this)
+      AntiOversleepV2Manager.playGentleHeadphoneAlertSoundIfConnected(this)
     }
   }
 
@@ -460,7 +461,7 @@ private fun WakeCheckScreen(
           Spacer(modifier = Modifier.height(28.dp))
 
           Text(
-            text = "起きてますか？",
+            text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_TITLE,
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Black,
             fontSize = 36.sp,
@@ -472,15 +473,26 @@ private fun WakeCheckScreen(
           Spacer(modifier = Modifier.height(12.dp))
 
           Text(
-            text = if (isTest) {
-              "ブーブーと1回のバイブレーションでロック画面越しに警告しました。\n確認ボタンをタップしない場合、テストアラームが再鳴動します。"
-            } else {
-              "${inactivityMinutes}分間、スマホの物理的な動きと画面操作の両方が検知されませんでした。\n時間内に確認ボタンをタップしないとアラームが再鳴動します。"
-            },
-            fontSize = 14.sp,
+            text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_BODY,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
             color = Slate200,
             textAlign = TextAlign.Center,
-            lineHeight = 21.sp,
+            lineHeight = 22.sp,
+          )
+
+          Spacer(modifier = Modifier.height(8.dp))
+
+          Text(
+            text = if (isTest) {
+              "（確認テスト）強いバイブレーションと、イヤホン接続時は優しいアラート音でお知らせします。"
+            } else {
+              "${inactivityMinutes}分間、スマホの物理的な動きと画面操作の両方が検知されませんでした。"
+            },
+            fontSize = 13.sp,
+            color = Slate400,
+            textAlign = TextAlign.Center,
+            lineHeight = 19.sp,
           )
         }
 

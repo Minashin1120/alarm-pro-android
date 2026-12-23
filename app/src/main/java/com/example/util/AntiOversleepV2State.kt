@@ -246,7 +246,7 @@ object AntiOversleepV2ActivityEvaluator {
   const val MIN_PHYSICAL_IMPULSES = 2
   const val PHYSICAL_BURST_WINDOW_MS = 7_000L
   const val MIN_IMPULSE_GAP_MS = 300L
-  const val VIBRATION_SUPPRESSION_MS = 2_000L
+  const val VIBRATION_SUPPRESSION_MS = 3_000L
 
   fun isSuppressedByVibration(lastVibrationAtMillis: Long, nowMillis: Long): Boolean {
     if (lastVibrationAtMillis <= 0L) return false
@@ -291,8 +291,10 @@ object AntiOversleepV2StateMachine {
   const val MILLIS_PER_SECOND = 1_000L
   const val MILLIS_PER_MINUTE = 60_000L
 
-  // Single double-pulse "ブーブー" warning vibration pattern (non-repeating).
-  val WAKE_CHECK_VIBRATION_PATTERN = longArrayOf(0L, 320L, 180L, 320L)
+  // Strong triple-pulse "ブーブーブー" warning vibration pattern (non-repeating).
+  val WAKE_CHECK_VIBRATION_PATTERN = longArrayOf(0L, 600L, 180L, 600L, 180L, 600L)
+  // Maximum amplitude on devices that support amplitude control.
+  val WAKE_CHECK_VIBRATION_AMPLITUDES = intArrayOf(0, 255, 0, 255, 0, 255)
 
   fun clampInactivityMinutes(minutes: Int): Int =
     minutes.coerceIn(MIN_INACTIVITY_MINUTES, MAX_INACTIVITY_MINUTES)

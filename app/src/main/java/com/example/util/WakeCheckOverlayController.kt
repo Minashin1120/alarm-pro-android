@@ -165,7 +165,7 @@ object WakeCheckOverlayController {
 
     // Title
     val titleView = TextView(appContext).apply {
-      text = "起きてますか？"
+      text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_TITLE
       setTextColor(COLOR_SLATE_100)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
       typeface = Typeface.DEFAULT_BOLD
@@ -175,11 +175,7 @@ object WakeCheckOverlayController {
 
     // Message
     val messageView = TextView(appContext).apply {
-      text = if (isTest) {
-        "確認ボタンをタップしない場合、テストアラームが再鳴動します。"
-      } else {
-        "${session.inactivityMinutes}分間操作がありません。時間内にタップしないと再鳴動します。"
-      }
+      text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_BODY
       setTextColor(COLOR_SLATE_200)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       setPadding(0, 0, 0, dp(10))

@@ -420,7 +420,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
       AntiOversleepV2Phase.MONITORING ->
         "物理＋画面操作を監視中・無操作警告まであと $inactivityText"
       AntiOversleepV2Phase.WAKE_CHECK_PENDING ->
-        "確認ボタンをタップしないとアラームが再鳴動します"
+        AntiOversleepV2Manager.WAKE_CHECK_WARNING_BODY
       AntiOversleepV2Phase.RETRIGGER_RINGING ->
         "計算問題を解いてアラームを停止してください"
     }
