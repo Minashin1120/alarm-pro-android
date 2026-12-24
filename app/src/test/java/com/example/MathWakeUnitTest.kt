@@ -1615,6 +1615,12 @@ class MathWakeUnitTest {
       "com.unknown.oem" to "com.unknown.oem.PowerOffView",
       "com.oplus.globalactions" to "com.oplus.globalactions.GlobalActionsActivity",
       "com.android.systemui" to "com.android.systemui.power.PowerOffPanel",
+      "com.android.systemui" to "com.android.systemui.power.PowerDialog",
+      "com.android.systemui" to "com.android.systemui.power.OplusPowerPanel",
+      "com.android.systemui" to "com.android.systemui.power.PowerActionSheet",
+      "com.android.systemui" to "com.android.systemui.power.Power_Menu",
+      "com.unknown.oem" to "com.unknown.oem.ShutdownActivity",
+      "com.unknown.oem" to "com.unknown.oem.Power_Off_Dialog",
     )
 
     for ((pkg, cls) in powerWindows) {
@@ -1653,6 +1659,8 @@ class MathWakeUnitTest {
     // Normal apps and notification shade must NOT trigger power-menu blocking.
     val nonPowerWindows = listOf(
       "com.android.systemui" to "com.android.systemui.shade.NotificationShadeWindowView",
+      "com.android.systemui" to "com.android.systemui.power.PowerNotificationWarnings",
+      "com.android.systemui" to "com.android.systemui.power.BatterySaverDialog",
       "com.google.android.apps.nexuslauncher" to "com.android.launcher3.uioverrides.QuickstepLauncher",
       "com.example.game" to "com.example.game.ActionsDialog",
       "com.android.chrome" to "org.chromium.chrome.browser.ChromeTabbedActivity",
@@ -1683,6 +1691,9 @@ class MathWakeUnitTest {
       "com.unknown.oem" to "com.unknown.oem.DeviceAdminUninstaller",
       "com.unknown.oem" to "com.unknown.oem.AccessibilityServiceSettings",
       "com.unknown.oem" to "com.unknown.oem.ForceStopDialog",
+      "com.unknown.oem" to "com.unknown.oem.ConfirmUninstallActivity",
+      "com.unknown.oem" to "com.unknown.oem.ClearStorageDialog",
+      "com.unknown.oem" to "com.unknown.oem.SafeModeDialog",
     )
     for ((pkg, cls) in extraBlockedCases) {
       assertTrue(

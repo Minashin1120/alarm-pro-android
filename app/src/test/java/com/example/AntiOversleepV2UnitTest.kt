@@ -2,12 +2,15 @@ package com.example
 
 import com.example.alarm.ActiveAlarmIntentDecider
 import com.example.alarm.ActiveAlarmParams
+import com.example.alarm.AlarmPostFireAction
 import com.example.alarm.AlarmTriggerDecision
 import com.example.alarm.AlarmTriggerPayload
 import com.example.alarm.AlarmTriggerResolver
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.LiveUpdatesHelper
 import com.example.util.AntiOversleepV2ActivityEvaluator
 import com.example.util.AntiOversleepV2BootAction
 import com.example.util.AntiOversleepV2Phase
@@ -492,5 +495,127 @@ class AntiOversleepV2UnitTest {
         isFocusReclaim = false,
       )
     )
+  }
+
+  @Test
+  fun antiDozeMode_usesDistinctCopyAndReusesSharedStateMachine() {
+    assertEquals(ActivityMonitorMode.ANTI_OVERSLEEP_V2, ActivityMonitorMode.fromName(null))
+    assertEquals(ActivityMonitorMode.ANTI_OVERSLEEP_V2, ActivityMonitorMode.fromName("UNKNOWN"))
+    assertEquals(ActivityMonitorMode.ANTI_DOZE, ActivityMonitorMode.fromName("ANTI_DOZE"))
+
+    assertEquals("寝落ち対策", ActivityMonitorMode.ANTI_DOZE.displayName)
+    assertTrue(ActivityMonitorMode.ANTI_DOZE.warningTitle != ActivityMonitorMode.ANTI_OVERSLEEP_V2.warningTitle)
+
+    val now = 10_000L
+    val session = AntiOversleepV2StateMachine.startSession(
+      sessionId = 123L,
+      sourceAlarmId = 45L,
+      label = "夜の寝落ち対策",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 80,
+      vibrate = true,
+      qrRequired = true,
+      inactivityMinutes = 5,
+      confirmSeconds = 30,
+      monitorMinutes = 60,
+      nowMillis = now,
+      mode = ActivityMonitorMode.ANTI_DOZE,
+    )
+    assertTrue(session.isAntiDoze)
+    assertEquals(ActivityMonitorMode.ANTI_DOZE, session.mode)
+
+    // Inactivity transitions to wake-check warning and preserves ANTI_DOZE mode.
+    val tickWarning = AntiOversleepV2StateMachine.evaluateTick(session, now + 5 * 60_000L)
+    assertTrue(tickWarning is AntiOversleepV2TickResult.TriggerWakeCheck)
+    val pending = (tickWarning as AntiOversleepV2TickResult.TriggerWakeCheck).session
+    assertEquals(ActivityMonitorMode.ANTI_DOZE, pending.mode)
+
+    // Missing confirmation triggers alarm ringing while preserving mode and QR requirement.
+    val tickAlarm = AntiOversleepV2StateMachine.evaluateTick(pending, pending.confirmDeadlineAtMillis)
+    assertTrue(tickAlarm is AntiOversleepV2TickResult.TriggerReAlarm)
+    val ringing = (tickAlarm as AntiOversleepV2TickResult.TriggerReAlarm).session
+    assertTrue(ringing.isAntiDoze)
+    assertTrue(ringing.qrRequired)
+    assertEquals(1, ringing.retriggerCount)
+
+    // Live Updates chip text reflects anti-doze mode distinctly.
+    assertEquals(
+      "寝落ち1",
+      LiveUpdatesHelper.formatAlarmChipText(
+        antiOversleepSessionId = 0L,
+        antiOversleepStep = -1,
+        antiOversleepTotal = 0,
+        v2SessionId = ringing.sessionId,
+        v2RetriggerCount = ringing.retriggerCount,
+        monitorMode = ringing.mode,
+      )
+    )
+  }
+
+  @Test
+  fun alarmTriggerResolver_antiDozeStartsMonitoringInsteadOfRinging() {
+    val repeatingDoze = AlarmEntity(
+      id = 77L,
+      hour = 23,
+      minute = 30,
+      label = "寝落ち防止",
+      isEnabled = true,
+      daysOfWeek = 127,
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      antiOversleepV2Enabled = true,
+      antiOversleepV2InactivityMinutes = 6,
+      antiOversleepV2ConfirmSeconds = 40,
+      antiOversleepV2MonitorMinutes = 45,
+      isAntiDoze = true,
+    )
+    val payload = AlarmTriggerPayload.fromAlarmEntity(repeatingDoze)
+    assertTrue(payload.isAntiDoze)
+    assertEquals(ActivityMonitorMode.ANTI_DOZE, payload.monitorMode)
+
+    val decision = AlarmTriggerResolver.resolve(
+      intentPayload = payload,
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = repeatingDoze,
+      dbLookupSucceeded = true,
+      activeSession = null,
+    )
+    assertTrue(decision is AlarmTriggerDecision.StartAntiDozeSession)
+    val start = decision as AlarmTriggerDecision.StartAntiDozeSession
+    assertEquals(6, start.payload.antiOversleepV2InactivityMinutes)
+    assertEquals(40, start.payload.antiOversleepV2ConfirmSeconds)
+    assertEquals(45, start.payload.antiOversleepV2MonitorMinutes)
+    assertEquals(AlarmPostFireAction.RescheduleRepeating(repeatingDoze), start.postFireAction)
+
+    // One-time anti-doze rule disables itself after starting monitoring.
+    val oneTimeDoze = repeatingDoze.copy(id = 78L, daysOfWeek = 0)
+    val oneTimeDecision = AlarmTriggerResolver.resolve(
+      intentPayload = AlarmTriggerPayload.fromAlarmEntity(oneTimeDoze),
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = oneTimeDoze,
+      dbLookupSucceeded = true,
+      activeSession = null,
+    )
+    assertTrue(oneTimeDecision is AlarmTriggerDecision.StartAntiDozeSession)
+    assertEquals(
+      AlarmPostFireAction.DisableOneTime(oneTimeDoze),
+      (oneTimeDecision as AlarmTriggerDecision.StartAntiDozeSession).postFireAction,
+    )
+
+    // Manual alarm test on an anti-doze entry still rings the test alarm so the user can verify math/QR.
+    val testDecision = AlarmTriggerResolver.resolve(
+      intentPayload = payload,
+      isLockScreenTest = true,
+      isExistingSessionTrigger = false,
+      dbAlarm = repeatingDoze,
+      dbLookupSucceeded = true,
+      activeSession = null,
+    )
+    assertTrue(testDecision is AlarmTriggerDecision.Fire)
+    assertFalse((testDecision as AlarmTriggerDecision.Fire).payload.antiOversleepV2Enabled)
   }
 }

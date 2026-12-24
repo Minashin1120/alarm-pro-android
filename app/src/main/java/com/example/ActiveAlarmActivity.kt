@@ -110,6 +110,7 @@ import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.EmeraldDark
 import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.IndigoDoze
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.OrangeAccent
 import com.example.ui.theme.SkyInfo
@@ -121,6 +122,7 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.ui.theme.TealV2
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
@@ -187,6 +189,7 @@ class ActiveAlarmActivity : ComponentActivity() {
             antiOversleepV2MonitorMinutes = params.antiOversleepV2MonitorMinutes,
             antiOversleepV2SessionId = params.antiOversleepV2SessionId,
             antiOversleepV2RetriggerCount = params.antiOversleepV2RetriggerCount,
+            monitorMode = params.monitorMode,
             onDismissAlarm = { isMathCompleted, isQrVerified ->
               dismissAlarmAndExit(
                 isMathCompleted = isMathCompleted,
@@ -281,6 +284,9 @@ class ActiveAlarmActivity : ComponentActivity() {
       antiOversleepV2RetriggerCount = source.getIntExtra(
         AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
         0
+      ),
+      monitorMode = ActivityMonitorMode.fromName(
+        source.getStringExtra(AlarmScheduler.EXTRA_MONITOR_MODE)
       ),
       launchNonce = nextLaunchNonce(),
     )
@@ -617,6 +623,7 @@ fun ActiveAlarmScreen(
   antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
   antiOversleepV2SessionId: Long = 0L,
   antiOversleepV2RetriggerCount: Int = 0,
+  monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   onDismissAlarm: (isMathCompleted: Boolean, isQrVerified: Boolean) -> Unit
 ) {
   val context = LocalContext.current
@@ -645,6 +652,9 @@ fun ActiveAlarmScreen(
     isStageLastStep && antiOversleepStage == AntiOversleepStage.SECOND_SLEEP && thirdSleepEnabled
   val isFinalAntiOversleep = isStageLastStep && !willEnterThirdSleep
   val isV2Retrigger = antiOversleepV2SessionId > 0L
+  val isAntiDozeSession = isV2Retrigger && monitorMode == ActivityMonitorMode.ANTI_DOZE
+  val monitorAccent = if (isAntiDozeSession) IndigoDoze else TealV2
+  val monitorName = monitorMode.displayName
   val willStartV2AfterDismiss = isV2Retrigger ||
     (antiOversleepV2Enabled && (!isAntiOversleepActive || isFinalAntiOversleep))
   val stageLabel = antiOversleepStage.displayName
@@ -821,21 +831,21 @@ fun ActiveAlarmScreen(
               modifier = Modifier
                 .fillMaxWidth(0.92f)
                 .clip(RoundedCornerShape(14.dp))
-                .background(TealV2.copy(alpha = 0.16f))
-                .border(1.dp, TealV2.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                .background(monitorAccent.copy(alpha = 0.16f))
+                .border(1.dp, monitorAccent.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp),
               verticalAlignment = Alignment.CenterVertically
             ) {
               Icon(
                 imageVector = Icons.Default.Sensors,
                 contentDescription = null,
-                tint = TealV2,
+                tint = monitorAccent,
                 modifier = Modifier.size(20.dp)
               )
               Spacer(modifier = Modifier.width(10.dp))
               Text(
                 text = if (isV2Retrigger) {
-                  "停止すると二度寝対策v2の操作監視を再開します。${antiOversleepV2InactivityMinutes}分間、物理的な動きと画面操作がないと再度「起きてますか？」警告が出ます。"
+                  "停止すると${monitorName}の操作監視を再開します。${antiOversleepV2InactivityMinutes}分間、物理的な動きと画面操作がないと再度「${monitorMode.warningTitle}」警告が出ます。"
                 } else {
                   "停止すると二度寝対策v2（監視${antiOversleepV2MonitorMinutes}分間）を開始します。${antiOversleepV2InactivityMinutes}分間、物理的な動きと画面操作がないとロック画面越しに警告します。"
                 },
@@ -860,7 +870,7 @@ fun ActiveAlarmScreen(
           ) {
             Text(
               text = when {
-                isV2Retrigger -> "停止して操作監視を再開"
+                isV2Retrigger -> "停止して${monitorName}を再開"
                 isFinalAntiOversleep && willStartV2AfterDismiss -> "停止して二度寝対策v2を開始"
                 isFinalAntiOversleep -> "停止してアプリロックを解除"
                 willEnterThirdSleep -> "停止して三度寝対策（${thirdSleepIntervalMinutes}分後）を待機"
@@ -1158,27 +1168,27 @@ fun ActiveAlarmScreen(
               modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(TealV2.copy(alpha = 0.16f))
-                .border(1.dp, TealV2.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                .background(monitorAccent.copy(alpha = 0.16f))
+                .border(1.dp, monitorAccent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
                 .padding(horizontal = 12.dp, vertical = 8.dp),
               verticalAlignment = Alignment.CenterVertically
             ) {
               Icon(
                 imageVector = Icons.Default.Sensors,
                 contentDescription = null,
-                tint = TealV2,
+                tint = monitorAccent,
                 modifier = Modifier.size(16.dp)
               )
               Spacer(modifier = Modifier.width(8.dp))
               Text(
                 text = if (isV2Retrigger) {
-                  "二度寝対策v2：起床確認の応答がなかったため再鳴動（${antiOversleepV2RetriggerCount.coerceAtLeast(1)}回目）"
+                  "${monitorName}：${monitorMode.retriggerReasonShort}（${antiOversleepV2RetriggerCount.coerceAtLeast(1)}回目）"
                 } else {
                   "二度寝対策v2 ON：停止後に${antiOversleepV2MonitorMinutes}分間、物理＋画面操作を監視（${antiOversleepV2InactivityMinutes}分無操作で警告）"
                 },
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                color = TealV2
+                color = monitorAccent
               )
             }
           }

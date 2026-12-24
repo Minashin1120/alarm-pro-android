@@ -2,6 +2,7 @@ package com.example.alarm
 
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepSession
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
@@ -37,6 +38,8 @@ data class AlarmTriggerPayload(
   val antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
   val antiOversleepV2SessionId: Long = 0L,
   val antiOversleepV2RetriggerCount: Int = 0,
+  val isAntiDoze: Boolean = false,
+  val monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
 ) {
   /**
    * If an anti-oversleep session is currently ringing, enforce its authoritative configuration
@@ -93,6 +96,12 @@ data class AlarmTriggerPayload(
         antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(
           alarm.antiOversleepV2MonitorMinutes
         ),
+        isAntiDoze = alarm.isAntiDoze,
+        monitorMode = if (alarm.isAntiDoze) {
+          ActivityMonitorMode.ANTI_DOZE
+        } else {
+          ActivityMonitorMode.ANTI_OVERSLEEP_V2
+        },
       )
     }
 
@@ -153,6 +162,15 @@ sealed class AlarmTriggerDecision {
   data class Fire(
     val payload: AlarmTriggerPayload,
     val shouldStartAntiOversleepSession: Boolean,
+    val postFireAction: AlarmPostFireAction,
+  ) : AlarmTriggerDecision()
+
+  /**
+   * An anti-doze schedule reached its start time. Instead of ringing immediately, start the
+   * shared physical + software inactivity monitoring session in [ActivityMonitorMode.ANTI_DOZE].
+   */
+  data class StartAntiDozeSession(
+    val payload: AlarmTriggerPayload,
     val postFireAction: AlarmPostFireAction,
   ) : AlarmTriggerDecision()
 
@@ -289,6 +307,12 @@ object AlarmTriggerResolver {
       val resolved = AlarmTriggerPayload.fromAlarmEntity(dbAlarm).copy(
         difficulty = normalizeDifficulty(dbAlarm.difficulty),
       )
+      if (dbAlarm.isAntiDoze) {
+        return AlarmTriggerDecision.StartAntiDozeSession(
+          payload = resolved,
+          postFireAction = postAction,
+        )
+      }
       return AlarmTriggerDecision.Fire(
         payload = resolved,
         shouldStartAntiOversleepSession = dbAlarm.antiOversleepEnabled && activeSession == null,
@@ -303,11 +327,17 @@ object AlarmTriggerResolver {
       return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
     }
 
-    // Safety fallback when DB lookup unexpectedly throws: still ring using the intent extras.
+    // Safety fallback when DB lookup unexpectedly throws: still ring (or start anti-doze) using intent extras.
     val fallbackPayload = intentPayload.copy(
       difficulty = normalizeDifficulty(intentPayload.difficulty),
       requiredCorrectCount = intentPayload.requiredCorrectCount.coerceAtLeast(1),
     )
+    if (fallbackPayload.isAntiDoze) {
+      return AlarmTriggerDecision.StartAntiDozeSession(
+        payload = fallbackPayload,
+        postFireAction = AlarmPostFireAction.None,
+      )
+    }
     return AlarmTriggerDecision.Fire(
       payload = fallbackPayload,
       shouldStartAntiOversleepSession = fallbackPayload.antiOversleepEnabled && activeSession == null,
@@ -356,6 +386,7 @@ data class ActiveAlarmParams(
   val antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
   val antiOversleepV2SessionId: Long = 0L,
   val antiOversleepV2RetriggerCount: Int = 0,
+  val monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
 ) {
   fun hasSameAlarmConfig(other: ActiveAlarmParams): Boolean {
     return alarmId == other.alarmId &&
@@ -378,7 +409,8 @@ data class ActiveAlarmParams(
       antiOversleepV2ConfirmSeconds == other.antiOversleepV2ConfirmSeconds &&
       antiOversleepV2MonitorMinutes == other.antiOversleepV2MonitorMinutes &&
       antiOversleepV2SessionId == other.antiOversleepV2SessionId &&
-      antiOversleepV2RetriggerCount == other.antiOversleepV2RetriggerCount
+      antiOversleepV2RetriggerCount == other.antiOversleepV2RetriggerCount &&
+      monitorMode == other.monitorMode
   }
 
   /**

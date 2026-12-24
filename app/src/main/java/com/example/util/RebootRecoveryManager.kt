@@ -101,6 +101,9 @@ object RebootRecoveryManager {
 
   private const val BOOT_IMMEDIATE_DELAY_MS = 3_000L
 
+  @Volatile
+  private var cachedBootCount: Int = -1
+
   fun isResumeAfterRebootEnabled(context: Context): Boolean {
     val prefs = context.applicationContext.getSharedPreferences(
       SETTINGS_PREFS_NAME,
@@ -122,14 +125,21 @@ object RebootRecoveryManager {
 
   /**
    * Returns the system's monotonically increasing boot counter (API 24+), or -1 if unavailable.
+   * Cached in memory because the boot counter cannot change while this process stays alive.
    */
   fun currentBootCount(context: Context): Int {
+    val cached = cachedBootCount
+    if (cached >= 0) return cached
     return try {
-      Settings.Global.getInt(
+      val count = Settings.Global.getInt(
         context.applicationContext.contentResolver,
         Settings.Global.BOOT_COUNT,
         -1
       )
+      if (count >= 0) {
+        cachedBootCount = count
+      }
+      count
     } catch (_: Exception) {
       -1
     }

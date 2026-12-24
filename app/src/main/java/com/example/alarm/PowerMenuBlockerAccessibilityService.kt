@@ -6,13 +6,18 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import com.example.MainActivity
 import com.example.util.AccessibilityController
 import com.example.util.AntiOversleepManager
@@ -54,17 +59,35 @@ import kotlinx.coroutines.launch
  */
 class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
+  private enum class ShieldReason {
+    POWER_MENU,
+    SETTINGS,
+  }
+
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var monitorJob: Job? = null
   private var lastShadeActionAt = 0L
   private var lastPowerActionAt = 0L
   private var lastSettingsBlockAt = 0L
 
+  private var cachedWindowManager: WindowManager? = null
+  private var ownPackageNameLower: String = ""
+
   private var topShieldView: View? = null
-  private var powerBlockerView: View? = null
+
+  // Single pre-armed full-screen opaque overlay kept attached (0x0, GONE, FLAG_NOT_TOUCHABLE)
+  // while an alarm or anti-oversleep lock is active. On detection we flip it visible via
+  // updateViewLayout() instead of cold-adding a new window/surface on every blocked event.
+  private var shieldOverlayView: FrameLayout? = null
+  private var shieldOverlayParams: WindowManager.LayoutParams? = null
+  private var shieldTitleView: TextView? = null
+  private var shieldSubtitleView: TextView? = null
+  private var shieldIsBlocking: Boolean = false
+  private var shieldCurrentReason: ShieldReason? = null
+
   private var powerBlockerShownAt = 0L
   private var powerBlockerHideAt = 0L
-  private var settingsBlockerView: View? = null
+  private var settingsBlockerShownAt = 0L
   private var settingsBlockerHideAt = 0L
 
   @Volatile
@@ -76,14 +99,24 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   override fun onServiceConnected() {
     super.onServiceConnected()
     isConnected = true
+    ownPackageNameLower = packageName.lowercase()
+    cachedWindowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
     // Subscribe to window changes only. No content retrieval / key filtering is requested here.
+    // Keep notificationTimeout at 0 so window events are delivered without artificial delay.
     serviceInfo?.let { info ->
       info.eventTypes = info.eventTypes or
         AccessibilityEvent.TYPE_WINDOWS_CHANGED or
         AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-      info.notificationTimeout = 50
+      info.notificationTimeout = 0
       serviceInfo = info
+    }
+
+    if (isLockdownActiveFast()) {
+      ensureShieldOverlay()
+    }
+    if (AlarmService.isAlarmActive) {
+      ensureTopShield()
     }
 
     startMonitor()
@@ -91,24 +124,29 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
     val isRinging = AlarmService.isAlarmActive
-    val isAntiOversleepLocked = AntiOversleepManager.isLocked(this) ||
-      AntiOversleepV2Manager.isActive(this)
+    val isAntiOversleepLocked = AntiOversleepManager.isLockedFast(this) ||
+      AntiOversleepV2Manager.isActiveFast(this)
     if (!isRinging && !isAntiOversleepLocked) return
 
     val pkg = event?.packageName?.toString()
     val cls = event?.className?.toString()
     if (pkg.isNullOrBlank() && cls.isNullOrBlank()) return
 
-    if (pkg != null && pkg.equals(packageName, ignoreCase = true)) {
-      // Returned to MathWake itself; lift temporary settings blocker immediately.
-      // Keep power blocker briefly if the power menu was just triggered so trailing window
-      // events during the open animation do not prematurely drop the touch shield.
-      activeBlockedWindow = false
-      removeSettingsBlocker()
+    val ownPkg = ownPackageNameLower.ifEmpty { packageName.lowercase() }
+    if (pkg != null && pkg.equals(ownPkg, ignoreCase = true)) {
+      // Returned to MathWake itself; lift blockers once their brief minimum hold expires so
+      // trailing animation events do not prematurely uncover a closing power/settings dialog.
+      if (!isSettingsBlockerInMinHold()) {
+        activeBlockedWindow = false
+        settingsBlockerShownAt = 0L
+        settingsBlockerHideAt = 0L
+      }
       if (!isPowerBlockerInMinHold()) {
         activePowerMenuBlock = false
-        removePowerBlocker()
+        powerBlockerShownAt = 0L
+        powerBlockerHideAt = 0L
       }
+      syncShieldOverlayState()
       return
     }
 
@@ -137,7 +175,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       AntiOversleepSettingsBlocker.shouldBlockWindow(
         packageName = event?.packageName,
         className = event?.className,
-        ownPackageName = packageName,
+        ownPackageName = ownPkg,
         isRinging = isRinging,
         isAntiOversleepLocked = isAntiOversleepLocked,
       )
@@ -148,22 +186,27 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     }
 
     // A non-blocked, non-power foreground window appeared (e.g. Launcher or normal app):
-    // lift temporary blockers so normal phone use during anti-oversleep waiting is unaffected.
-    // Do not clear the power blocker on System UI events or during its minimum hold window,
+    // lift temporary blockers after their short minimum hold so normal phone use during
+    // anti-oversleep waiting is unaffected. Do not clear the power blocker on System UI events
     // because System UI emits intermediate window events while opening the power menu.
     if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !pkg.isNullOrBlank()) {
-      activeBlockedWindow = false
-      removeSettingsBlocker()
+      if (!isSettingsBlockerInMinHold()) {
+        activeBlockedWindow = false
+        settingsBlockerShownAt = 0L
+        settingsBlockerHideAt = 0L
+      }
       if (!isSystemUiPackage(event.packageName) && !isPowerBlockerInMinHold()) {
         activePowerMenuBlock = false
-        removePowerBlocker()
+        powerBlockerShownAt = 0L
+        powerBlockerHideAt = 0L
       }
+      syncShieldOverlayState()
       // Also record unlocked software activity for v2 monitoring only when switching to another
       // normal app while interactive and unlocked (own app uses MainActivity.onUserInteraction).
       if (!isSystemUiPackage(event.packageName) &&
-        pkg != packageName &&
+        !pkg.equals(ownPkg, ignoreCase = true) &&
         isDeviceUnlockedAndInteractive() &&
-        AntiOversleepV2Manager.isActive(this)
+        AntiOversleepV2Manager.isActiveFast(this)
       ) {
         AntiOversleepV2Manager.recordSoftwareActivity(this)
       }
@@ -194,15 +237,15 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     monitorJob?.cancel()
     monitorJob = null
     removeTopShield()
-    removePowerBlocker()
-    removeSettingsBlocker()
+    removeShieldOverlay()
+    cachedWindowManager = null
     serviceScope.cancel()
     reenableIfStillLocked()
     super.onDestroy()
   }
 
   private fun reenableIfStillLocked() {
-    if (isLockdownActive()) {
+    if (isLockdownActiveFast()) {
       AccessibilityController.scheduleReenableIfNeeded(this) {
         AlarmService.isAlarmActive ||
           AntiOversleepManager.isLocked(applicationContext) ||
@@ -222,30 +265,41 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
             AntiOversleepV2Manager.isActive(this@PowerMenuBlockerAccessibilityService)
         val now = SystemClock.uptimeMillis()
 
-        if (settingsBlockerView != null && now >= settingsBlockerHideAt) {
-          removeSettingsBlocker()
+        if (activeBlockedWindow && now >= settingsBlockerHideAt) {
+          activeBlockedWindow = false
+          settingsBlockerShownAt = 0L
+          settingsBlockerHideAt = 0L
         }
-        if (powerBlockerView != null && now >= powerBlockerHideAt) {
-          removePowerBlocker()
+        if (activePowerMenuBlock && now >= powerBlockerHideAt) {
+          activePowerMenuBlock = false
+          powerBlockerShownAt = 0L
+          powerBlockerHideAt = 0L
         }
 
         if (isRinging) {
           consecutiveIdlePolls = 0
           ensureTopShield()
+          ensureShieldOverlay()
+          syncShieldOverlayState()
           delay(ACTIVE_POLL_INTERVAL_MS)
         } else if (isAntiOversleepLocked) {
           consecutiveIdlePolls = 0
-          // During anti-oversleep waiting period, keep the service alive to block Settings,
-          // Accessibility toggle, Force Stop, Uninstall, and Power Menu without blocking normal
-          // notification shade / normal app use.
+          // During anti-oversleep waiting period, keep the service and pre-armed shield alive
+          // to block Settings, Accessibility toggle, Force Stop, Uninstall, and Power Menu
+          // instantaneously without blocking normal notification shade / normal app use.
           removeTopShield()
+          ensureShieldOverlay()
+          syncShieldOverlayState()
           delay(ACTIVE_POLL_INTERVAL_MS)
         } else {
           removeTopShield()
-          removePowerBlocker()
-          removeSettingsBlocker()
           activeBlockedWindow = false
           activePowerMenuBlock = false
+          powerBlockerShownAt = 0L
+          powerBlockerHideAt = 0L
+          settingsBlockerShownAt = 0L
+          settingsBlockerHideAt = 0L
+          removeShieldOverlay()
 
           // Never stay enabled outside an alarm or anti-oversleep lock: payment apps and Play
           // Integrity flag any enabled accessibility service, even though this one does not read
@@ -264,6 +318,14 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     }
   }
 
+  private fun windowManager(): WindowManager? {
+    val cached = cachedWindowManager
+    if (cached != null) return cached
+    return (getSystemService(Context.WINDOW_SERVICE) as? WindowManager).also {
+      cachedWindowManager = it
+    }
+  }
+
   /**
    * Transparent touch shield over the status bar area.
    *
@@ -272,10 +334,11 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
    */
   private fun ensureTopShield() {
     if (topShieldView != null) return
-    val windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+    val wm = windowManager() ?: return
 
     val shield = View(this).apply {
       setBackgroundColor(Color.TRANSPARENT)
+      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
       setOnTouchListener { _, _ -> true }
     }
 
@@ -285,14 +348,19 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
       PixelFormat.TRANSLUCENT
     ).apply {
       gravity = Gravity.TOP
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        layoutInDisplayCutoutMode =
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
     }
 
     try {
-      windowManager.addView(shield, params)
+      wm.addView(shield, params)
       topShieldView = shield
     } catch (_: Exception) {
       // Overlay permission can be revoked while the service is running.
@@ -303,7 +371,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     val view = topShieldView ?: return
     topShieldView = null
     try {
-      (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(view)
+      windowManager()?.removeView(view)
     } catch (_: Exception) {
     }
   }
@@ -323,93 +391,230 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     activePowerMenuBlock &&
       (SystemClock.uptimeMillis() - powerBlockerShownAt) < POWER_BLOCKER_MIN_HOLD_MS
 
+  private fun isSettingsBlockerInMinHold(): Boolean =
+    activeBlockedWindow &&
+      (SystemClock.uptimeMillis() - settingsBlockerShownAt) < SETTINGS_BLOCKER_MIN_HOLD_MS
+
+  private fun ensureShieldOverlay() {
+    if (shieldOverlayView != null && shieldOverlayParams != null) return
+    val wm = windowManager() ?: return
+
+    val density = resources.displayMetrics.density
+    fun dp(value: Int): Int = (value * density + 0.5f).toInt()
+
+    val titleView = TextView(this).apply {
+      text = "操作をブロックしました"
+      setTextColor(Color.WHITE)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+    }
+    val subtitleView = TextView(this).apply {
+      text = "アラーム・対策ロック中は利用できません"
+      setTextColor(SHIELD_SUBTITLE_COLOR)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+      gravity = Gravity.CENTER
+      setPadding(0, dp(8), 0, 0)
+    }
+    val content = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER
+      setPadding(dp(24), dp(24), dp(24), dp(24))
+      addView(titleView)
+      addView(subtitleView)
+    }
+
+    val container = FrameLayout(this).apply {
+      setBackgroundColor(SHIELD_BG_COLOR)
+      visibility = View.GONE
+      isClickable = true
+      isFocusable = false
+      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+      setOnTouchListener { _, _ -> true }
+      addView(
+        content,
+        FrameLayout.LayoutParams(
+          FrameLayout.LayoutParams.MATCH_PARENT,
+          FrameLayout.LayoutParams.WRAP_CONTENT,
+          Gravity.CENTER
+        )
+      )
+    }
+
+    val params = WindowManager.LayoutParams(
+      0,
+      0,
+      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+      SHIELD_PASS_THROUGH_FLAGS,
+      PixelFormat.OPAQUE
+    ).apply {
+      gravity = Gravity.TOP or Gravity.START
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        layoutInDisplayCutoutMode =
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
+
+    try {
+      wm.addView(container, params)
+      shieldOverlayView = container
+      shieldOverlayParams = params
+      shieldTitleView = titleView
+      shieldSubtitleView = subtitleView
+      shieldIsBlocking = false
+      shieldCurrentReason = null
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun setShieldBlocking(blocking: Boolean, reason: ShieldReason? = null) {
+    if (blocking) {
+      if (shieldOverlayView == null || shieldOverlayParams == null) {
+        ensureShieldOverlay()
+      }
+      val view = shieldOverlayView ?: return
+      val params = shieldOverlayParams ?: return
+
+      if (reason != null && reason != shieldCurrentReason) {
+        shieldCurrentReason = reason
+        when (reason) {
+          ShieldReason.POWER_MENU -> {
+            shieldTitleView?.text = "電源メニューをブロックしました"
+            shieldSubtitleView?.text = "アラーム・二度寝対策中は電源オプションを使用できません"
+          }
+          ShieldReason.SETTINGS -> {
+            shieldTitleView?.text = "設定・アンインストールをブロックしました"
+            shieldSubtitleView?.text = "二度寝対策中は変更できません"
+          }
+        }
+      }
+
+      if (shieldIsBlocking) return
+
+      params.width = WindowManager.LayoutParams.MATCH_PARENT
+      params.height = WindowManager.LayoutParams.MATCH_PARENT
+      params.flags = SHIELD_BLOCKING_FLAGS
+      view.visibility = View.VISIBLE
+      try {
+        windowManager()?.updateViewLayout(view, params)
+        shieldIsBlocking = true
+      } catch (_: Exception) {
+        removeShieldOverlay()
+        ensureShieldOverlay()
+        val retryView = shieldOverlayView ?: return
+        val retryParams = shieldOverlayParams ?: return
+        retryParams.width = WindowManager.LayoutParams.MATCH_PARENT
+        retryParams.height = WindowManager.LayoutParams.MATCH_PARENT
+        retryParams.flags = SHIELD_BLOCKING_FLAGS
+        retryView.visibility = View.VISIBLE
+        try {
+          windowManager()?.updateViewLayout(retryView, retryParams)
+          shieldIsBlocking = true
+        } catch (_: Exception) {
+        }
+      }
+      return
+    }
+
+    if (!shieldIsBlocking) return
+    val view = shieldOverlayView ?: return
+    val params = shieldOverlayParams ?: return
+    params.width = 0
+    params.height = 0
+    params.flags = SHIELD_PASS_THROUGH_FLAGS
+    view.visibility = View.GONE
+    shieldIsBlocking = false
+    shieldCurrentReason = null
+    try {
+      windowManager()?.updateViewLayout(view, params)
+    } catch (_: Exception) {
+      removeShieldOverlay()
+    }
+  }
+
+  private fun syncShieldOverlayState() {
+    when {
+      activePowerMenuBlock -> setShieldBlocking(true, ShieldReason.POWER_MENU)
+      activeBlockedWindow -> setShieldBlocking(true, ShieldReason.SETTINGS)
+      else -> setShieldBlocking(false)
+    }
+  }
+
+  private fun removeShieldOverlay() {
+    val view = shieldOverlayView
+    shieldOverlayView = null
+    shieldOverlayParams = null
+    shieldTitleView = null
+    shieldSubtitleView = null
+    shieldIsBlocking = false
+    shieldCurrentReason = null
+    if (view == null) return
+    try {
+      windowManager()?.removeView(view)
+    } catch (_: Exception) {
+    }
+  }
+
   /**
-   * Full-screen touch shield shown while the power menu is being dismissed.
-   * It prevents an immediate tap on "Restart"/"Power off" while the back action closes it.
+   * Full-screen opaque shield shown while the power menu is being dismissed.
+   * Covers the entire display instantly via the pre-armed overlay so the user cannot see or tap
+   * "Restart"/"Power off" during dismissal.
    */
   private fun showPowerBlocker() {
     val now = SystemClock.uptimeMillis()
     powerBlockerShownAt = now
     powerBlockerHideAt = now + POWER_BLOCKER_DURATION_MS
-    if (powerBlockerView != null) return
-
-    val windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
-    val blocker = View(this).apply {
-      setBackgroundColor(Color.TRANSPARENT)
-      setOnTouchListener { _, _ -> true }
-    }
-
-    val params = WindowManager.LayoutParams(
-      WindowManager.LayoutParams.MATCH_PARENT,
-      WindowManager.LayoutParams.MATCH_PARENT,
-      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-      PixelFormat.TRANSLUCENT
-    )
-
-    try {
-      windowManager.addView(blocker, params)
-      powerBlockerView = blocker
-    } catch (_: Exception) {
-    }
-  }
-
-  private fun removePowerBlocker() {
-    val view = powerBlockerView ?: return
-    powerBlockerView = null
-    powerBlockerShownAt = 0L
-    powerBlockerHideAt = 0L
-    try {
-      (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(view)
-    } catch (_: Exception) {
-    }
+    setShieldBlocking(true, ShieldReason.POWER_MENU)
   }
 
   /**
-   * Immediately blocks taps on Settings / Uninstall / Accessibility / Device Admin windows,
-   * dismisses them with staged Back + Home retries, and returns the user to MathWake's lock or
-   * alarm screen. Retries stop automatically as soon as a non-blocked window takes foreground.
+   * Immediately covers and blocks taps on Settings / Uninstall / Accessibility / Device Admin
+   * windows, launches MathWake right away, and dismisses them with tight Back + Home retries.
+   * Retries stop automatically as soon as a non-blocked window takes foreground.
    */
   private fun blockSettingsWindow(isRinging: Boolean) {
     val now = SystemClock.uptimeMillis()
-    showSettingsBlocker()
+    settingsBlockerShownAt = now
+    settingsBlockerHideAt = now + SETTINGS_BLOCKER_DURATION_MS
+    setShieldBlocking(true, ShieldReason.SETTINGS)
+
     if (now - lastSettingsBlockAt < SETTINGS_BLOCK_DEBOUNCE_MS) return
     lastSettingsBlockAt = now
 
     performGlobalAction(GLOBAL_ACTION_BACK)
+    returnToMathWake(isRinging = isRinging)
 
     serviceScope.launch {
-      delay(60L)
-      if (!isLockdownActive() || !activeBlockedWindow) return@launch
+      delay(35L)
+      if (!isLockdownActiveFast() || !activeBlockedWindow) return@launch
       performGlobalAction(GLOBAL_ACTION_HOME)
+      returnToMathWake(isRinging = isRinging)
 
-      delay(140L)
-      if (!isLockdownActive()) return@launch
+      delay(90L)
+      if (!isLockdownActiveFast()) return@launch
       if (activeBlockedWindow) {
         performGlobalAction(GLOBAL_ACTION_BACK)
         performGlobalAction(GLOBAL_ACTION_HOME)
       }
       returnToMathWake(isRinging = isRinging)
 
-      delay(240L)
-      if (!isLockdownActive() || !activeBlockedWindow) return@launch
+      delay(180L)
+      if (!isLockdownActiveFast() || !activeBlockedWindow) return@launch
       performGlobalAction(GLOBAL_ACTION_BACK)
       performGlobalAction(GLOBAL_ACTION_HOME)
       returnToMathWake(isRinging = isRinging)
     }
   }
 
-  private fun isLockdownActive(): Boolean =
+  private fun isLockdownActiveFast(): Boolean =
     AlarmService.isAlarmActive ||
-      AntiOversleepManager.isLocked(this) ||
-      AntiOversleepV2Manager.isActive(this)
+      AntiOversleepManager.isLockedFast(this) ||
+      AntiOversleepV2Manager.isActiveFast(this)
 
   private fun returnToMathWake(isRinging: Boolean) {
     if (isRinging && AlarmService.isAlarmActive) {
       AlarmService.notifyActivityPaused(this)
-    } else if (AntiOversleepManager.isLocked(this) || AntiOversleepV2Manager.isActive(this)) {
+    } else if (AntiOversleepManager.isLockedFast(this) || AntiOversleepV2Manager.isActiveFast(this)) {
       launchAntiOversleepLockScreen()
     }
   }
@@ -427,46 +632,9 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun showSettingsBlocker() {
-    settingsBlockerHideAt = SystemClock.uptimeMillis() + SETTINGS_BLOCKER_DURATION_MS
-    if (settingsBlockerView != null) return
-
-    val windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
-    val blocker = View(this).apply {
-      setBackgroundColor(Color.TRANSPARENT)
-      setOnTouchListener { _, _ -> true }
-    }
-
-    val params = WindowManager.LayoutParams(
-      WindowManager.LayoutParams.MATCH_PARENT,
-      WindowManager.LayoutParams.MATCH_PARENT,
-      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-      PixelFormat.TRANSLUCENT
-    )
-
-    try {
-      windowManager.addView(blocker, params)
-      settingsBlockerView = blocker
-    } catch (_: Exception) {
-    }
-  }
-
-  private fun removeSettingsBlocker() {
-    val view = settingsBlockerView ?: return
-    settingsBlockerView = null
-    settingsBlockerHideAt = 0L
-    try {
-      (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(view)
-    } catch (_: Exception) {
-    }
-  }
-
   private fun closeNotificationShade() {
     val now = SystemClock.uptimeMillis()
-    if (now - lastShadeActionAt < 120L) return
+    if (now - lastShadeActionAt < 100L) return
     lastShadeActionAt = now
 
     var handled = false
@@ -479,7 +647,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
     // Second attempt in case the shade animation was still starting.
     serviceScope.launch {
-      delay(80L)
+      delay(60L)
       if (AlarmService.isAlarmActive) {
         performGlobalAction(GLOBAL_ACTION_BACK)
       }
@@ -488,15 +656,15 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   private fun closePowerMenu() {
     val now = SystemClock.uptimeMillis()
-    if (now - lastPowerActionAt < 150L) return
+    if (now - lastPowerActionAt < POWER_ACTION_DEBOUNCE_MS) return
     lastPowerActionAt = now
 
     performGlobalAction(GLOBAL_ACTION_BACK)
     serviceScope.launch {
-      val retryDelays = longArrayOf(70L, 90L, 120L, 170L)
+      val retryDelays = longArrayOf(35L, 50L, 70L, 95L, 130L)
       for (waitMs in retryDelays) {
         delay(waitMs)
-        if (!isLockdownActive() || !activePowerMenuBlock) return@launch
+        if (!isLockdownActiveFast() || !activePowerMenuBlock) return@launch
         performGlobalAction(GLOBAL_ACTION_BACK)
       }
     }
@@ -517,6 +685,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       pkg == "com.miui.securitycenter" ||
       pkg.contains("globalactions") ||
       pkg.contains("powermenu") ||
+      pkg.contains("poweroptions") ||
       pkg.contains("samsung.android.app.power")
   }
 
@@ -525,12 +694,29 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     var isConnected: Boolean = false
       private set
 
+    private val SHIELD_BG_COLOR = Color.rgb(9, 13, 22) // Slate950 opaque
+    private val SHIELD_SUBTITLE_COLOR = Color.rgb(148, 163, 184) // Slate400
+
+    private const val SHIELD_PASS_THROUGH_FLAGS =
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+    private const val SHIELD_BLOCKING_FLAGS =
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
     private const val ACTIVE_POLL_INTERVAL_MS = 150L
     private const val IDLE_POLL_INTERVAL_MS = 250L
     private const val IDLE_DISABLE_CONFIRM_POLLS = 2
-    private const val SETTINGS_BLOCK_DEBOUNCE_MS = 150L
-    private const val SETTINGS_BLOCKER_DURATION_MS = 1_500L
-    private const val POWER_BLOCKER_DURATION_MS = 1_000L
-    private const val POWER_BLOCKER_MIN_HOLD_MS = 350L
+    private const val SETTINGS_BLOCK_DEBOUNCE_MS = 80L
+    private const val SETTINGS_BLOCKER_DURATION_MS = 1_200L
+    private const val SETTINGS_BLOCKER_MIN_HOLD_MS = 250L
+    private const val POWER_ACTION_DEBOUNCE_MS = 80L
+    private const val POWER_BLOCKER_DURATION_MS = 1_200L
+    private const val POWER_BLOCKER_MIN_HOLD_MS = 450L
   }
 }

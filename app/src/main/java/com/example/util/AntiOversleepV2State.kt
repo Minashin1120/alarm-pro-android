@@ -5,6 +5,84 @@ import kotlin.math.acos
 import kotlin.math.sqrt
 
 /**
+ * Shared monitoring mode used by the physical + software inactivity detector.
+ *
+ * - [ANTI_OVERSLEEP_V2]: Starts after an alarm is dismissed to prevent falling back asleep.
+ * - [ANTI_DOZE]: Starts standalone (scheduled or manual) without an initial alarm and rings
+ *   only when inactivity is detected and the warning goes unconfirmed.
+ */
+enum class ActivityMonitorMode(
+  val displayName: String,
+  val monitorChannelTitle: String,
+  val wakeCheckChannelTitle: String,
+  val warningTitle: String,
+  val warningBody: String,
+  val warningBadge: String,
+  val testBadge: String,
+  val confirmButtonLabel: String,
+  val confirmedToast: String,
+  val completedToast: String,
+  val retriggerReasonShort: String,
+  val alarmLabelSuffix: String,
+  val alarmChipPrefix: String,
+  val statusDescription: String,
+  val settingsBlockedMessage: String,
+  val testCompleteToast: String,
+  val testAlarmButtonLabel: String,
+  val testAlarmStartToast: String,
+) {
+  ANTI_OVERSLEEP_V2(
+    displayName = "二度寝対策v2",
+    monitorChannelTitle = "二度寝対策v2 操作監視",
+    wakeCheckChannelTitle = "二度寝対策v2 起床確認",
+    warningTitle = "起きてますか？",
+    warningBody = "画面をご確認して操作しない場合、再度アラームがなります。",
+    warningBadge = "二度寝対策v2・無操作検知",
+    testBadge = "二度寝対策v2・確認テスト",
+    confirmButtonLabel = "起きています（確認）",
+    confirmedToast = "起床を確認しました（操作監視を継続します）",
+    completedToast = "二度寝対策v2の監視が完了しました！",
+    retriggerReasonShort = "起床確認の応答がなかったため再鳴動",
+    alarmLabelSuffix = "未確認による再鳴動",
+    alarmChipPrefix = "再鳴動",
+    statusDescription = "物理的な動きと画面操作の両方を監視しています。\n監視が完了するまでアラーム設定の変更・削除はロックされます。",
+    settingsBlockedMessage = "二度寝対策v2監視中のため、設定アプリ・ユーザー補助変更・アンインストール画面をブロックしました。",
+    testCompleteToast = "起床確認テストをクリアしました！",
+    testAlarmButtonLabel = "5秒後にv2「起きてますか？」テスト",
+    testAlarmStartToast = "📳 5秒後に「起きてますか？」警告が出ます！画面をロックしてお待ちください",
+  ),
+  ANTI_DOZE(
+    displayName = "寝落ち対策",
+    monitorChannelTitle = "寝落ち対策 操作監視",
+    wakeCheckChannelTitle = "寝落ち対策 確認",
+    warningTitle = "寝落ちしていませんか？",
+    warningBody = "操作を確認できない場合、アラームが鳴ります。",
+    warningBadge = "寝落ち対策・無操作検知",
+    testBadge = "寝落ち対策・確認テスト",
+    confirmButtonLabel = "起きています",
+    confirmedToast = "確認しました（寝落ち対策を継続します）",
+    completedToast = "寝落ち対策の監視が完了しました！",
+    retriggerReasonShort = "寝落ち確認に応答がなかったためアラーム鳴動",
+    alarmLabelSuffix = "寝落ち検知による鳴動",
+    alarmChipPrefix = "寝落ち",
+    statusDescription = "スマホの物理的な動きと画面操作を監視しています。\n操作が途絶えると警告後にアラームが鳴り、監視完了まで設定変更はロックされます。",
+    settingsBlockedMessage = "寝落ち対策監視中のため、設定アプリ・ユーザー補助変更・アンインストール画面をブロックしました。",
+    testCompleteToast = "寝落ち確認テストをクリアしました！",
+    testAlarmButtonLabel = "5秒後に「寝落ちしていませんか？」テスト",
+    testAlarmStartToast = "📳 5秒後に「寝落ちしていませんか？」警告が出ます！画面をロックしてお待ちください",
+  );
+
+  val warningMessage: String
+    get() = "$warningTitle$warningBody"
+
+  companion object {
+    fun fromName(raw: String?): ActivityMonitorMode {
+      return values().firstOrNull { it.name == raw } ?: ANTI_OVERSLEEP_V2
+    }
+  }
+}
+
+/**
  * Lifecycle phase of an active Anti-Oversleep v2 session.
  *
  * - [MONITORING]: Monitoring combined physical motion and software interaction.
@@ -45,7 +123,10 @@ data class AntiOversleepV2Session(
   val confirmedCheckCount: Int = 0,
   val retriggerCount: Int = 0,
   val bootCount: Int = -1,
+  val mode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
 ) {
+  val isAntiDoze: Boolean
+    get() = mode == ActivityMonitorMode.ANTI_DOZE
   val inactivityMillis: Long
     get() = inactivityMinutes * AntiOversleepV2StateMachine.MILLIS_PER_MINUTE
 
@@ -320,6 +401,7 @@ object AntiOversleepV2StateMachine {
     monitorMinutes: Int,
     nowMillis: Long,
     bootCount: Int = -1,
+    mode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   ): AntiOversleepV2Session {
     val safeInactivity = clampInactivityMinutes(inactivityMinutes)
     val safeConfirm = clampConfirmSeconds(confirmSeconds)
@@ -348,6 +430,7 @@ object AntiOversleepV2StateMachine {
       confirmedCheckCount = 0,
       retriggerCount = 0,
       bootCount = bootCount,
+      mode = mode,
     )
   }
 

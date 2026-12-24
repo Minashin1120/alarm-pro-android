@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Psychology
@@ -83,6 +84,7 @@ import com.example.data.model.AlarmEntity
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.IndigoDoze
 import com.example.ui.theme.OrangeAccent
 import com.example.ui.theme.SkyInfo
 import com.example.ui.theme.Slate100
@@ -102,14 +104,21 @@ import com.example.util.QrUnlockManager
 @Composable
 fun AddEditAlarmDialog(
   initialAlarm: AlarmEntity?,
+  isAntiDozeMode: Boolean = initialAlarm?.isAntiDoze ?: false,
   onDismiss: () -> Unit,
   onSave: (AlarmEntity) -> Unit
 ) {
+  val isAntiDoze = isAntiDozeMode || (initialAlarm?.isAntiDoze == true)
+  val headerAccent = if (isAntiDoze) IndigoDoze else AmberPrimary
   val alarmKey = initialAlarm?.id
-  var hour by remember(alarmKey) { mutableIntStateOf(initialAlarm?.hour ?: 7) }
-  var minute by remember(alarmKey) { mutableIntStateOf(initialAlarm?.minute ?: 0) }
+  var hour by remember(alarmKey, isAntiDoze) {
+    mutableIntStateOf(initialAlarm?.hour ?: if (isAntiDoze) 23 else 7)
+  }
+  var minute by remember(alarmKey, isAntiDoze) { mutableIntStateOf(initialAlarm?.minute ?: 0) }
   var showTimePicker by remember(alarmKey) { mutableStateOf(false) }
-  var label by remember(alarmKey) { mutableStateOf(initialAlarm?.label ?: "朝の起床") }
+  var label by remember(alarmKey, isAntiDoze) {
+    mutableStateOf(initialAlarm?.label ?: if (isAntiDoze) "寝落ち対策" else "朝の起床")
+  }
   var daysOfWeek by remember(alarmKey) { mutableIntStateOf(initialAlarm?.daysOfWeek ?: 127) }
   var difficulty by remember(alarmKey) { mutableStateOf(initialAlarm?.difficulty ?: "MEDIUM") }
   var requiredCount by remember(alarmKey) { mutableIntStateOf(initialAlarm?.requiredCorrectCount ?: 3) }
@@ -246,19 +255,24 @@ fun AddEditAlarmDialog(
             modifier = Modifier
               .size(36.dp)
               .clip(CircleShape)
-              .background(AmberPrimary.copy(alpha = 0.2f)),
+              .background(headerAccent.copy(alpha = 0.2f)),
             contentAlignment = Alignment.Center
           ) {
             Icon(
-              imageVector = Icons.Default.Alarm,
+              imageVector = if (isAntiDoze) Icons.Default.Bedtime else Icons.Default.Alarm,
               contentDescription = null,
-              tint = AmberPrimary,
+              tint = headerAccent,
               modifier = Modifier.size(20.dp)
             )
           }
           Spacer(modifier = Modifier.width(10.dp))
           Text(
-            text = if (initialAlarm == null) "新しいアラームを追加" else "アラームを編集",
+            text = when {
+              isAntiDoze && initialAlarm == null -> "新しい寝落ち対策を追加"
+              isAntiDoze -> "寝落ち対策を編集"
+              initialAlarm == null -> "新しいアラームを追加"
+              else -> "アラームを編集"
+            },
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             color = Slate100
@@ -326,7 +340,7 @@ fun AddEditAlarmDialog(
               )
               Spacer(modifier = Modifier.width(6.dp))
               Text(
-                text = "タップして時刻を変更",
+                text = if (isAntiDoze) "タップして開始時刻を変更" else "タップして時刻を変更",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 color = Slate400
@@ -341,7 +355,7 @@ fun AddEditAlarmDialog(
         OutlinedTextField(
           value = label,
           onValueChange = { label = it },
-          label = { Text("アラーム名 / メモ") },
+          label = { Text(if (isAntiDoze) "寝落ち対策名 / メモ" else "アラーム名 / メモ") },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()
@@ -658,8 +672,8 @@ fun AddEditAlarmDialog(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 5.5. Anti-oversleep repeated follow-up & full app lock
-        Card(
+        // 5.5. Anti-oversleep repeated follow-up & full app lock (regular alarms only)
+        if (!isAntiDoze) Card(
           modifier = Modifier.fillMaxWidth(),
           colors = CardDefaults.cardColors(containerColor = Slate950),
           shape = RoundedCornerShape(16.dp),
@@ -1127,24 +1141,55 @@ fun AddEditAlarmDialog(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 5.6. Anti-oversleep v2 (physical + software inactivity wake-check)
-        AntiOversleepV2SettingsCard(
-          enabled = antiOversleepV2Enabled,
-          inactivityMinutes = antiOversleepV2InactivityMinutes,
-          confirmSeconds = antiOversleepV2ConfirmSeconds,
-          monitorMinutes = antiOversleepV2MonitorMinutes,
-          onEnabledChange = { antiOversleepV2Enabled = it },
-          onInactivityMinutesChange = { mins ->
-            antiOversleepV2InactivityMinutes = mins
-            if (antiOversleepV2MonitorMinutes < mins) {
-              antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(mins)
-            }
-          },
-          onConfirmSecondsChange = { antiOversleepV2ConfirmSeconds = it },
-          onMonitorMinutesChange = { mins ->
-            antiOversleepV2MonitorMinutes = mins.coerceAtLeast(antiOversleepV2InactivityMinutes)
-          },
-        )
+        // 5.6. Inactivity monitoring (shared by Anti-Oversleep v2 and standalone Anti-Doze mode)
+        if (isAntiDoze) {
+          AntiOversleepV2SettingsCard(
+            enabled = true,
+            inactivityMinutes = antiOversleepV2InactivityMinutes,
+            confirmSeconds = antiOversleepV2ConfirmSeconds,
+            monitorMinutes = antiOversleepV2MonitorMinutes,
+            onEnabledChange = {},
+            onInactivityMinutesChange = { mins ->
+              antiOversleepV2InactivityMinutes = mins
+              if (antiOversleepV2MonitorMinutes < mins) {
+                antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(mins)
+              }
+            },
+            onConfirmSecondsChange = { antiOversleepV2ConfirmSeconds = it },
+            onMonitorMinutesChange = { mins ->
+              antiOversleepV2MonitorMinutes = mins.coerceAtLeast(antiOversleepV2InactivityMinutes)
+            },
+            title = "寝落ち検知設定（操作監視・警告）",
+            enabledSummary = { inactivity, confirm, monitor ->
+              "${inactivity}分無操作で警告・${confirm}秒未確認で鳴動（監視${monitor}分）"
+            },
+            inactivityLabel = "寝落ちと判断する無操作時間",
+            confirmLabel = "「寝落ちしていませんか？」確認猶予",
+            monitorLabel = "寝落ち対策を続ける合計時間",
+            helperText = "※開始時刻になるとアラームは鳴らさずに操作監視を開始します。スマホの「物理的な動き」と「画面操作」が${antiOversleepV2InactivityMinutes}分間途絶えると、強いバイブ（イヤホン接続時は優しい音）と確認画面で警告し、${antiOversleepV2ConfirmSeconds}秒以内に確認されなければ上の設定でアラームが鳴動します。",
+            accentColor = IndigoDoze,
+            showToggle = false,
+            useBedtimeIcon = true,
+          )
+        } else {
+          AntiOversleepV2SettingsCard(
+            enabled = antiOversleepV2Enabled,
+            inactivityMinutes = antiOversleepV2InactivityMinutes,
+            confirmSeconds = antiOversleepV2ConfirmSeconds,
+            monitorMinutes = antiOversleepV2MonitorMinutes,
+            onEnabledChange = { antiOversleepV2Enabled = it },
+            onInactivityMinutesChange = { mins ->
+              antiOversleepV2InactivityMinutes = mins
+              if (antiOversleepV2MonitorMinutes < mins) {
+                antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(mins)
+              }
+            },
+            onConfirmSecondsChange = { antiOversleepV2ConfirmSeconds = it },
+            onMonitorMinutesChange = { mins ->
+              antiOversleepV2MonitorMinutes = mins.coerceAtLeast(antiOversleepV2InactivityMinutes)
+            },
+          )
+        }
 
         Spacer(modifier = Modifier.height(14.dp))
 
@@ -1321,7 +1366,7 @@ fun AddEditAlarmDialog(
                 id = initialAlarm?.id ?: 0L,
                 hour = hour,
                 minute = minute,
-                label = label.ifBlank { "アラーム" },
+                label = label.ifBlank { if (isAntiDoze) "寝落ち対策" else "アラーム" },
                 isEnabled = true,
                 daysOfWeek = daysOfWeek,
                 difficulty = difficulty,
@@ -1330,18 +1375,19 @@ fun AddEditAlarmDialog(
                 volumePercent = volumePercent.toInt(),
                 vibrate = vibrate,
                 qrRequired = qrRequired,
-                antiOversleepEnabled = antiOversleepEnabled,
+                antiOversleepEnabled = if (isAntiDoze) false else antiOversleepEnabled,
                 antiOversleepIntervalMinutes = antiOversleepIntervalMinutes,
                 antiOversleepRepeatCount = antiOversleepRepeatCount,
-                thirdSleepEnabled = antiOversleepEnabled && thirdSleepEnabled,
+                thirdSleepEnabled = !isAntiDoze && antiOversleepEnabled && thirdSleepEnabled,
                 thirdSleepIntervalMinutes = thirdSleepIntervalMinutes,
                 thirdSleepRepeatCount = thirdSleepRepeatCount,
-                antiOversleepV2Enabled = antiOversleepV2Enabled,
+                antiOversleepV2Enabled = if (isAntiDoze) true else antiOversleepV2Enabled,
                 antiOversleepV2InactivityMinutes = antiOversleepV2InactivityMinutes,
                 antiOversleepV2ConfirmSeconds = antiOversleepV2ConfirmSeconds,
                 antiOversleepV2MonitorMinutes = antiOversleepV2MonitorMinutes.coerceAtLeast(
                   antiOversleepV2InactivityMinutes
                 ),
+                isAntiDoze = isAntiDoze,
               )
               onSave(alarm)
             },
@@ -1351,7 +1397,7 @@ fun AddEditAlarmDialog(
               .testTag("save_alarm_button"),
             shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(
-              containerColor = AmberPrimary,
+              containerColor = headerAccent,
               contentColor = Slate950
             )
           ) {

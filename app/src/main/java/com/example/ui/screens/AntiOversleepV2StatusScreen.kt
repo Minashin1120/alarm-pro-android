@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PhoneAndroid
@@ -63,6 +64,8 @@ import com.example.math.MathProblemGenerator
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.IndigoDark
+import com.example.ui.theme.IndigoDoze
 import com.example.ui.theme.OrangeAccent
 import com.example.ui.theme.SkyInfo
 import com.example.ui.theme.Slate100
@@ -126,6 +129,10 @@ fun AntiOversleepV2StatusScreen(
     SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(session.monitorEndsAtMillis))
   }
   val difficultyLabel = MathProblemGenerator.getDifficultyLabel(session.difficulty)
+  val mode = session.mode
+  val isAntiDoze = session.isAntiDoze
+  val accentColor = if (isAntiDoze) IndigoDoze else TealV2
+  val accentDark = if (isAntiDoze) IndigoDark else TealDark
 
   Surface(
     modifier = Modifier
@@ -143,7 +150,7 @@ fun AntiOversleepV2StatusScreen(
               when (session.phase) {
                 AntiOversleepV2Phase.RETRIGGER_RINGING -> CrimsonAlarm.copy(alpha = 0.25f)
                 AntiOversleepV2Phase.WAKE_CHECK_PENDING -> AmberPrimary.copy(alpha = 0.22f)
-                AntiOversleepV2Phase.MONITORING -> TealDark.copy(alpha = 0.35f)
+                AntiOversleepV2Phase.MONITORING -> accentDark.copy(alpha = 0.35f)
               },
               Slate900,
             )
@@ -166,14 +173,14 @@ fun AntiOversleepV2StatusScreen(
           modifier = Modifier
             .size(80.dp)
             .clip(CircleShape)
-            .background(TealV2.copy(alpha = 0.18f))
-            .border(2.dp, TealV2.copy(alpha = 0.7f), CircleShape),
+            .background(accentColor.copy(alpha = 0.18f))
+            .border(2.dp, accentColor.copy(alpha = 0.7f), CircleShape),
           contentAlignment = Alignment.Center,
         ) {
           Icon(
-            imageVector = Icons.Default.Sensors,
-            contentDescription = "二度寝対策v2 監視中",
-            tint = TealV2,
+            imageVector = if (isAntiDoze) Icons.Default.Bedtime else Icons.Default.Sensors,
+            contentDescription = "${mode.displayName} 監視中",
+            tint = accentColor,
             modifier = Modifier.size(42.dp),
           )
         }
@@ -181,7 +188,7 @@ fun AntiOversleepV2StatusScreen(
         Spacer(modifier = Modifier.height(14.dp))
 
         Text(
-          text = "二度寝対策v2 監視中",
+          text = "${mode.displayName} 監視中",
           style = MaterialTheme.typography.headlineMedium,
           fontWeight = FontWeight.Black,
           color = Slate100,
@@ -191,7 +198,7 @@ fun AntiOversleepV2StatusScreen(
         Spacer(modifier = Modifier.height(6.dp))
 
         Text(
-          text = "物理的な動きと画面操作の両方を監視しています。\n監視が完了するまでアラーム設定の変更・削除はロックされます。",
+          text = mode.statusDescription,
           fontSize = 13.sp,
           color = Slate400,
           textAlign = TextAlign.Center,
@@ -217,7 +224,7 @@ fun AntiOversleepV2StatusScreen(
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-              text = "二度寝対策v2監視中のため、設定アプリ・ユーザー補助変更・アンインストール画面をブロックしました。",
+              text = mode.settingsBlockedMessage,
               fontSize = 12.sp,
               fontWeight = FontWeight.Bold,
               color = Slate100,
@@ -238,7 +245,7 @@ fun AntiOversleepV2StatusScreen(
             when (session.phase) {
               AntiOversleepV2Phase.RETRIGGER_RINGING -> CrimsonAlarm
               AntiOversleepV2Phase.WAKE_CHECK_PENDING -> AmberPrimary
-              AntiOversleepV2Phase.MONITORING -> TealV2.copy(alpha = 0.7f)
+              AntiOversleepV2Phase.MONITORING -> accentColor.copy(alpha = 0.7f)
             },
           ),
         ) {
@@ -251,7 +258,7 @@ fun AntiOversleepV2StatusScreen(
             when (session.phase) {
               AntiOversleepV2Phase.RETRIGGER_RINGING -> {
                 Text(
-                  text = "起床確認に応答がなかったため再鳴動中",
+                  text = mode.retriggerReasonShort,
                   fontSize = 14.sp,
                   fontWeight = FontWeight.Bold,
                   color = CrimsonAlarm,
@@ -280,7 +287,7 @@ fun AntiOversleepV2StatusScreen(
                 val deadlineRemainingMs = (session.confirmDeadlineAtMillis - nowMillis).coerceAtLeast(0L)
                 val secLeft = ((deadlineRemainingMs + 999L) / 1000L).toInt()
                 Text(
-                  text = "起きてますか？（確認待ち）",
+                  text = "${mode.warningTitle}（確認待ち）",
                   fontSize = 16.sp,
                   fontWeight = FontWeight.Black,
                   color = AmberPrimary,
@@ -317,7 +324,7 @@ fun AntiOversleepV2StatusScreen(
                   Icon(
                     imageVector = Icons.Default.Vibration,
                     contentDescription = null,
-                    tint = TealV2,
+                    tint = accentColor,
                     modifier = Modifier.size(18.dp),
                   )
                   Spacer(modifier = Modifier.width(6.dp))
@@ -325,7 +332,7 @@ fun AntiOversleepV2StatusScreen(
                     text = "このまま無操作が続くと警告まで",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
-                    color = TealV2,
+                    color = accentColor,
                   )
                 }
 
@@ -348,7 +355,7 @@ fun AntiOversleepV2StatusScreen(
                     .fillMaxWidth()
                     .height(8.dp)
                     .clip(RoundedCornerShape(4.dp)),
-                  color = if (inactivityRemainingMs <= 60_000L) AmberPrimary else TealV2,
+                  color = if (inactivityRemainingMs <= 60_000L) AmberPrimary else accentColor,
                   trackColor = Slate800,
                 )
 
@@ -451,8 +458,8 @@ fun AntiOversleepV2StatusScreen(
             ) {
               BadgeChip(
                 text = "無操作 ${session.inactivityMinutes}分 / 猶予 ${session.confirmSeconds}秒",
-                icon = Icons.Default.Sensors,
-                color = TealV2,
+                icon = if (isAntiDoze) Icons.Default.Bedtime else Icons.Default.Sensors,
+                color = accentColor,
               )
               BadgeChip(
                 text = "確認クリア ${session.confirmedCheckCount}回",

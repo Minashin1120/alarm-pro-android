@@ -22,6 +22,7 @@ import androidx.core.app.NotificationCompat
 import com.example.ActiveAlarmActivity
 import com.example.R
 import com.example.util.AccessibilityController
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
@@ -172,6 +173,7 @@ class AlarmService : Service() {
   private var cachedAntiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES
   private var cachedAntiOversleepV2SessionId: Long = 0L
   private var cachedAntiOversleepV2RetriggerCount: Int = 0
+  private var cachedMonitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2
   private var cachedIsTestAlarm: Boolean = false
   private var systemAudioStateSaved: Boolean = false
 
@@ -282,6 +284,9 @@ class AlarmService : Service() {
         AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
         0
       ),
+      monitorMode = ActivityMonitorMode.fromName(
+        intent.getStringExtra(AlarmScheduler.EXTRA_MONITOR_MODE)
+      ),
     )
     val baseResolvedPayload = rawPayload.reconcileWithActiveSession(
       AntiOversleepManager.getActiveSession(this)
@@ -337,6 +342,7 @@ class AlarmService : Service() {
     cachedAntiOversleepV2MonitorMinutes = resolvedPayload.antiOversleepV2MonitorMinutes
     cachedAntiOversleepV2SessionId = resolvedPayload.antiOversleepV2SessionId
     cachedAntiOversleepV2RetriggerCount = resolvedPayload.antiOversleepV2RetriggerCount
+    cachedMonitorMode = resolvedPayload.monitorMode
     val shouldVibrate = resolvedPayload.vibrate
     val isTestAlarm = cachedAntiOversleepSessionId <= 0L && cachedAntiOversleepV2SessionId <= 0L && (
       intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false) ||
@@ -418,7 +424,7 @@ class AlarmService : Service() {
   private fun reclaimScreenFocus() {
     val expectedTriggerId = currentTriggerId
     serviceScope.launch {
-      delay(400) // Brief delay to let the interrupting launch settle before grabbing back
+      delay(120) // Brief delay to let the interrupting launch settle before grabbing back
       if (isAlarmActive && currentTriggerId == expectedTriggerId) {
         launchActiveAlarmActivity(isFocusReclaim = true)
       }
@@ -429,7 +435,7 @@ class AlarmService : Service() {
     foregroundEnforcerJob?.cancel()
     foregroundEnforcerJob = serviceScope.launch {
       while (isActive && isAlarmActive) {
-        delay(1200)
+        delay(500)
         // If the activity lost focus (e.g. camera launched via double-press power button)
         if (!isActivityForeground && isAlarmActive) {
           launchActiveAlarmActivity(isFocusReclaim = true)
@@ -489,6 +495,7 @@ class AlarmService : Service() {
           AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
           cachedAntiOversleepV2RetriggerCount
         )
+        putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, cachedMonitorMode.name)
         putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, cachedIsTestAlarm)
       }
       startActivity(intent)
@@ -552,6 +559,7 @@ class AlarmService : Service() {
         AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT,
         cachedAntiOversleepV2RetriggerCount
       )
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, cachedMonitorMode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, cachedIsTestAlarm)
     }
 
@@ -565,7 +573,7 @@ class AlarmService : Service() {
     val stageLabel = if (antiOversleepStage == "THIRD_SLEEP") "三度寝対策" else "二度寝対策"
     val title = when {
       cachedAntiOversleepV2SessionId > 0L ->
-        "【MathWake】二度寝対策v2 再鳴動中（${cachedAntiOversleepV2RetriggerCount.coerceAtLeast(1)}回目）！"
+        "【MathWake】${cachedMonitorMode.displayName} アラーム鳴動中（${cachedAntiOversleepV2RetriggerCount.coerceAtLeast(1)}回目）！"
       antiOversleepSessionId > 0L && antiOversleepStep > 0 && antiOversleepTotal > 0 ->
         "【MathWake】${stageLabel}アラーム鳴動中（$antiOversleepStep/${antiOversleepTotal}回目）！"
       else ->
@@ -578,6 +586,7 @@ class AlarmService : Service() {
       antiOversleepTotal = antiOversleepTotal,
       v2SessionId = cachedAntiOversleepV2SessionId,
       v2RetriggerCount = cachedAntiOversleepV2RetriggerCount,
+      monitorMode = cachedMonitorMode,
     )
 
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)

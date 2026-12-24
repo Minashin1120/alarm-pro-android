@@ -46,7 +46,12 @@ data class AlarmEntity(
   @ColumnInfo(defaultValue = "30")
   val antiOversleepV2ConfirmSeconds: Int = 30,
   @ColumnInfo(defaultValue = "30")
-  val antiOversleepV2MonitorMinutes: Int = 30
+  val antiOversleepV2MonitorMinutes: Int = 30,
+  // Anti-doze mode: stored separately from normal alarms; starts inactivity monitoring directly
+  // at the scheduled time and only rings the alarm if the user stops operating the phone and
+  // fails to confirm the warning. Reuses the antiOversleepV2* duration fields above.
+  @ColumnInfo(defaultValue = "0")
+  val isAntiDoze: Boolean = false
 ) {
   val formattedTime: String
     get() = "%02d:%02d".format(hour, minute)

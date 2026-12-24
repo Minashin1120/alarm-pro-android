@@ -181,4 +181,9 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
     if (isAppLocked() || AlarmService.isAlarmActive) return
     AntiOversleepV2Manager.scheduleTestWakeCheck(context, alarm, 5)
   }
+
+  fun startAntiDozeNow(context: Context, alarm: AlarmEntity) {
+    if (isAppLocked() || AlarmService.isAlarmActive) return
+    AntiOversleepV2Manager.startFromAntiDozeTrigger(context, alarm)
+  }
 }

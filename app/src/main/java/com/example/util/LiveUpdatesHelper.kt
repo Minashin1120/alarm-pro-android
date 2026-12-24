@@ -108,9 +108,10 @@ object LiveUpdatesHelper {
     antiOversleepTotal: Int,
     v2SessionId: Long,
     v2RetriggerCount: Int,
+    monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   ): String {
     return when {
-      v2SessionId > 0L -> "再鳴動${v2RetriggerCount.coerceAtLeast(1)}"
+      v2SessionId > 0L -> "${monitorMode.alarmChipPrefix}${v2RetriggerCount.coerceAtLeast(1)}"
       antiOversleepSessionId > 0L && antiOversleepStep > 0 && antiOversleepTotal > 0 ->
         "${antiOversleepStep}/${antiOversleepTotal}"
       else -> "鳴動中"
@@ -118,20 +119,70 @@ object LiveUpdatesHelper {
   }
 
   /**
+   * Returns true when a live OS countdown chronometer should drive the Live Update chip
+   * instead of a static text label.
+   */
+  fun shouldUseCountdownChronometer(
+    targetWhenMillis: Long?,
+    useCountdownChronometer: Boolean,
+    nowMillis: Long = System.currentTimeMillis(),
+  ): Boolean {
+    return useCountdownChronometer && targetWhenMillis != null && targetWhenMillis > nowMillis
+  }
+
+  /**
+   * Resolves the `shortCriticalText` value passed to Android 16 Live Updates.
+   *
+   * Android 16 ranks non-null `shortCriticalText` ABOVE `setWhen` + `setUsesChronometer`, so
+   * passing a static label suppresses the OS's real-time countdown chip. When a countdown
+   * chronometer is active for a future target timestamp, this returns `null` so System UI renders
+   * the live ticking timer directly without requiring repeated `notify()` calls.
+   */
+  fun resolveChipShortCriticalText(
+    shortCriticalText: String?,
+    targetWhenMillis: Long?,
+    useCountdownChronometer: Boolean,
+    nowMillis: Long = System.currentTimeMillis(),
+  ): String? {
+    return if (shouldUseCountdownChronometer(targetWhenMillis, useCountdownChronometer, nowMillis)) {
+      null
+    } else {
+      shortCriticalText
+    }
+  }
+
+  /**
    * Configures a [NotificationCompat.Builder] to qualify as an Android 16 Live Update
    * while remaining completely safe on older Android versions.
+   *
+   * When [useCountdownChronometer] is true and [targetWhenMillis] is in the future,
+   * `shortCriticalText` is intentionally cleared to `null` so the OS displays a real-time
+   * ticking countdown in the status-bar chip instead of static text.
    */
   fun applyPromotedOngoing(
     builder: NotificationCompat.Builder,
-    shortCriticalText: String,
+    shortCriticalText: String? = null,
     targetWhenMillis: Long? = null,
     useCountdownChronometer: Boolean = false,
     onlyAlertOnce: Boolean = false,
+    nowMillis: Long = System.currentTimeMillis(),
   ): NotificationCompat.Builder {
+    val useChronometer = shouldUseCountdownChronometer(
+      targetWhenMillis = targetWhenMillis,
+      useCountdownChronometer = useCountdownChronometer,
+      nowMillis = nowMillis,
+    )
+    val effectiveShortText = resolveChipShortCriticalText(
+      shortCriticalText = shortCriticalText,
+      targetWhenMillis = targetWhenMillis,
+      useCountdownChronometer = useCountdownChronometer,
+      nowMillis = nowMillis,
+    )
+
     builder
       .setOngoing(true)
       .setRequestPromotedOngoing(true)
-      .setShortCriticalText(shortCriticalText)
+      .setShortCriticalText(effectiveShortText)
       .setColorized(false)
 
     if (onlyAlertOnce) {
@@ -142,7 +193,7 @@ object LiveUpdatesHelper {
       builder
         .setWhen(targetWhenMillis)
         .setShowWhen(true)
-      if (useCountdownChronometer) {
+      if (useChronometer) {
         builder
           .setUsesChronometer(true)
           .setChronometerCountDown(true)

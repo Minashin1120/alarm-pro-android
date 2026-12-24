@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.AlarmOff
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
@@ -100,6 +101,7 @@ import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.CrimsonDark
 import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.IndigoDoze
 import com.example.ui.theme.OrangeAccent
 import com.example.ui.theme.SkyInfo
 import com.example.ui.theme.Slate100
@@ -111,6 +113,7 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.ui.theme.TealV2
+import com.example.util.ActivityMonitorMode
 import com.example.util.CameraPermission
 import kotlinx.coroutines.launch
 
@@ -122,6 +125,7 @@ fun AlarmListScreen(
   onOpenLockdownSetup: () -> Unit,
   onOpenQrSetup: () -> Unit,
   onAddAlarmClick: () -> Unit,
+  onAddAntiDozeClick: () -> Unit = {},
   onEditAlarmClick: (AlarmEntity) -> Unit,
   onToggleAlarm: (AlarmEntity, Boolean) -> Unit,
   onDeleteAlarm: (AlarmEntity) -> Unit,
@@ -129,6 +133,7 @@ fun AlarmListScreen(
   onTestAlarmClick: (Context, AlarmEntity) -> Unit,
   onTestLockScreenAlarmClick: (Context, AlarmEntity) -> Unit = { _, _ -> },
   onTestV2WakeCheckClick: (Context, AlarmEntity) -> Unit = { _, _ -> },
+  onStartAntiDozeNowClick: (Context, AlarmEntity) -> Unit = { _, _ -> },
   onPracticeClick: () -> Unit
 ) {
   val context = LocalContext.current
@@ -137,6 +142,11 @@ fun AlarmListScreen(
   val coroutineScope = rememberCoroutineScope()
   val fullyLocked = permissionStatus.isFullLockdownGranted
   val fallbackReady = permissionStatus.allCriticalGranted
+  var selectedTab by remember { mutableStateOf(0) } // 0 = Alarms, 1 = Anti-Doze
+  val isAntiDozeTab = selectedTab == 1
+  val regularAlarms = remember(alarms) { alarms.filter { !it.isAntiDoze } }
+  val antiDozeAlarms = remember(alarms) { alarms.filter { it.isAntiDoze } }
+  val visibleAlarms = if (isAntiDozeTab) antiDozeAlarms else regularAlarms
   // Safety net: a QR alarm cannot be dismissed if the camera permission was revoked later.
   var isCameraGranted by remember { mutableStateOf(CameraPermission.isGranted(context)) }
   DisposableEffect(lifecycleOwner) {
@@ -155,11 +165,12 @@ fun AlarmListScreen(
   var testAlarmTarget by remember { mutableStateOf<AlarmEntity?>(null) }
 
   fun deleteWithUndo(alarm: AlarmEntity) {
+    val itemKind = if (alarm.isAntiDoze) "寝落ち対策" else "アラーム"
     onDeleteAlarm(alarm)
     coroutineScope.launch {
       snackbarHostState.currentSnackbarData?.dismiss()
       val result = snackbarHostState.showSnackbar(
-        message = "${alarm.formattedTime} のアラームを削除しました",
+        message = "${alarm.formattedTime} の${itemKind}を削除しました",
         actionLabel = "元に戻す",
         duration = SnackbarDuration.Short
       )
@@ -272,20 +283,20 @@ fun AlarmListScreen(
     },
     floatingActionButton = {
       FloatingActionButton(
-        onClick = onAddAlarmClick,
-        containerColor = AmberPrimary,
+        onClick = { if (isAntiDozeTab) onAddAntiDozeClick() else onAddAlarmClick() },
+        containerColor = if (isAntiDozeTab) IndigoDoze else AmberPrimary,
         contentColor = Slate950,
         shape = RoundedCornerShape(18.dp),
-        modifier = Modifier.testTag("add_alarm_fab")
+        modifier = Modifier.testTag(if (isAntiDozeTab) "add_anti_doze_fab" else "add_alarm_fab")
       ) {
         Row(
           modifier = Modifier.padding(horizontal = 16.dp),
           verticalAlignment = Alignment.CenterVertically
         ) {
-          Icon(Icons.Default.Add, contentDescription = "アラームを追加")
+          Icon(Icons.Default.Add, contentDescription = if (isAntiDozeTab) "寝落ち対策を追加" else "アラームを追加")
           Spacer(modifier = Modifier.width(6.dp))
           Text(
-            text = "アラーム追加",
+            text = if (isAntiDozeTab) "寝落ち対策追加" else "アラーム追加",
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp
           )
@@ -433,7 +444,40 @@ fun AlarmListScreen(
         )
       }
 
-      if (alarms.isEmpty()) {
+      // Mode Switcher: Regular Alarms vs. Standalone Anti-Doze Mode
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp, vertical = 8.dp)
+          .clip(RoundedCornerShape(14.dp))
+          .background(Slate900)
+          .border(1.dp, Slate800, RoundedCornerShape(14.dp))
+          .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+      ) {
+        ModeTabButton(
+          modifier = Modifier
+            .weight(1f)
+            .testTag("tab_regular_alarms"),
+          label = "アラーム (${regularAlarms.size})",
+          icon = Icons.Default.Alarm,
+          selected = !isAntiDozeTab,
+          accentColor = AmberPrimary,
+          onClick = { selectedTab = 0 },
+        )
+        ModeTabButton(
+          modifier = Modifier
+            .weight(1f)
+            .testTag("tab_anti_doze"),
+          label = "寝落ち対策 (${antiDozeAlarms.size})",
+          icon = Icons.Default.Bedtime,
+          selected = isAntiDozeTab,
+          accentColor = IndigoDoze,
+          onClick = { selectedTab = 1 },
+        )
+      }
+
+      if (visibleAlarms.isEmpty()) {
         // Empty State
         Column(
           modifier = Modifier
@@ -443,28 +487,33 @@ fun AlarmListScreen(
           verticalArrangement = Arrangement.Center
         ) {
           Icon(
-            imageVector = Icons.Default.AlarmOff,
+            imageVector = if (isAntiDozeTab) Icons.Default.Bedtime else Icons.Default.AlarmOff,
             contentDescription = null,
-            tint = Slate600,
+            tint = if (isAntiDozeTab) IndigoDoze.copy(alpha = 0.55f) else Slate600,
             modifier = Modifier.size(72.dp)
           )
           Spacer(modifier = Modifier.height(16.dp))
           Text(
-            text = "アラームがありません",
+            text = if (isAntiDozeTab) "寝落ち対策がありません" else "アラームがありません",
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold,
             color = Slate200
           )
           Spacer(modifier = Modifier.height(6.dp))
           Text(
-            text = "右下の「アラーム追加」ボタンを押して\n計算パズル付きのアラームを作成しましょう。",
+            text = if (isAntiDozeTab) {
+              "右下の「寝落ち対策追加」ボタンを押して\n無操作を検知して警告→アラームを鳴らす\n寝落ち対策モードを作成しましょう。"
+            } else {
+              "右下の「アラーム追加」ボタンを押して\n計算パズル付きのアラームを作成しましょう。"
+            },
             fontSize = 13.sp,
             color = Slate400,
-            textAlign = TextAlign.Center
+            textAlign = TextAlign.Center,
+            lineHeight = 19.sp
           )
         }
       } else {
-        // Alarms List
+        // Alarms / Anti-Doze List
         LazyColumn(
           modifier = Modifier
             .fillMaxSize()
@@ -473,17 +522,21 @@ fun AlarmListScreen(
         ) {
           item {
             Text(
-              text = "← 左にスワイプでアラームを削除",
+              text = if (isAntiDozeTab) {
+                "開始時刻になると操作監視を開始し、無操作を検知すると警告後にアラームが鳴ります"
+              } else {
+                "← 左にスワイプでアラームを削除"
+              },
               fontSize = 11.sp,
-              color = Slate600,
-              textAlign = TextAlign.End,
+              color = if (isAntiDozeTab) IndigoDoze.copy(alpha = 0.85f) else Slate600,
+              textAlign = if (isAntiDozeTab) TextAlign.Start else TextAlign.End,
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp, end = 4.dp)
+                .padding(top = 4.dp, end = 4.dp)
             )
           }
 
-          items(alarms, key = { it.id }) { alarm ->
+          items(visibleAlarms, key = { it.id }) { alarm ->
             SwipeToDeleteAlarmCard(
               alarm = alarm,
               modifier = Modifier.animateItem(),
@@ -491,7 +544,8 @@ fun AlarmListScreen(
               onToggle = { onToggleAlarm(alarm, it) },
               onEdit = { onEditAlarmClick(alarm) },
               onDelete = { alarmToDelete = alarm },
-              onTest = { testAlarmTarget = alarm }
+              onTest = { testAlarmTarget = alarm },
+              onStartNow = { onStartAntiDozeNowClick(context, alarm) },
             )
           }
 
@@ -505,12 +559,13 @@ fun AlarmListScreen(
 
   // Delete Confirmation Dialog
   alarmToDelete?.let { alarm ->
+    val itemKind = if (alarm.isAntiDoze) "寝落ち対策" else "アラーム"
     AlertDialog(
       onDismissRequest = { alarmToDelete = null },
-      title = { Text("アラームを削除しますか？", color = Slate100, fontWeight = FontWeight.Bold) },
+      title = { Text("${itemKind}を削除しますか？", color = Slate100, fontWeight = FontWeight.Bold) },
       text = {
         Text(
-          "${alarm.formattedTime} (${alarm.label}) のアラームを削除します。",
+          "${alarm.formattedTime} (${alarm.label}) の${itemKind}を削除します。",
           color = Slate400
         )
       },
@@ -569,10 +624,12 @@ fun AlarmListScreen(
             color = Slate400
           )
 
-          if (alarm.antiOversleepEnabled || alarm.antiOversleepV2Enabled) {
+          if (alarm.isAntiDoze || alarm.antiOversleepEnabled || alarm.antiOversleepV2Enabled) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
               text = when {
+                alarm.isAntiDoze ->
+                  "※テストでは寝落ち対策の監視ロックは発動しません（下の確認テストで警告画面を確認できます）"
                 alarm.antiOversleepEnabled && alarm.thirdSleepEnabled ->
                   "※テスト鳴動では二度寝・三度寝対策の再鳴動・アプリ完全ロックは発動しません"
                 alarm.antiOversleepEnabled ->
@@ -581,7 +638,11 @@ fun AlarmListScreen(
                   "※テスト鳴動では二度寝対策v2の監視ロックは発動しません（下のv2テストで確認できます）"
               },
               fontSize = 11.sp,
-              color = if (alarm.antiOversleepEnabled) OrangeAccent else TealV2,
+              color = when {
+                alarm.isAntiDoze -> IndigoDoze
+                alarm.antiOversleepEnabled -> OrangeAccent
+                else -> TealV2
+              },
               textAlign = TextAlign.Center
             )
           }
@@ -638,7 +699,13 @@ fun AlarmListScreen(
             Text("今すぐアプリ内でテスト", fontSize = 13.sp)
           }
 
-          if (alarm.antiOversleepV2Enabled) {
+          if (alarm.isAntiDoze || alarm.antiOversleepV2Enabled) {
+            val testMode = if (alarm.isAntiDoze) {
+              ActivityMonitorMode.ANTI_DOZE
+            } else {
+              ActivityMonitorMode.ANTI_OVERSLEEP_V2
+            }
+            val testAccent = if (alarm.isAntiDoze) IndigoDoze else TealV2
             Spacer(modifier = Modifier.height(10.dp))
             OutlinedButton(
               onClick = {
@@ -647,7 +714,7 @@ fun AlarmListScreen(
                 onTestV2WakeCheckClick(context, target)
                 android.widget.Toast.makeText(
                   context,
-                  "📳 5秒後に「起きてますか？」警告が出ます！画面をロックしてお待ちください",
+                  testMode.testAlarmStartToast,
                   android.widget.Toast.LENGTH_LONG
                 ).show()
               },
@@ -656,12 +723,16 @@ fun AlarmListScreen(
                 .height(48.dp)
                 .testTag("test_v2_wake_check_button"),
               shape = RoundedCornerShape(12.dp),
-              border = androidx.compose.foundation.BorderStroke(1.dp, TealV2.copy(alpha = 0.7f)),
-              colors = ButtonDefaults.outlinedButtonColors(contentColor = TealV2)
+              border = androidx.compose.foundation.BorderStroke(1.dp, testAccent.copy(alpha = 0.7f)),
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = testAccent)
             ) {
-              Icon(Icons.Default.Sensors, contentDescription = null, modifier = Modifier.size(18.dp))
+              Icon(
+                imageVector = if (alarm.isAntiDoze) Icons.Default.Bedtime else Icons.Default.Sensors,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+              )
               Spacer(modifier = Modifier.width(6.dp))
-              Text("5秒後にv2「起きてますか？」テスト", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+              Text(testMode.testAlarmButtonLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
           }
 
@@ -687,6 +758,7 @@ private fun SwipeToDeleteAlarmCard(
   onEdit: () -> Unit,
   onDelete: () -> Unit,
   onTest: () -> Unit,
+  onStartNow: () -> Unit = {},
   modifier: Modifier = Modifier
 ) {
   val hapticFeedback = LocalHapticFeedback.current
@@ -775,7 +847,8 @@ private fun SwipeToDeleteAlarmCard(
       onToggle = onToggle,
       onEdit = onEdit,
       onDelete = onDelete,
-      onTest = onTest
+      onTest = onTest,
+      onStartNow = onStartNow,
     )
   }
 }
@@ -787,8 +860,10 @@ fun AlarmCard(
   onToggle: (Boolean) -> Unit,
   onEdit: () -> Unit,
   onDelete: () -> Unit,
-  onTest: () -> Unit
+  onTest: () -> Unit,
+  onStartNow: () -> Unit = {},
 ) {
+  val accentColor = if (alarm.isAntiDoze) IndigoDoze else AmberPrimary
   Card(
     modifier = Modifier
       .fillMaxWidth()
@@ -799,7 +874,7 @@ fun AlarmCard(
     shape = RoundedCornerShape(20.dp),
     border = androidx.compose.foundation.BorderStroke(
       1.dp,
-      if (alarm.isEnabled) AmberPrimary.copy(alpha = 0.4f) else Slate800
+      if (alarm.isEnabled) accentColor.copy(alpha = 0.4f) else Slate800
     )
   ) {
     Column(
@@ -824,16 +899,16 @@ fun AlarmCard(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-              text = alarm.daysSummary,
+              text = if (alarm.isAntiDoze) "開始 ${alarm.daysSummary}" else alarm.daysSummary,
               fontSize = 12.sp,
-              color = if (alarm.isEnabled) AmberPrimary else Slate600,
+              color = if (alarm.isEnabled) accentColor else Slate600,
               fontWeight = FontWeight.SemiBold,
               modifier = Modifier.padding(bottom = 6.dp)
             )
           }
 
           Text(
-            text = alarm.label.ifBlank { "アラーム" },
+            text = alarm.label.ifBlank { if (alarm.isAntiDoze) "寝落ち対策" else "アラーム" },
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             color = if (alarm.isEnabled) Slate200 else Slate600
@@ -845,7 +920,7 @@ fun AlarmCard(
           onCheckedChange = onToggle,
           modifier = Modifier.testTag("alarm_switch_${alarm.id}"),
           colors = SwitchDefaults.colors(
-            checkedThumbColor = AmberPrimary,
+            checkedThumbColor = accentColor,
             checkedTrackColor = Slate800,
             uncheckedThumbColor = Slate600,
             uncheckedTrackColor = Slate800
@@ -887,29 +962,38 @@ fun AlarmCard(
           )
         }
 
-        // Anti-oversleep repeated follow-up badge
-        if (alarm.antiOversleepEnabled) {
+        // Anti-doze standalone monitoring badge (or Anti-oversleep v2 badge for regular alarms)
+        if (alarm.isAntiDoze) {
           BadgeChip(
-            text = "二度寝対策: ${alarm.antiOversleepIntervalMinutes}分後 × ${alarm.antiOversleepRepeatCount}回",
-            icon = Icons.Default.Replay,
-            color = OrangeAccent
+            text = "無操作${alarm.antiOversleepV2InactivityMinutes}分で警告 / 猶予${alarm.antiOversleepV2ConfirmSeconds}秒（監視${alarm.antiOversleepV2MonitorMinutes}分）",
+            icon = Icons.Default.Bedtime,
+            color = IndigoDoze
           )
-          if (alarm.thirdSleepEnabled) {
+        } else {
+          // Anti-oversleep repeated follow-up badge
+          if (alarm.antiOversleepEnabled) {
             BadgeChip(
-              text = "三度寝対策: ${alarm.thirdSleepIntervalMinutes}分後 × ${alarm.thirdSleepRepeatCount}回",
+              text = "二度寝対策: ${alarm.antiOversleepIntervalMinutes}分後 × ${alarm.antiOversleepRepeatCount}回",
               icon = Icons.Default.Replay,
-              color = CrimsonAlarm
+              color = OrangeAccent
+            )
+            if (alarm.thirdSleepEnabled) {
+              BadgeChip(
+                text = "三度寝対策: ${alarm.thirdSleepIntervalMinutes}分後 × ${alarm.thirdSleepRepeatCount}回",
+                icon = Icons.Default.Replay,
+                color = CrimsonAlarm
+              )
+            }
+          }
+
+          // Anti-oversleep v2 (physical + software inactivity wake-check) badge
+          if (alarm.antiOversleepV2Enabled) {
+            BadgeChip(
+              text = "二度寝対策v2: ${alarm.antiOversleepV2InactivityMinutes}分無操作で警告（監視${alarm.antiOversleepV2MonitorMinutes}分）",
+              icon = Icons.Default.Sensors,
+              color = TealV2
             )
           }
-        }
-
-        // Anti-oversleep v2 (physical + software inactivity wake-check) badge
-        if (alarm.antiOversleepV2Enabled) {
-          BadgeChip(
-            text = "二度寝対策v2: ${alarm.antiOversleepV2InactivityMinutes}分無操作で警告（監視${alarm.antiOversleepV2MonitorMinutes}分）",
-            icon = Icons.Default.Sensors,
-            color = TealV2
-          )
         }
 
         // Volume Mode Badge
@@ -930,37 +1014,67 @@ fun AlarmCard(
 
       Spacer(modifier = Modifier.height(14.dp))
 
-      // Row 3: Actions (Test, Edit, Delete)
+      // Row 3: Actions (Start Now for anti-doze, Test, Edit, Delete)
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
-        // Test Run Button
-        Button(
-          onClick = onTest,
-          modifier = Modifier.testTag("test_alarm_button_${alarm.id}"),
-          shape = RoundedCornerShape(12.dp),
-          colors = ButtonDefaults.buttonColors(
-            containerColor = Slate800,
-            contentColor = AmberPrimary
-          ),
-          contentPadding = androidx.compose.foundation.layout.PaddingValues(
-            horizontal = 14.dp,
-            vertical = 6.dp
-          )
-        ) {
-          Icon(
-            imageVector = Icons.Default.PlayArrow,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp)
-          )
-          Spacer(modifier = Modifier.width(6.dp))
-          Text(
-            text = "テスト鳴動",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold
-          )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (alarm.isAntiDoze) {
+            Button(
+              onClick = onStartNow,
+              modifier = Modifier.testTag("start_anti_doze_button_${alarm.id}"),
+              shape = RoundedCornerShape(12.dp),
+              colors = ButtonDefaults.buttonColors(
+                containerColor = IndigoDoze,
+                contentColor = Slate950
+              ),
+              contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                horizontal = 12.dp,
+                vertical = 6.dp
+              )
+            ) {
+              Icon(
+                imageVector = Icons.Default.Bedtime,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+              )
+              Spacer(modifier = Modifier.width(5.dp))
+              Text(
+                text = "今すぐ開始",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+              )
+            }
+          }
+
+          // Test Run Button
+          Button(
+            onClick = onTest,
+            modifier = Modifier.testTag("test_alarm_button_${alarm.id}"),
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+              containerColor = Slate800,
+              contentColor = if (alarm.isAntiDoze) Slate200 else AmberPrimary
+            ),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+              horizontal = 12.dp,
+              vertical = 6.dp
+            )
+          ) {
+            Icon(
+              imageVector = Icons.Default.PlayArrow,
+              contentDescription = null,
+              modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+              text = if (alarm.isAntiDoze) "テスト" else "テスト鳴動",
+              fontSize = 12.sp,
+              fontWeight = FontWeight.Bold
+            )
+          }
         }
 
         Row {
@@ -990,6 +1104,45 @@ fun AlarmCard(
         }
       }
     }
+  }
+}
+
+@Composable
+private fun ModeTabButton(
+  label: String,
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  selected: Boolean,
+  accentColor: Color,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Row(
+    modifier = modifier
+      .clip(RoundedCornerShape(10.dp))
+      .background(if (selected) accentColor.copy(alpha = 0.2f) else Color.Transparent)
+      .border(
+        width = 1.dp,
+        color = if (selected) accentColor.copy(alpha = 0.7f) else Color.Transparent,
+        shape = RoundedCornerShape(10.dp),
+      )
+      .clickable { onClick() }
+      .padding(vertical = 9.dp, horizontal = 10.dp),
+    horizontalArrangement = Arrangement.Center,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = null,
+      tint = if (selected) accentColor else Slate400,
+      modifier = Modifier.size(16.dp),
+    )
+    Spacer(modifier = Modifier.width(6.dp))
+    Text(
+      text = label,
+      fontSize = 13.sp,
+      fontWeight = FontWeight.Bold,
+      color = if (selected) Slate100 else Slate400,
+    )
   }
 }
 

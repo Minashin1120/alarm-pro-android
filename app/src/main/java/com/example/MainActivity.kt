@@ -86,7 +86,7 @@ class MainActivity : ComponentActivity() {
       settingsBlockedNoticeNonce += 1L
       Toast.makeText(
         this,
-        "二度寝対策ロック中のため、設定・アンインストール操作をブロックしました",
+        "対策ロック中のため、設定・アンインストール操作をブロックしました",
         Toast.LENGTH_SHORT,
       ).show()
     }
@@ -111,6 +111,7 @@ fun MathWakeApp(
   var currentScreen by remember { mutableStateOf(CurrentScreen.ALARM_LIST) }
   var isAddEditDialogOpen by remember { mutableStateOf(false) }
   var editingAlarm by remember { mutableStateOf<AlarmEntity?>(null) }
+  var isEditingAntiDoze by remember { mutableStateOf(false) }
   var isLockdownSetupDialogOpen by remember { mutableStateOf(false) }
 
   var permissionStatus by remember { mutableStateOf(PermissionManager.checkStatus(context)) }
@@ -287,10 +288,17 @@ fun MathWakeApp(
         },
         onAddAlarmClick = {
           editingAlarm = null
+          isEditingAntiDoze = false
+          isAddEditDialogOpen = true
+        },
+        onAddAntiDozeClick = {
+          editingAlarm = null
+          isEditingAntiDoze = true
           isAddEditDialogOpen = true
         },
         onEditAlarmClick = { alarm ->
           editingAlarm = alarm
+          isEditingAntiDoze = alarm.isAntiDoze
           isAddEditDialogOpen = true
         },
         onToggleAlarm = { alarm, enabled ->
@@ -310,6 +318,9 @@ fun MathWakeApp(
         },
         onTestV2WakeCheckClick = { ctx, alarm ->
           viewModel.testAntiOversleepV2WakeCheck(ctx, alarm)
+        },
+        onStartAntiDozeNowClick = { ctx, alarm ->
+          viewModel.startAntiDozeNow(ctx, alarm)
         },
         onPracticeClick = {
           currentScreen = CurrentScreen.MATH_PRACTICE
@@ -333,14 +344,17 @@ fun MathWakeApp(
   if (isAddEditDialogOpen) {
     AddEditAlarmDialog(
       initialAlarm = editingAlarm,
+      isAntiDozeMode = isEditingAntiDoze,
       onDismiss = {
         isAddEditDialogOpen = false
         editingAlarm = null
+        isEditingAntiDoze = false
       },
       onSave = { alarm ->
         viewModel.saveAlarm(alarm)
         isAddEditDialogOpen = false
         editingAlarm = null
+        isEditingAntiDoze = false
       }
     )
   }

@@ -57,17 +57,35 @@ object AntiOversleepManager {
   private const val KEY_V2_CONFIRM_SECONDS = "v2_confirm_seconds"
   private const val KEY_V2_MONITOR_MINUTES = "v2_monitor_minutes"
 
+  @Volatile
+  private var cachedActiveFlag: Boolean? = null
+
   @Synchronized
   fun getActiveSession(context: Context): AntiOversleepSession? {
     val appContext = context.applicationContext
-    val session = readStoredSession(appContext) ?: return null
+    val session = readStoredSession(appContext)
+    if (session == null) {
+      cachedActiveFlag = false
+      return null
+    }
     val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
     val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
     if (AntiOversleepStateMachine.shouldDiscardStaleSession(session, currentBoot, resumeEnabled)) {
       abortSessionAfterReboot(appContext, clearKeyguardLock = session.isRinging)
       return null
     }
+    cachedActiveFlag = true
     return session
+  }
+
+  /**
+   * Lock-free, zero-IPC check for latency-sensitive paths such as accessibility event dispatch.
+   * Hydrates from storage on first call after process start.
+   */
+  fun isLockedFast(context: Context): Boolean {
+    val cached = cachedActiveFlag
+    if (cached != null) return cached
+    return isLocked(context)
   }
 
   private fun readStoredSession(context: Context): AntiOversleepSession? {
@@ -465,6 +483,7 @@ object AntiOversleepManager {
       .putInt(KEY_V2_CONFIRM_SECONDS, session.antiOversleepV2ConfirmSeconds)
       .putInt(KEY_V2_MONITOR_MINUTES, session.antiOversleepV2MonitorMinutes)
       .commit()
+    cachedActiveFlag = true
   }
 
   private fun clearSession(context: Context) {
@@ -473,6 +492,7 @@ object AntiOversleepManager {
       .edit()
       .clear()
       .commit()
+    cachedActiveFlag = false
   }
 
   private fun showWaitingNotification(context: Context, session: AntiOversleepSession) {
@@ -509,11 +529,12 @@ object AntiOversleepManager {
       "まもなく"
     }
 
+    val nowMillis = System.currentTimeMillis()
     val stageLabel = session.stage.displayName
     val completedSteps = (session.totalRepeats - session.remainingRepeats).coerceAtLeast(0)
     val progress = LiveUpdatesHelper.computeStepProgress(completedSteps, session.totalRepeats)
     val chipText = "${session.remainingRepeats}/${session.totalRepeats}回"
-    val targetWhenMillis = session.nextTriggerAtMillis.takeIf { it > 0L }
+    val targetWhenMillis = session.nextTriggerAtMillis.takeIf { it > nowMillis }
 
     val builder = NotificationCompat.Builder(appContext, NOTIFICATION_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
@@ -529,7 +550,9 @@ object AntiOversleepManager {
       builder = builder,
       shortCriticalText = chipText,
       targetWhenMillis = targetWhenMillis,
+      useCountdownChronometer = targetWhenMillis != null,
       onlyAlertOnce = true,
+      nowMillis = nowMillis,
     )
     LiveUpdatesHelper.applyProgressStyle(
       builder = builder,

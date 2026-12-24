@@ -8,9 +8,11 @@ import android.os.PowerManager
 import com.example.ActiveAlarmActivity
 import com.example.data.AppDatabase
 import com.example.data.model.AlarmEntity
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
@@ -101,6 +103,28 @@ class AlarmReceiver : BroadcastReceiver() {
             executePostFireDbAction(appContext, db, decision.postFireAction)
           }
 
+          is AlarmTriggerDecision.StartAntiDozeSession -> {
+            val p = decision.payload
+            val existingMonitor = AntiOversleepV2Manager.getActiveSession(appContext)
+            if (existingMonitor == null && !AlarmService.isAlarmActive) {
+              AntiOversleepV2Manager.startFromAntiDozeTrigger(
+                context = appContext,
+                sourceAlarmId = p.alarmId,
+                label = p.label,
+                difficulty = p.difficulty,
+                requiredCorrectCount = p.requiredCorrectCount,
+                useDeviceVolume = p.useDeviceVolume,
+                volumePercent = p.volumePercent,
+                vibrate = p.vibrate,
+                qrRequired = p.qrRequired,
+                inactivityMinutes = p.antiOversleepV2InactivityMinutes,
+                confirmSeconds = p.antiOversleepV2ConfirmSeconds,
+                monitorMinutes = p.antiOversleepV2MonitorMinutes,
+              )
+            }
+            executePostFireDbAction(appContext, db, decision.postFireAction)
+          }
+
           is AlarmTriggerDecision.Fire -> {
             fireAlarm(appContext, db, decision, isTestAlarm = isLockScreenTest)
           }
@@ -171,6 +195,10 @@ class AlarmReceiver : BroadcastReceiver() {
       antiOversleepV2MonitorMinutes = intent.getIntExtra(
         AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
         AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES
+      ),
+      isAntiDoze = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_ANTI_DOZE, false),
+      monitorMode = ActivityMonitorMode.fromName(
+        intent.getStringExtra(AlarmScheduler.EXTRA_MONITOR_MODE)
       ),
     )
   }
@@ -295,6 +323,7 @@ class AlarmReceiver : BroadcastReceiver() {
         AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
         payload.antiOversleepV2MonitorMinutes
       )
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, payload.monitorMode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
 
@@ -339,6 +368,7 @@ class AlarmReceiver : BroadcastReceiver() {
         AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES,
         payload.antiOversleepV2MonitorMinutes
       )
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, payload.monitorMode.name)
       putExtra(AlarmScheduler.EXTRA_VIBRATE, payload.vibrate)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }

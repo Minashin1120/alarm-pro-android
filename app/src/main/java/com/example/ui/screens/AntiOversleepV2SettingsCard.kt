@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material3.Card
@@ -46,7 +47,8 @@ import com.example.ui.theme.TealV2
 import com.example.util.AntiOversleepV2StateMachine
 
 /**
- * Configuration card for Anti-Oversleep v2 inside [AddEditAlarmDialog].
+ * Reusable configuration card for inactivity monitoring (shared by Anti-Oversleep v2 and
+ * standalone Anti-Doze mode inside [AddEditAlarmDialog]).
  */
 @Composable
 fun AntiOversleepV2SettingsCard(
@@ -58,14 +60,27 @@ fun AntiOversleepV2SettingsCard(
   onInactivityMinutesChange: (Int) -> Unit,
   onConfirmSecondsChange: (Int) -> Unit,
   onMonitorMinutesChange: (Int) -> Unit,
+  title: String = "二度寝対策v2（操作監視・起床確認）",
+  disabledSubtitle: String = "オフ（物理＋画面操作の監視なし）",
+  enabledSummary: (inactivity: Int, confirm: Int, monitor: Int) -> String = { inactivity, confirm, monitor ->
+    "${inactivity}分無操作で警告・${confirm}秒未確認で再鳴動（監視${monitor}分）"
+  },
+  inactivityLabel: String = "寝ていると判断する無操作時間",
+  confirmLabel: String = "「起きてますか？」確認ボタンの猶予",
+  monitorLabel: String = "起床後に監視を続ける合計時間",
+  helperText: String = "※アラーム停止後、スマホの「物理的な動き（持ち上げ・傾き・手持ち操作）」と「ソフトウェア操作（ロック解除中の画面利用）」の両方が${inactivityMinutes}分間検知されないと寝ていると判断します。ブーブーと1回のバイブレーションでロック画面越しに「起きてますか？」と警告し、${confirmSeconds}秒以内に確認ボタンが押されなければ同じ設定でアラームが再鳴動します。",
+  accentColor: Color = TealV2,
+  showToggle: Boolean = true,
+  useBedtimeIcon: Boolean = false,
 ) {
+  val isExpanded = enabled || !showToggle
   Card(
     modifier = Modifier.fillMaxWidth(),
     colors = CardDefaults.cardColors(containerColor = Slate950),
     shape = RoundedCornerShape(16.dp),
     border = BorderStroke(
       1.dp,
-      if (enabled) TealV2.copy(alpha = 0.7f) else Slate800,
+      if (isExpanded) accentColor.copy(alpha = 0.7f) else Slate800,
     ),
   ) {
     Column(modifier = Modifier.padding(14.dp)) {
@@ -79,51 +94,54 @@ fun AntiOversleepV2SettingsCard(
           modifier = Modifier.weight(1f),
         ) {
           Icon(
-            imageVector = Icons.Default.Sensors,
+            imageVector = if (useBedtimeIcon) Icons.Default.Bedtime else Icons.Default.Sensors,
             contentDescription = null,
-            tint = TealV2,
+            tint = accentColor,
             modifier = Modifier.size(18.dp),
           )
           Spacer(modifier = Modifier.width(8.dp))
           Column {
             Text(
-              text = "二度寝対策v2（操作監視・起床確認）",
+              text = title,
               fontSize = 14.sp,
               fontWeight = FontWeight.Bold,
               color = Slate100,
             )
             Text(
-              text = if (enabled) {
-                "${inactivityMinutes}分無操作で警告・${confirmSeconds}秒未確認で再鳴動（監視${monitorMinutes}分）"
+              text = if (isExpanded) {
+                enabledSummary(inactivityMinutes, confirmSeconds, monitorMinutes)
               } else {
-                "オフ（物理＋画面操作の監視なし）"
+                disabledSubtitle
               },
               fontSize = 11.sp,
-              color = if (enabled) TealV2 else Slate400,
+              color = if (isExpanded) accentColor else Slate400,
             )
           }
         }
-        Switch(
-          checked = enabled,
-          onCheckedChange = onEnabledChange,
-          modifier = Modifier.testTag("anti_oversleep_v2_switch"),
-          colors = SwitchDefaults.colors(
-            checkedThumbColor = TealV2,
-            checkedTrackColor = Slate800,
-          ),
-        )
+        if (showToggle) {
+          Switch(
+            checked = enabled,
+            onCheckedChange = onEnabledChange,
+            modifier = Modifier.testTag("anti_oversleep_v2_switch"),
+            colors = SwitchDefaults.colors(
+              checkedThumbColor = accentColor,
+              checkedTrackColor = Slate800,
+            ),
+          )
+        }
       }
 
-      AnimatedVisibility(visible = enabled) {
+      AnimatedVisibility(visible = isExpanded) {
         Column(modifier = Modifier.padding(top = 12.dp)) {
           // 1. Inactivity threshold (minutes)
           V2StepperRow(
-            title = "寝ていると判断する無操作時間",
+            title = inactivityLabel,
             valueText = "${inactivityMinutes}分",
             decContentDesc = "無操作時間を減らす",
             incContentDesc = "無操作時間を増やす",
             decTestTag = "v2_inactivity_dec_button",
             incTestTag = "v2_inactivity_inc_button",
+            accentColor = accentColor,
             onDecrement = {
               onInactivityMinutesChange(
                 AntiOversleepV2StateMachine.clampInactivityMinutes(inactivityMinutes - 1)
@@ -140,6 +158,7 @@ fun AntiOversleepV2SettingsCard(
             values = listOf(2, 3, 5, 10, 15),
             selectedValue = inactivityMinutes,
             formatLabel = { "${it}分" },
+            accentColor = accentColor,
             onSelect = { onInactivityMinutesChange(it) },
           )
 
@@ -147,12 +166,13 @@ fun AntiOversleepV2SettingsCard(
 
           // 2. Confirmation grace period (seconds)
           V2StepperRow(
-            title = "「起きてますか？」確認ボタンの猶予",
+            title = confirmLabel,
             valueText = "${confirmSeconds}秒",
             decContentDesc = "猶予時間を減らす",
             incContentDesc = "猶予時間を増やす",
             decTestTag = "v2_confirm_dec_button",
             incTestTag = "v2_confirm_inc_button",
+            accentColor = accentColor,
             onDecrement = {
               onConfirmSecondsChange(
                 AntiOversleepV2StateMachine.clampConfirmSeconds(confirmSeconds - 5)
@@ -169,6 +189,7 @@ fun AntiOversleepV2SettingsCard(
             values = listOf(15, 30, 45, 60),
             selectedValue = confirmSeconds,
             formatLabel = { "${it}秒" },
+            accentColor = accentColor,
             onSelect = { onConfirmSecondsChange(it) },
           )
 
@@ -176,12 +197,13 @@ fun AntiOversleepV2SettingsCard(
 
           // 3. Total monitoring duration (minutes)
           V2StepperRow(
-            title = "起床後に監視を続ける合計時間",
+            title = monitorLabel,
             valueText = "${monitorMinutes}分",
             decContentDesc = "監視時間を減らす",
             incContentDesc = "監視時間を増やす",
             decTestTag = "v2_monitor_dec_button",
             incTestTag = "v2_monitor_inc_button",
+            accentColor = accentColor,
             onDecrement = {
               onMonitorMinutesChange(
                 AntiOversleepV2StateMachine.clampMonitorMinutes(monitorMinutes - 5)
@@ -198,13 +220,14 @@ fun AntiOversleepV2SettingsCard(
             values = listOf(15, 30, 45, 60),
             selectedValue = monitorMinutes,
             formatLabel = { "${it}分" },
+            accentColor = accentColor,
             onSelect = { onMonitorMinutesChange(it) },
           )
 
           Spacer(modifier = Modifier.height(10.dp))
 
           Text(
-            text = "※アラーム停止後、スマホの「物理的な動き（持ち上げ・傾き・手持ち操作）」と「ソフトウェア操作（ロック解除中の画面利用）」の両方が${inactivityMinutes}分間検知されないと寝ていると判断します。ブーブーと1回のバイブレーションでロック画面越しに「起きてますか？」と警告し、${confirmSeconds}秒以内に確認ボタンが押されなければ同じ設定でアラームが再鳴動します。",
+            text = helperText,
             fontSize = 11.sp,
             color = Slate400,
             lineHeight = 16.sp,
@@ -223,6 +246,7 @@ private fun V2StepperRow(
   incContentDesc: String,
   decTestTag: String,
   incTestTag: String,
+  accentColor: Color = TealV2,
   onDecrement: () -> Unit,
   onIncrement: () -> Unit,
 ) {
@@ -261,7 +285,7 @@ private fun V2StepperRow(
         text = valueText,
         fontSize = 14.sp,
         fontWeight = FontWeight.Bold,
-        color = TealV2,
+        color = accentColor,
         modifier = Modifier.padding(horizontal = 4.dp),
       )
       IconButton(
@@ -292,6 +316,7 @@ private fun V2PresetChipRow(
   values: List<Int>,
   selectedValue: Int,
   formatLabel: (Int) -> String,
+  accentColor: Color = TealV2,
   onSelect: (Int) -> Unit,
 ) {
   Row(
@@ -305,7 +330,7 @@ private fun V2PresetChipRow(
           .weight(1f)
           .minimumInteractiveComponentSize()
           .clip(RoundedCornerShape(8.dp))
-          .background(if (isSelected) TealV2 else Slate800)
+          .background(if (isSelected) accentColor else Slate800)
           .clickable { onSelect(value) }
           .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center,

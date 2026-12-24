@@ -86,25 +86,56 @@ object AntiOversleepSettingsBlocker {
     "datetimesettings",
     "managepermissions",
     "appops",
+    "confirmuninstall",
+    "deletepackage",
+    "removepackage",
+    "pkguninstall",
+    "clearstorage",
+    "cleardata",
+    "safemodedialog",
   )
 
   private val POWER_CLASS_KEYWORDS = listOf(
     "globalactions",
     "globalaction",
+    "global_action",
     "powermenu",
+    "power_menu",
     "powerdialog",
+    "power_dialog",
     "poweroptions",
+    "power_option",
     "poweractions",
+    "power_action",
+    "powerpanel",
+    "poweractionsheet",
     "shutdowndialog",
     "shutdownmenu",
     "shutdownview",
+    "shutdownpanel",
+    "shutdownactivity",
+    "shut_down",
     "rebootdialog",
     "rebootmenu",
+    "rebootpanel",
+    "rebootactivity",
     "restartdialog",
     "restartmenu",
+    "restartpanel",
+    "restartactivity",
     "poweroffdialog",
     "poweroffmenu",
     "poweroffview",
+    "poweroffpanel",
+    "poweroffactivity",
+    "power_off",
+    "poweroptionspanel",
+    "poweroptionsview",
+    "poweroptionsactivity",
+    "globalactionsactivity",
+    "globalactionsview",
+    "globalactionspanel",
+    "globalactionssheet",
   )
 
   private val POWER_PACKAGE_KEYWORDS = listOf(
@@ -115,13 +146,23 @@ object AntiOversleepSettingsBlocker {
     "globalactions",
     "miui.powermenu",
     "android.powermenu",
+    "android.app.power",
+    "poweroptions",
+    "poweroff",
+    "shutdown",
   )
 
   private val SYSTEM_POWER_UI_ACTION_KEYWORDS = listOf(
     "poweroff",
+    "power_off",
     "shutdown",
+    "shut_down",
     "restart",
     "reboot",
+    "power_menu",
+    "power_dialog",
+    "power_option",
+    "global_action",
   )
 
   private val SYSTEM_POWER_UI_CONTAINER_KEYWORDS = listOf(
@@ -130,6 +171,33 @@ object AntiOversleepSettingsBlocker {
     "view",
     "panel",
     "sheet",
+    "activity",
+    "layout",
+    "window",
+    "overlay",
+    "popup",
+    "screen",
+  )
+
+  private val SYSTEM_POWER_UI_GENERIC_CONTAINERS = listOf(
+    "dialog",
+    "menu",
+    "panel",
+    "sheet",
+    "activity",
+  )
+
+  private val SYSTEM_POWER_UI_BENIGN_EXCLUSIONS = listOf(
+    "notification",
+    "battery",
+    "warning",
+    "saver",
+    "charging",
+    "wireless",
+    "keeper",
+    "stats",
+    "usage",
+    "estimate",
   )
 
   /**
@@ -156,6 +224,13 @@ object AntiOversleepSettingsBlocker {
       val hasPowerAction = SYSTEM_POWER_UI_ACTION_KEYWORDS.any { cls.contains(it) }
       val hasContainer = SYSTEM_POWER_UI_CONTAINER_KEYWORDS.any { cls.contains(it) }
       if (hasPowerAction && hasContainer) return true
+      if (
+        cls.contains("power") &&
+        SYSTEM_POWER_UI_GENERIC_CONTAINERS.any { cls.contains(it) } &&
+        SYSTEM_POWER_UI_BENIGN_EXCLUSIONS.none { cls.contains(it) }
+      ) {
+        return true
+      }
     }
     return false
   }

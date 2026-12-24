@@ -42,6 +42,7 @@ object WakeCheckOverlayController {
   private const val COLOR_SLATE_200 = 0xFFE2E8F0.toInt()
   private const val COLOR_SLATE_100 = 0xFFF1F5F9.toInt()
   private const val COLOR_TEAL_V2 = 0xFF14B8A6.toInt()
+  private const val COLOR_INDIGO_DOZE = 0xFF818CF8.toInt()
   private const val COLOR_AMBER = 0xFFF59E0B.toInt()
   private const val COLOR_CRIMSON = 0xFFEF4444.toInt()
   private const val COLOR_EMERALD = 0xFF10B981.toInt()
@@ -118,6 +119,8 @@ object WakeCheckOverlayController {
     fun dpF(value: Float): Float = value * density
 
     var resolved = false
+    val mode = session.mode
+    val primaryColor = if (session.isAntiDoze) COLOR_INDIGO_DOZE else COLOR_TEAL_V2
     val confirmSeconds = session.confirmSeconds.coerceAtLeast(1)
     val totalMs = confirmSeconds * 1_000L
     val deadlineAtMillis = session.confirmDeadlineAtMillis.let {
@@ -128,7 +131,7 @@ object WakeCheckOverlayController {
       shape = GradientDrawable.RECTANGLE
       cornerRadius = dpF(20f)
       setColor(COLOR_SLATE_900)
-      setStroke(dp(2), COLOR_TEAL_V2)
+      setStroke(dp(2), primaryColor)
     }
 
     val rootContainer = LinearLayout(appContext).apply {
@@ -145,8 +148,8 @@ object WakeCheckOverlayController {
     }
 
     val badgeView = TextView(appContext).apply {
-      text = if (isTest) "二度寝対策v2・確認テスト" else "二度寝対策v2・無操作検知"
-      setTextColor(COLOR_TEAL_V2)
+      text = if (isTest) mode.testBadge else mode.warningBadge
+      setTextColor(primaryColor)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       typeface = Typeface.DEFAULT_BOLD
       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -165,9 +168,9 @@ object WakeCheckOverlayController {
 
     // Title
     val titleView = TextView(appContext).apply {
-      text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_TITLE
+      text = mode.warningTitle
       setTextColor(COLOR_SLATE_100)
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, if (session.isAntiDoze) 19f else 22f)
       typeface = Typeface.DEFAULT_BOLD
       setPadding(0, dp(6), 0, dp(2))
     }
@@ -175,7 +178,7 @@ object WakeCheckOverlayController {
 
     // Message
     val messageView = TextView(appContext).apply {
-      text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_BODY
+      text = mode.warningBody
       setTextColor(COLOR_SLATE_200)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       setPadding(0, 0, 0, dp(10))
@@ -191,7 +194,7 @@ object WakeCheckOverlayController {
     val progressFill = GradientDrawable().apply {
       shape = GradientDrawable.RECTANGLE
       cornerRadius = dpF(4f)
-      setColor(COLOR_TEAL_V2)
+      setColor(primaryColor)
     }
     val progressBar = ProgressBar(appContext, null, android.R.attr.progressBarStyleHorizontal).apply {
       max = 1000
@@ -218,7 +221,7 @@ object WakeCheckOverlayController {
       setColor(COLOR_EMERALD)
     }
     val confirmButton = Button(appContext).apply {
-      text = "起きています（確認）"
+      text = mode.confirmButtonLabel
       setTextColor(COLOR_SLATE_950)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
       typeface = Typeface.DEFAULT_BOLD
@@ -235,13 +238,13 @@ object WakeCheckOverlayController {
         dismissOnMain(appContext)
         if (isTest) {
           AntiOversleepV2Manager.cancelWakeCheckNotification(appContext)
-          Toast.makeText(appContext, "起床確認テストをクリアしました！", Toast.LENGTH_SHORT).show()
+          Toast.makeText(appContext, mode.testCompleteToast, Toast.LENGTH_SHORT).show()
         } else {
           val remaining = AntiOversleepV2Manager.confirmAwake(appContext, session.sessionId)
           val msg = if (remaining == null) {
-            "二度寝対策v2の監視が完了しました！"
+            mode.completedToast
           } else {
-            "起床を確認しました（操作監視を継続します）"
+            mode.confirmedToast
           }
           Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
         }
@@ -310,7 +313,7 @@ object WakeCheckOverlayController {
           val accentColor = when {
             remainingSec <= 10 -> COLOR_CRIMSON
             remainingSec <= confirmSeconds / 2 -> COLOR_AMBER
-            else -> COLOR_TEAL_V2
+            else -> primaryColor
           }
 
           countdownText.text = "あと ${remainingSec} 秒"

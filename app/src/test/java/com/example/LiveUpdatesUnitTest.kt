@@ -3,6 +3,7 @@ package com.example
 import com.example.util.LiveUpdatesHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -75,6 +76,56 @@ class LiveUpdatesUnitTest {
         antiOversleepTotal = 0,
         v2SessionId = 20L,
         v2RetriggerCount = 2,
+      )
+    )
+  }
+
+  @Test
+  fun shouldUseCountdownChronometer_requiresFlagAndFutureTarget() {
+    val now = 10_000L
+    assertTrue(LiveUpdatesHelper.shouldUseCountdownChronometer(now + 1_000L, true, now))
+    assertFalse(LiveUpdatesHelper.shouldUseCountdownChronometer(now, true, now))
+    assertFalse(LiveUpdatesHelper.shouldUseCountdownChronometer(now - 1_000L, true, now))
+    assertFalse(LiveUpdatesHelper.shouldUseCountdownChronometer(null, true, now))
+    assertFalse(LiveUpdatesHelper.shouldUseCountdownChronometer(now + 1_000L, false, now))
+  }
+
+  @Test
+  fun resolveChipShortCriticalText_clearsTextWhenCountdownChronometerIsActive() {
+    val now = 10_000L
+    assertNull(
+      LiveUpdatesHelper.resolveChipShortCriticalText(
+        shortCriticalText = "確認待ち",
+        targetWhenMillis = now + 30_000L,
+        useCountdownChronometer = true,
+        nowMillis = now,
+      )
+    )
+    assertEquals(
+      "確認待ち",
+      LiveUpdatesHelper.resolveChipShortCriticalText(
+        shortCriticalText = "確認待ち",
+        targetWhenMillis = now,
+        useCountdownChronometer = true,
+        nowMillis = now,
+      )
+    )
+    assertEquals(
+      "2/3回",
+      LiveUpdatesHelper.resolveChipShortCriticalText(
+        shortCriticalText = "2/3回",
+        targetWhenMillis = null,
+        useCountdownChronometer = true,
+        nowMillis = now,
+      )
+    )
+    assertEquals(
+      "鳴動中",
+      LiveUpdatesHelper.resolveChipShortCriticalText(
+        shortCriticalText = "鳴動中",
+        targetWhenMillis = now + 30_000L,
+        useCountdownChronometer = false,
+        nowMillis = now,
       )
     )
   }

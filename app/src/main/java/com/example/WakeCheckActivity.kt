@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Vibration
@@ -71,6 +72,8 @@ import com.example.alarm.LockTaskController
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.IndigoDark
+import com.example.ui.theme.IndigoDoze
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.Slate100
 import com.example.ui.theme.Slate200
@@ -80,6 +83,7 @@ import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.ui.theme.TealDark
 import com.example.ui.theme.TealV2
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
 import kotlinx.coroutines.delay
@@ -117,6 +121,7 @@ class WakeCheckActivity : ComponentActivity() {
     val volumePercent: Int,
     val vibrate: Boolean,
     val qrRequired: Boolean,
+    val mode: ActivityMonitorMode,
   )
 
   private var paramsState by mutableStateOf<WakeCheckParams?>(null)
@@ -141,6 +146,7 @@ class WakeCheckActivity : ComponentActivity() {
           confirmSeconds = params.confirmSeconds,
           deadlineAtMillis = params.deadlineAtMillis,
           isTest = params.isTest,
+          mode = params.mode,
           onConfirmAwake = { handleConfirmed(params) },
           onDeadlineExpired = { handleExpired(params) },
         )
@@ -153,6 +159,9 @@ class WakeCheckActivity : ComponentActivity() {
     setIntent(intent)
     hasResolved = false
     applyIncomingIntent(intent)
+    if (paramsState?.isTest == false) {
+      LockTaskController.enter(this)
+    }
   }
 
   override fun onResume() {
@@ -160,6 +169,13 @@ class WakeCheckActivity : ComponentActivity() {
     // For real (non-test) wake checks, enter Device Owner lock task mode so the OS disables
     // the power menu while the user is being asked to confirm they are awake.
     if (paramsState?.isTest == false) {
+      LockTaskController.enter(this)
+    }
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus && !hasResolved && paramsState?.isTest == false) {
       LockTaskController.enter(this)
     }
   }
@@ -193,6 +209,7 @@ class WakeCheckActivity : ComponentActivity() {
       volumePercent = source.getIntExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, 85),
       vibrate = source.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATE, true),
       qrRequired = source.getBooleanExtra(AlarmScheduler.EXTRA_QR_REQUIRED, false),
+      mode = ActivityMonitorMode.fromName(source.getStringExtra(AlarmScheduler.EXTRA_MONITOR_MODE)),
     )
     paramsState = parsed
 
@@ -222,13 +239,13 @@ class WakeCheckActivity : ComponentActivity() {
 
     if (params.isTest) {
       AntiOversleepV2Manager.cancelWakeCheckNotification(this)
-      Toast.makeText(this, "起床確認テストをクリアしました！", Toast.LENGTH_SHORT).show()
+      Toast.makeText(this, params.mode.testCompleteToast, Toast.LENGTH_SHORT).show()
     } else {
       val remaining = AntiOversleepV2Manager.confirmAwake(this, params.sessionId)
       val toastMsg = if (remaining == null) {
-        "二度寝対策v2の監視が完了しました！"
+        params.mode.completedToast
       } else {
-        "起床を確認しました（操作監視を継続します）"
+        params.mode.confirmedToast
       }
       Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
     }
@@ -256,13 +273,14 @@ class WakeCheckActivity : ComponentActivity() {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID)
-      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${params.label} (未確認による再鳴動)")
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${params.label} (${params.mode.alarmLabelSuffix})")
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, params.difficulty)
       putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, params.requiredCount)
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, params.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, params.volumePercent)
       putExtra(AlarmScheduler.EXTRA_VIBRATE, params.vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, params.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, params.mode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -278,12 +296,13 @@ class WakeCheckActivity : ComponentActivity() {
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
       putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID)
-      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${params.label} (未確認による再鳴動)")
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${params.label} (${params.mode.alarmLabelSuffix})")
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, params.difficulty)
       putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, params.requiredCount)
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, params.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, params.volumePercent)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, params.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, params.mode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
     try {
@@ -300,9 +319,13 @@ private fun WakeCheckScreen(
   confirmSeconds: Int,
   deadlineAtMillis: Long,
   isTest: Boolean,
+  mode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   onConfirmAwake: () -> Unit,
   onDeadlineExpired: () -> Unit,
 ) {
+  val isAntiDoze = mode == ActivityMonitorMode.ANTI_DOZE
+  val primaryAccent = if (isAntiDoze) IndigoDoze else TealV2
+  val bgAccent = if (isAntiDoze) IndigoDark else TealDark
   var nowMillis by remember(deadlineAtMillis) { mutableLongStateOf(System.currentTimeMillis()) }
 
   LaunchedEffect(deadlineAtMillis) {
@@ -327,7 +350,7 @@ private fun WakeCheckScreen(
     targetValue = when {
       remainingSeconds <= 10 -> CrimsonAlarm
       remainingSeconds <= confirmSeconds / 2 -> AmberPrimary
-      else -> TealV2
+      else -> primaryAccent
     },
     label = "wake_check_ring_color",
   )
@@ -356,7 +379,7 @@ private fun WakeCheckScreen(
           Brush.verticalGradient(
             colors = listOf(
               Slate950,
-              if (isUrgent) CrimsonAlarm.copy(alpha = 0.28f) else TealDark.copy(alpha = 0.35f),
+              if (isUrgent) CrimsonAlarm.copy(alpha = 0.28f) else bgAccent.copy(alpha = 0.35f),
               Slate900,
             )
           )
@@ -382,14 +405,14 @@ private fun WakeCheckScreen(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Icon(
-            imageVector = Icons.Default.Sensors,
+            imageVector = if (isAntiDoze) Icons.Default.Bedtime else Icons.Default.Sensors,
             contentDescription = null,
             tint = ringColor,
             modifier = Modifier.size(18.dp),
           )
           Spacer(modifier = Modifier.width(8.dp))
           Text(
-            text = if (isTest) "二度寝対策v2・ロック画面テスト" else "二度寝対策v2・無操作検知",
+            text = if (isTest) mode.testBadge else mode.warningBadge,
             fontSize = 13.sp,
             fontWeight = FontWeight.Bold,
             color = Slate100,
@@ -461,10 +484,10 @@ private fun WakeCheckScreen(
           Spacer(modifier = Modifier.height(28.dp))
 
           Text(
-            text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_TITLE,
+            text = mode.warningTitle,
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Black,
-            fontSize = 36.sp,
+            fontSize = if (isAntiDoze) 28.sp else 36.sp,
             color = Slate100,
             textAlign = TextAlign.Center,
             modifier = Modifier.testTag("wake_check_title"),
@@ -473,7 +496,7 @@ private fun WakeCheckScreen(
           Spacer(modifier = Modifier.height(12.dp))
 
           Text(
-            text = AntiOversleepV2Manager.WAKE_CHECK_WARNING_BODY,
+            text = mode.warningBody,
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
             color = Slate200,
@@ -520,7 +543,7 @@ private fun WakeCheckScreen(
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-              text = "起きています（確認）",
+              text = mode.confirmButtonLabel,
               fontSize = 20.sp,
               fontWeight = FontWeight.Black,
             )

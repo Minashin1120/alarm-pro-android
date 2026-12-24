@@ -21,4 +21,4 @@
     android:canRequestFilterKeyEvents="false"
     android:canRetrieveWindowContent="false"
     android:description="@string/accessibility_service_description"
-    android:notificationTimeout="50" />
+    android:notificationTimeout="0" />

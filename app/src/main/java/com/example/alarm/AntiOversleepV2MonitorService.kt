@@ -31,6 +31,7 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.AntiOversleepV2ActivityEvaluator
 import com.example.util.AntiOversleepV2Manager
@@ -68,12 +69,26 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
     private const val ACTIVE_TICK_MS = 1_000L
     private const val IDLE_TICK_MS = 3_000L
-    private const val NOTIFICATION_REFRESH_INTERVAL_MS = 15_000L
+    private const val NOTIFICATION_MIN_REFRESH_INTERVAL_MS = 500L
     private const val TOUCH_ACTIVITY_DEBOUNCE_MS = 1_000L
 
     @Volatile
     var isRunning: Boolean = false
       private set
+
+    @Volatile
+    private var activeInstance: AntiOversleepV2MonitorService? = null
+
+    /**
+     * Requests an in-process refresh of the Live Update monitor notification.
+     *
+     * Pass [immediate] = true for discrete state changes (phase transitions, confirmations,
+     * screen wake) so updates bypass the activity-reset throttle.
+     */
+    fun requestNotificationRefresh(immediate: Boolean = false) {
+      val instance = activeInstance ?: return
+      instance.scheduleNotificationRefresh(immediate)
+    }
   }
 
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -85,7 +100,9 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
   private val motionFilter = PhysicalMotionFilter()
 
   private var receiverRegistered: Boolean = false
+  private val notificationLock = Any()
   private var lastNotificationUpdateAt: Long = 0L
+  private var lastNotificationSignature: String? = null
   private val mainHandler = Handler(Looper.getMainLooper())
   @Volatile
   private var touchWatcherView: View? = null
@@ -98,9 +115,12 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
         Intent.ACTION_USER_PRESENT -> {
           // User actively unlocked the device — strong software human interaction signal.
           AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService)
+          scheduleNotificationRefresh(immediate = true)
         }
         Intent.ACTION_SCREEN_ON -> {
-          // Screen-on alone (e.g. notification wake on an unlocked device) is not user operation.
+          // Screen-on alone (e.g. notification wake on an unlocked device) is not user operation,
+          // but refresh the Live Update text immediately so it never appears stale on wake.
+          scheduleNotificationRefresh(immediate = true)
         }
         Intent.ACTION_SCREEN_OFF -> {
           // Screen turned off; software activity stops until unlocked again.
@@ -130,6 +150,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     }
 
     isRunning = true
+    activeInstance = this
     startForegroundWithNotification(session)
     registerSensors()
     registerScreenReceiver()
@@ -140,8 +161,12 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
   }
 
   private fun startForegroundWithNotification(session: AntiOversleepV2Session) {
-    val notification = buildMonitorNotification(session, System.currentTimeMillis())
-    lastNotificationUpdateAt = System.currentTimeMillis()
+    val now = System.currentTimeMillis()
+    val notification = buildMonitorNotification(session, now)
+    synchronized(notificationLock) {
+      lastNotificationUpdateAt = now
+      lastNotificationSignature = buildNotificationSignature(session, now)
+    }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
       startForeground(
         NOTIFICATION_ID,
@@ -356,6 +381,9 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
         }
 
         val latest = AntiOversleepV2Manager.getActiveSession(this@AntiOversleepV2MonitorService)
+        if (latest != null) {
+          AntiOversleepLockdownController.ensureActiveIfNeeded(this@AntiOversleepV2MonitorService)
+        }
         if (latest != null && latest.phase == AntiOversleepV2Phase.MONITORING) {
           if (touchWatcherView == null) {
             serviceScope.launch(Dispatchers.Main) {
@@ -367,9 +395,8 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
             removeTouchWatcher()
           }
         }
-        if (latest != null && now - lastNotificationUpdateAt >= NOTIFICATION_REFRESH_INTERVAL_MS) {
-          updateMonitorNotification(latest, now)
-          lastNotificationUpdateAt = now
+        if (latest != null) {
+          refreshMonitorNotificationIfNeeded(latest, System.currentTimeMillis(), immediate = false)
         }
 
         val sleepMs = if (latest?.phase == AntiOversleepV2Phase.WAKE_CHECK_PENDING ||
@@ -382,6 +409,62 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
         delay(sleepMs)
       }
     }
+  }
+
+  private fun scheduleNotificationRefresh(immediate: Boolean) {
+    serviceScope.launch {
+      val latest = AntiOversleepV2Manager.getActiveSession(this@AntiOversleepV2MonitorService)
+        ?: return@launch
+      refreshMonitorNotificationIfNeeded(latest, System.currentTimeMillis(), immediate = immediate)
+    }
+  }
+
+  private fun refreshMonitorNotificationIfNeeded(
+    session: AntiOversleepV2Session,
+    nowMillis: Long,
+    immediate: Boolean,
+  ) {
+    val signature = buildNotificationSignature(session, nowMillis)
+    val shouldPost = synchronized(notificationLock) {
+      if (signature == lastNotificationSignature) {
+        false
+      } else if (!immediate && nowMillis - lastNotificationUpdateAt < NOTIFICATION_MIN_REFRESH_INTERVAL_MS) {
+        false
+      } else {
+        lastNotificationSignature = signature
+        lastNotificationUpdateAt = nowMillis
+        true
+      }
+    }
+    if (!shouldPost) return
+    updateMonitorNotification(session, nowMillis)
+  }
+
+  private fun buildNotificationSignature(
+    session: AntiOversleepV2Session,
+    nowMillis: Long,
+  ): String {
+    val remainingMonitorMs = (session.monitorEndsAtMillis - nowMillis).coerceAtLeast(0L)
+    val remainingInactivityMs = (session.nextWakeCheckAtMillis - nowMillis).coerceAtLeast(0L)
+    val monitorText = AntiOversleepStateMachine.formatCountdown(remainingMonitorMs)
+    val inactivityText = AntiOversleepStateMachine.formatCountdown(remainingInactivityMs)
+    val progress = LiveUpdatesHelper.computeTimeProgress(
+      startedAtMillis = session.startedAtMillis,
+      endsAtMillis = session.monitorEndsAtMillis,
+      nowMillis = nowMillis,
+    )
+    val targetWhenMillis = resolveTargetWhenMillis(session, nowMillis)
+    return "${session.sessionId}|${session.mode.name}|${session.phase.name}|" +
+      "$monitorText|$inactivityText|$progress|${targetWhenMillis ?: 0L}"
+  }
+
+  private fun resolveTargetWhenMillis(
+    session: AntiOversleepV2Session,
+    nowMillis: Long,
+  ): Long? = when (session.phase) {
+    AntiOversleepV2Phase.MONITORING -> session.monitorEndsAtMillis.takeIf { it > nowMillis }
+    AntiOversleepV2Phase.WAKE_CHECK_PENDING -> session.confirmDeadlineAtMillis.takeIf { it > nowMillis }
+    AntiOversleepV2Phase.RETRIGGER_RINGING -> null
   }
 
   private fun updateMonitorNotification(session: AntiOversleepV2Session, nowMillis: Long) {
@@ -411,16 +494,17 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     val monitorText = AntiOversleepStateMachine.formatCountdown(remainingMonitorMs)
     val inactivityText = AntiOversleepStateMachine.formatCountdown(remainingInactivityMs)
 
+    val mode = session.mode
     val title = when (session.phase) {
-      AntiOversleepV2Phase.MONITORING -> "二度寝対策v2 監視中（残り $monitorText）"
-      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> "起きてますか？確認待ち"
-      AntiOversleepV2Phase.RETRIGGER_RINGING -> "二度寝対策v2 アラーム再鳴動中"
+      AntiOversleepV2Phase.MONITORING -> "${mode.displayName} 監視中（残り $monitorText）"
+      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> "${mode.warningTitle} 確認待ち"
+      AntiOversleepV2Phase.RETRIGGER_RINGING -> "${mode.displayName} アラーム鳴動中"
     }
     val text = when (session.phase) {
       AntiOversleepV2Phase.MONITORING ->
         "物理＋画面操作を監視中・無操作警告まであと $inactivityText"
       AntiOversleepV2Phase.WAKE_CHECK_PENDING ->
-        AntiOversleepV2Manager.WAKE_CHECK_WARNING_BODY
+        mode.warningBody
       AntiOversleepV2Phase.RETRIGGER_RINGING ->
         "計算問題を解いてアラームを停止してください"
     }
@@ -433,13 +517,11 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     val chipText = when (session.phase) {
       AntiOversleepV2Phase.MONITORING -> LiveUpdatesHelper.formatChipRemaining(remainingMonitorMs)
       AntiOversleepV2Phase.WAKE_CHECK_PENDING -> "確認待ち"
-      AntiOversleepV2Phase.RETRIGGER_RINGING -> "再鳴動"
+      AntiOversleepV2Phase.RETRIGGER_RINGING -> mode.alarmChipPrefix
     }
-    val targetWhenMillis = when (session.phase) {
-      AntiOversleepV2Phase.MONITORING -> session.monitorEndsAtMillis.takeIf { it > nowMillis }
-      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> session.confirmDeadlineAtMillis.takeIf { it > nowMillis }
-      AntiOversleepV2Phase.RETRIGGER_RINGING -> null
-    }
+    val targetWhenMillis = resolveTargetWhenMillis(session, nowMillis)
+    val useCountdownChronometer = session.phase != AntiOversleepV2Phase.RETRIGGER_RINGING &&
+      targetWhenMillis != null
 
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
@@ -455,7 +537,9 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
       builder = builder,
       shortCriticalText = chipText,
       targetWhenMillis = targetWhenMillis,
+      useCountdownChronometer = useCountdownChronometer,
       onlyAlertOnce = true,
+      nowMillis = nowMillis,
     )
     LiveUpdatesHelper.applyProgressStyle(
       builder = builder,
@@ -469,10 +553,10 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val channel = NotificationChannel(
         CHANNEL_ID,
-        "二度寝対策v2 操作監視",
+        "操作監視（二度寝対策v2・寝落ち対策）",
         NotificationManager.IMPORTANCE_LOW,
       ).apply {
-        description = "アラーム解除後にスマホの物理的な動きと操作を監視して二度寝を検知します"
+        description = "スマホの物理的な動きと操作を監視して無操作を検知します"
         setSound(null, null)
         enableVibration(false)
       }
@@ -483,6 +567,12 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
   private fun stopMonitoringAndSelf() {
     isRunning = false
+    if (activeInstance === this) {
+      activeInstance = null
+    }
+    synchronized(notificationLock) {
+      lastNotificationSignature = null
+    }
     monitorJob?.cancel()
     monitorJob = null
     unregisterSensors()
@@ -494,6 +584,12 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
   override fun onDestroy() {
     isRunning = false
+    if (activeInstance === this) {
+      activeInstance = null
+    }
+    synchronized(notificationLock) {
+      lastNotificationSignature = null
+    }
     monitorJob?.cancel()
     monitorJob = null
     unregisterSensors()

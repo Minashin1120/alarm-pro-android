@@ -65,6 +65,23 @@ object AntiOversleepLockdownController {
     }
   }
 
+  /**
+   * Lightweight watchdog helper for background services (e.g. [com.example.alarm.AntiOversleepV2MonitorService])
+   * to re-enable / rebind the accessibility blocker if an OEM killed it while an anti-oversleep
+   * session is active. No-op for Device Owner installs or when WRITE_SECURE_SETTINGS is unavailable.
+   */
+  fun ensureActiveIfNeeded(context: Context) {
+    val appContext = context.applicationContext
+    if (LockTaskController.isDeviceOwner(appContext)) return
+    if (!AccessibilityController.hasSecureSettingsPermission(appContext)) return
+    val locked = AntiOversleepManager.isLockedFast(appContext) ||
+      AntiOversleepV2Manager.isActiveFast(appContext)
+    if (!locked) return
+    if (!AccessibilityController.isServiceRunning(appContext)) {
+      AccessibilityController.enableForLockdown(appContext, forceRebindIfDisconnected = true)
+    }
+  }
+
   private fun managedUserRestrictions(): List<String> = buildList {
     add(UserManager.DISALLOW_UNINSTALL_APPS)
     add(UserManager.DISALLOW_APPS_CONTROL)

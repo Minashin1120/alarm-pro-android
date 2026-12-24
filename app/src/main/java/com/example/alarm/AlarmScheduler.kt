@@ -38,6 +38,8 @@ object AlarmScheduler {
   const val EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES = "extra_anti_oversleep_v2_monitor_minutes"
   const val EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID = "extra_anti_oversleep_v2_session_id"
   const val EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT = "extra_anti_oversleep_v2_retrigger_count"
+  const val EXTRA_IS_ANTI_DOZE = "extra_is_anti_doze"
+  const val EXTRA_MONITOR_MODE = "extra_monitor_mode"
   const val EXTRA_TRIGGER_ID = "extra_trigger_id"
   const val EXTRA_IS_FOCUS_RECLAIM = "extra_is_focus_reclaim"
   const val EXTRA_IS_TEST_ALARM = "extra_is_test_alarm"
@@ -87,6 +89,7 @@ object AlarmScheduler {
       putExtra(EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, alarm.antiOversleepV2InactivityMinutes)
       putExtra(EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, alarm.antiOversleepV2ConfirmSeconds)
       putExtra(EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, alarm.antiOversleepV2MonitorMinutes)
+      putExtra(EXTRA_IS_ANTI_DOZE, alarm.isAntiDoze)
     }
 
     val pendingIntent = PendingIntent.getBroadcast(

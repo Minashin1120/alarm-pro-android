@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
 
@@ -54,6 +55,9 @@ class AntiOversleepV2Receiver : BroadcastReceiver() {
             confirmSeconds = intent.getIntExtra(
               AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS,
               AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+            ),
+            mode = ActivityMonitorMode.fromName(
+              intent.getStringExtra(AlarmScheduler.EXTRA_MONITOR_MODE)
             ),
           )
         }
