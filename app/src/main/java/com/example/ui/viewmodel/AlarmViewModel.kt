@@ -76,19 +76,38 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
 
   fun saveAlarm(alarm: AlarmEntity) {
     if (isAppLocked()) return
+    val app = getApplication<Application>()
     viewModelScope.launch {
+      if (alarm.isAntiDoze) {
+        // Anti-doze rules are never scheduled ahead of time; adding a new rule starts it now.
+        if (alarm.id == 0L) {
+          val toInsert = alarm.copy(isEnabled = true, daysOfWeek = 0)
+          val newId = repository.insert(toInsert)
+          val saved = toInsert.copy(id = newId)
+          AlarmScheduler.cancelAlarm(app, saved)
+          if (!AlarmService.isAlarmActive) {
+            AntiOversleepV2Manager.startFromAntiDozeTrigger(app, saved)
+          }
+        } else {
+          val updated = alarm.copy(daysOfWeek = 0)
+          repository.update(updated)
+          AlarmScheduler.cancelAlarm(app, updated)
+        }
+        return@launch
+      }
+
       if (alarm.id == 0L) {
         val newId = repository.insert(alarm)
         val saved = alarm.copy(id = newId)
         if (saved.isEnabled) {
-          AlarmScheduler.scheduleAlarm(getApplication(), saved)
+          AlarmScheduler.scheduleAlarm(app, saved)
         }
       } else {
         repository.update(alarm)
         if (alarm.isEnabled) {
-          AlarmScheduler.scheduleAlarm(getApplication(), alarm)
+          AlarmScheduler.scheduleAlarm(app, alarm)
         } else {
-          AlarmScheduler.cancelAlarm(getApplication(), alarm)
+          AlarmScheduler.cancelAlarm(app, alarm)
         }
       }
     }
@@ -96,13 +115,23 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
 
   fun toggleAlarm(alarm: AlarmEntity, enabled: Boolean) {
     if (isAppLocked()) return
+    val app = getApplication<Application>()
     viewModelScope.launch {
+      if (alarm.isAntiDoze) {
+        val updated = alarm.copy(isEnabled = enabled, daysOfWeek = 0)
+        repository.update(updated)
+        AlarmScheduler.cancelAlarm(app, updated)
+        if (enabled && !AlarmService.isAlarmActive) {
+          AntiOversleepV2Manager.startFromAntiDozeTrigger(app, updated)
+        }
+        return@launch
+      }
       val updated = alarm.copy(isEnabled = enabled)
       repository.update(updated)
       if (enabled) {
-        AlarmScheduler.scheduleAlarm(getApplication(), updated)
+        AlarmScheduler.scheduleAlarm(app, updated)
       } else {
-        AlarmScheduler.cancelAlarm(getApplication(), updated)
+        AlarmScheduler.cancelAlarm(app, updated)
       }
     }
   }
@@ -117,11 +146,19 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
 
   fun restoreAlarm(alarm: AlarmEntity) {
     if (isAppLocked()) return
+    val app = getApplication<Application>()
     viewModelScope.launch {
+      if (alarm.isAntiDoze) {
+        // Restore without immediately locking the user into monitoring or scheduling a future time.
+        val restored = alarm.copy(isEnabled = false, daysOfWeek = 0)
+        val restoredId = repository.insert(restored)
+        AlarmScheduler.cancelAlarmById(app, restoredId)
+        return@launch
+      }
       val restoredId = repository.insert(alarm)
       val restored = alarm.copy(id = restoredId)
       if (restored.isEnabled) {
-        AlarmScheduler.scheduleAlarm(getApplication(), restored)
+        AlarmScheduler.scheduleAlarm(app, restored)
       }
     }
   }

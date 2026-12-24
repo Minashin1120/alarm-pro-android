@@ -47,9 +47,9 @@ data class AlarmEntity(
   val antiOversleepV2ConfirmSeconds: Int = 30,
   @ColumnInfo(defaultValue = "30")
   val antiOversleepV2MonitorMinutes: Int = 30,
-  // Anti-doze mode: stored separately from normal alarms; starts inactivity monitoring directly
-  // at the scheduled time and only rings the alarm if the user stops operating the phone and
-  // fails to confirm the warning. Reuses the antiOversleepV2* duration fields above.
+  // Anti-doze mode: saved separately from normal alarms without any scheduled time/days.
+  // Turns on immediately when added (or toggled/started manually) and rings using the alarm
+  // settings above if inactivity is detected and the warning goes unconfirmed.
   @ColumnInfo(defaultValue = "0")
   val isAntiDoze: Boolean = false
 ) {

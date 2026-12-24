@@ -281,75 +281,111 @@ fun AddEditAlarmDialog(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 1. Time Selector (Android system TimePickerDialog)
-        Card(
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("time_picker_button")
-            .clickable { showTimePicker = true },
-          colors = CardDefaults.cardColors(containerColor = Slate950),
-          shape = RoundedCornerShape(16.dp),
-          border = androidx.compose.foundation.BorderStroke(1.dp, Slate800)
-        ) {
-          Column(
+        // 1. Time Selector (regular alarms only; anti-doze starts immediately when added)
+        if (!isAntiDoze) {
+          Card(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(vertical = 18.dp, horizontal = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+              .testTag("time_picker_button")
+              .clickable { showTimePicker = true },
+            colors = CardDefaults.cardColors(containerColor = Slate950),
+            shape = RoundedCornerShape(16.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Slate800)
+          ) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 18.dp, horizontal = 16.dp),
+              horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+              Row(
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = "%02d".format(hour),
+                  fontSize = 48.sp,
+                  fontWeight = FontWeight.Black,
+                  fontFamily = FontFamily.Monospace,
+                  color = Slate100
+                )
+
+                Text(
+                  text = ":",
+                  fontSize = 40.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = AmberPrimary,
+                  modifier = Modifier.padding(horizontal = 6.dp)
+                )
+
+                Text(
+                  text = "%02d".format(minute),
+                  fontSize = 48.sp,
+                  fontWeight = FontWeight.Black,
+                  fontFamily = FontFamily.Monospace,
+                  color = Slate100
+                )
+              }
+
+              Spacer(modifier = Modifier.height(6.dp))
+
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Schedule,
+                  contentDescription = null,
+                  tint = AmberPrimary,
+                  modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = "タップして時刻を変更",
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.Medium,
+                  color = Slate400
+                )
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(14.dp))
+        } else {
+          Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = IndigoDoze.copy(alpha = 0.12f)),
+            shape = RoundedCornerShape(14.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, IndigoDoze.copy(alpha = 0.45f))
           ) {
             Row(
-              horizontalArrangement = Arrangement.Center,
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
               verticalAlignment = Alignment.CenterVertically
             ) {
-              Text(
-                text = "%02d".format(hour),
-                fontSize = 48.sp,
-                fontWeight = FontWeight.Black,
-                fontFamily = FontFamily.Monospace,
-                color = Slate100
-              )
-
-              Text(
-                text = ":",
-                fontSize = 40.sp,
-                fontWeight = FontWeight.Bold,
-                color = AmberPrimary,
-                modifier = Modifier.padding(horizontal = 6.dp)
-              )
-
-              Text(
-                text = "%02d".format(minute),
-                fontSize = 48.sp,
-                fontWeight = FontWeight.Black,
-                fontFamily = FontFamily.Monospace,
-                color = Slate100
-              )
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.Center
-            ) {
               Icon(
-                imageVector = Icons.Default.Schedule,
+                imageVector = Icons.Default.Bedtime,
                 contentDescription = null,
-                tint = AmberPrimary,
-                modifier = Modifier.size(16.dp)
+                tint = IndigoDoze,
+                modifier = Modifier.size(18.dp)
               )
-              Spacer(modifier = Modifier.width(6.dp))
+              Spacer(modifier = Modifier.width(8.dp))
               Text(
-                text = if (isAntiDoze) "タップして開始時刻を変更" else "タップして時刻を変更",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = Slate400
+                text = if (initialAlarm == null) {
+                  "追加した時点からすぐに操作監視を開始します。事前予約はありません。無操作を検知して警告に応答がなければ、下の設定でアラームが鳴ります。"
+                } else {
+                  "時刻予約はありません。一覧の「今すぐ開始」を押すとこの設定ですぐに監視を開始します。"
+                },
+                fontSize = 11.sp,
+                color = Slate200,
+                lineHeight = 16.sp
               )
             }
           }
-        }
 
-        Spacer(modifier = Modifier.height(14.dp))
+          Spacer(modifier = Modifier.height(14.dp))
+        }
 
         // 2. Label Input
         OutlinedTextField(
@@ -361,11 +397,11 @@ fun AddEditAlarmDialog(
             .fillMaxWidth()
             .testTag("alarm_label_input"),
           colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = AmberPrimary,
+            focusedBorderColor = headerAccent,
             unfocusedBorderColor = Slate700,
             focusedTextColor = Slate100,
             unfocusedTextColor = Slate200,
-            focusedLabelColor = AmberPrimary,
+            focusedLabelColor = headerAccent,
             unfocusedLabelColor = Slate400
           ),
           shape = RoundedCornerShape(12.dp)
@@ -373,87 +409,89 @@ fun AddEditAlarmDialog(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 3. Repeat Days Selector
-        Card(
-          modifier = Modifier.fillMaxWidth(),
-          colors = CardDefaults.cardColors(containerColor = Slate950),
-          shape = RoundedCornerShape(16.dp),
-          border = androidx.compose.foundation.BorderStroke(1.dp, Slate800)
-        ) {
-          Column(modifier = Modifier.padding(14.dp)) {
-            Text(
-              text = "繰り返し曜日",
-              fontSize = 13.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = Slate400
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Quick Preset Chips
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-              QuickDayPresetChip(
-                label = "毎日",
-                isSelected = daysOfWeek == 127,
-                onClick = { daysOfWeek = 127 }
+        // 3. Repeat Days Selector (regular alarms only)
+        if (!isAntiDoze) {
+          Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Slate950),
+            shape = RoundedCornerShape(16.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Slate800)
+          ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+              Text(
+                text = "繰り返し曜日",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Slate400
               )
-              QuickDayPresetChip(
-                label = "平日",
-                isSelected = daysOfWeek == 31,
-                onClick = { daysOfWeek = 31 }
-              )
-              QuickDayPresetChip(
-                label = "休日",
-                isSelected = daysOfWeek == 96,
-                onClick = { daysOfWeek = 96 }
-              )
-              QuickDayPresetChip(
-                label = "1回",
-                isSelected = daysOfWeek == 0,
-                onClick = { daysOfWeek = 0 }
-              )
-            }
 
-            Spacer(modifier = Modifier.height(10.dp))
+              Spacer(modifier = Modifier.height(8.dp))
 
-            // Individual Day Buttons (Mon-Sun)
-            val dayNames = listOf("月", "火", "水", "木", "金", "土", "日")
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-              for (i in 0..6) {
-                val isSelected = (daysOfWeek and (1 shl i)) != 0
-                Box(
-                  modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(if (isSelected) AmberPrimary else Slate800)
-                    .clickable {
-                      daysOfWeek = if (isSelected) {
-                        daysOfWeek and (1 shl i).inv()
-                      } else {
-                        daysOfWeek or (1 shl i)
-                      }
-                    },
-                  contentAlignment = Alignment.Center
-                ) {
-                  Text(
-                    text = dayNames[i],
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isSelected) Slate950 else Slate200
-                  )
+              // Quick Preset Chips
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                QuickDayPresetChip(
+                  label = "毎日",
+                  isSelected = daysOfWeek == 127,
+                  onClick = { daysOfWeek = 127 }
+                )
+                QuickDayPresetChip(
+                  label = "平日",
+                  isSelected = daysOfWeek == 31,
+                  onClick = { daysOfWeek = 31 }
+                )
+                QuickDayPresetChip(
+                  label = "休日",
+                  isSelected = daysOfWeek == 96,
+                  onClick = { daysOfWeek = 96 }
+                )
+                QuickDayPresetChip(
+                  label = "1回",
+                  isSelected = daysOfWeek == 0,
+                  onClick = { daysOfWeek = 0 }
+                )
+              }
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              // Individual Day Buttons (Mon-Sun)
+              val dayNames = listOf("月", "火", "水", "木", "金", "土", "日")
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                for (i in 0..6) {
+                  val isSelected = (daysOfWeek and (1 shl i)) != 0
+                  Box(
+                    modifier = Modifier
+                      .size(36.dp)
+                      .clip(CircleShape)
+                      .background(if (isSelected) AmberPrimary else Slate800)
+                      .clickable {
+                        daysOfWeek = if (isSelected) {
+                          daysOfWeek and (1 shl i).inv()
+                        } else {
+                          daysOfWeek or (1 shl i)
+                        }
+                      },
+                    contentAlignment = Alignment.Center
+                  ) {
+                    Text(
+                      text = dayNames[i],
+                      fontSize = 13.sp,
+                      fontWeight = FontWeight.Bold,
+                      color = if (isSelected) Slate950 else Slate200
+                    )
+                  }
                 }
               }
             }
           }
-        }
 
-        Spacer(modifier = Modifier.height(14.dp))
+          Spacer(modifier = Modifier.height(14.dp))
+        }
 
         // 4. Math Difficulty & Consecutive Count
         Card(
@@ -1166,7 +1204,7 @@ fun AddEditAlarmDialog(
             inactivityLabel = "寝落ちと判断する無操作時間",
             confirmLabel = "「寝落ちしていませんか？」確認猶予",
             monitorLabel = "寝落ち対策を続ける合計時間",
-            helperText = "※開始時刻になるとアラームは鳴らさずに操作監視を開始します。スマホの「物理的な動き」と「画面操作」が${antiOversleepV2InactivityMinutes}分間途絶えると、強いバイブ（イヤホン接続時は優しい音）と確認画面で警告し、${antiOversleepV2ConfirmSeconds}秒以内に確認されなければ上の設定でアラームが鳴動します。",
+            helperText = "※追加した時点からすぐに操作監視を開始します。スマホの「物理的な動き」と「画面操作」が${antiOversleepV2InactivityMinutes}分間途絶えると、強いバイブ（イヤホン接続時は優しい音）と確認画面で警告し、${antiOversleepV2ConfirmSeconds}秒以内に確認されなければ、ここで設定したアラーム設定（難易度・問題数・QR・音量・バイブ）で鳴動します。",
             accentColor = IndigoDoze,
             showToggle = false,
             useBedtimeIcon = true,
@@ -1367,8 +1405,8 @@ fun AddEditAlarmDialog(
                 hour = hour,
                 minute = minute,
                 label = label.ifBlank { if (isAntiDoze) "寝落ち対策" else "アラーム" },
-                isEnabled = true,
-                daysOfWeek = daysOfWeek,
+                isEnabled = if (isAntiDoze) (initialAlarm == null || initialAlarm.isEnabled) else true,
+                daysOfWeek = if (isAntiDoze) 0 else daysOfWeek,
                 difficulty = difficulty,
                 requiredCorrectCount = requiredCount,
                 useDeviceVolume = useDeviceVolume,
@@ -1402,7 +1440,7 @@ fun AddEditAlarmDialog(
             )
           ) {
             Text(
-              text = "保存する",
+              text = if (isAntiDoze && initialAlarm == null) "追加して開始" else "保存する",
               fontWeight = FontWeight.Bold
             )
           }

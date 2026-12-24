@@ -2,7 +2,6 @@ package com.example
 
 import com.example.alarm.ActiveAlarmIntentDecider
 import com.example.alarm.ActiveAlarmParams
-import com.example.alarm.AlarmPostFireAction
 import com.example.alarm.AlarmTriggerDecision
 import com.example.alarm.AlarmTriggerPayload
 import com.example.alarm.AlarmTriggerResolver
@@ -555,67 +554,67 @@ class AntiOversleepV2UnitTest {
   }
 
   @Test
-  fun alarmTriggerResolver_antiDozeStartsMonitoringInsteadOfRinging() {
-    val repeatingDoze = AlarmEntity(
+  fun alarmTriggerResolver_antiDozeIsNeverScheduledAndKeepsAlarmConfigForTest() {
+    val dozeRule = AlarmEntity(
       id = 77L,
       hour = 23,
       minute = 30,
       label = "寝落ち防止",
       isEnabled = true,
-      daysOfWeek = 127,
-      difficulty = MathProblemGenerator.DIFF_MEDIUM,
-      requiredCorrectCount = 3,
+      daysOfWeek = 0,
+      difficulty = MathProblemGenerator.DIFF_EXPERT,
+      requiredCorrectCount = 4,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
       antiOversleepV2Enabled = true,
       antiOversleepV2InactivityMinutes = 6,
       antiOversleepV2ConfirmSeconds = 40,
       antiOversleepV2MonitorMinutes = 45,
       isAntiDoze = true,
     )
-    val payload = AlarmTriggerPayload.fromAlarmEntity(repeatingDoze)
+    val payload = AlarmTriggerPayload.fromAlarmEntity(dozeRule)
     assertTrue(payload.isAntiDoze)
     assertEquals(ActivityMonitorMode.ANTI_DOZE, payload.monitorMode)
 
-    val decision = AlarmTriggerResolver.resolve(
+    // Any stale scheduled broadcast for an anti-doze rule must be ignored and cancelled.
+    val scheduledDecision = AlarmTriggerResolver.resolve(
       intentPayload = payload,
       isLockScreenTest = false,
       isExistingSessionTrigger = false,
-      dbAlarm = repeatingDoze,
+      dbAlarm = dozeRule,
       dbLookupSucceeded = true,
       activeSession = null,
     )
-    assertTrue(decision is AlarmTriggerDecision.StartAntiDozeSession)
-    val start = decision as AlarmTriggerDecision.StartAntiDozeSession
-    assertEquals(6, start.payload.antiOversleepV2InactivityMinutes)
-    assertEquals(40, start.payload.antiOversleepV2ConfirmSeconds)
-    assertEquals(45, start.payload.antiOversleepV2MonitorMinutes)
-    assertEquals(AlarmPostFireAction.RescheduleRepeating(repeatingDoze), start.postFireAction)
+    assertEquals(AlarmTriggerDecision.IgnoreAndCancelAlarm(77L), scheduledDecision)
 
-    // One-time anti-doze rule disables itself after starting monitoring.
-    val oneTimeDoze = repeatingDoze.copy(id = 78L, daysOfWeek = 0)
-    val oneTimeDecision = AlarmTriggerResolver.resolve(
-      intentPayload = AlarmTriggerPayload.fromAlarmEntity(oneTimeDoze),
+    // Even when DB lookup fails, stale scheduled anti-doze extras must not fire.
+    val fallbackDecision = AlarmTriggerResolver.resolve(
+      intentPayload = payload,
       isLockScreenTest = false,
       isExistingSessionTrigger = false,
-      dbAlarm = oneTimeDoze,
-      dbLookupSucceeded = true,
+      dbAlarm = null,
+      dbLookupSucceeded = false,
       activeSession = null,
     )
-    assertTrue(oneTimeDecision is AlarmTriggerDecision.StartAntiDozeSession)
-    assertEquals(
-      AlarmPostFireAction.DisableOneTime(oneTimeDoze),
-      (oneTimeDecision as AlarmTriggerDecision.StartAntiDozeSession).postFireAction,
-    )
+    assertEquals(AlarmTriggerDecision.IgnoreAndCancelAlarm(77L), fallbackDecision)
 
-    // Manual alarm test on an anti-doze entry still rings the test alarm so the user can verify math/QR.
+    // Manual alarm test still fires with the configured math/QR/volume alarm settings.
     val testDecision = AlarmTriggerResolver.resolve(
       intentPayload = payload,
       isLockScreenTest = true,
       isExistingSessionTrigger = false,
-      dbAlarm = repeatingDoze,
+      dbAlarm = dozeRule,
       dbLookupSucceeded = true,
       activeSession = null,
     )
     assertTrue(testDecision is AlarmTriggerDecision.Fire)
-    assertFalse((testDecision as AlarmTriggerDecision.Fire).payload.antiOversleepV2Enabled)
+    val testFire = (testDecision as AlarmTriggerDecision.Fire).payload
+    assertFalse(testFire.antiOversleepV2Enabled)
+    assertEquals(MathProblemGenerator.DIFF_EXPERT, testFire.difficulty)
+    assertEquals(4, testFire.requiredCorrectCount)
+    assertEquals(90, testFire.volumePercent)
+    assertTrue(testFire.qrRequired)
   }
 }

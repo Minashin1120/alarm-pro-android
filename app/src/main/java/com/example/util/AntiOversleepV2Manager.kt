@@ -915,6 +915,7 @@ object AntiOversleepV2Manager {
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
       putExtra(AlarmScheduler.EXTRA_VIBRATE, session.vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, session.mode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
     try {
@@ -939,6 +940,7 @@ object AntiOversleepV2Manager {
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, session.mode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
     try {

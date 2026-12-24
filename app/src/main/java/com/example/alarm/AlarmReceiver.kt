@@ -12,7 +12,6 @@ import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
-import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
@@ -100,28 +99,6 @@ class AlarmReceiver : BroadcastReceiver() {
           }
 
           is AlarmTriggerDecision.IgnoreWhileQrAlarmRinging -> {
-            executePostFireDbAction(appContext, db, decision.postFireAction)
-          }
-
-          is AlarmTriggerDecision.StartAntiDozeSession -> {
-            val p = decision.payload
-            val existingMonitor = AntiOversleepV2Manager.getActiveSession(appContext)
-            if (existingMonitor == null && !AlarmService.isAlarmActive) {
-              AntiOversleepV2Manager.startFromAntiDozeTrigger(
-                context = appContext,
-                sourceAlarmId = p.alarmId,
-                label = p.label,
-                difficulty = p.difficulty,
-                requiredCorrectCount = p.requiredCorrectCount,
-                useDeviceVolume = p.useDeviceVolume,
-                volumePercent = p.volumePercent,
-                vibrate = p.vibrate,
-                qrRequired = p.qrRequired,
-                inactivityMinutes = p.antiOversleepV2InactivityMinutes,
-                confirmSeconds = p.antiOversleepV2ConfirmSeconds,
-                monitorMinutes = p.antiOversleepV2MonitorMinutes,
-              )
-            }
             executePostFireDbAction(appContext, db, decision.postFireAction)
           }
 

@@ -58,7 +58,8 @@ object AlarmScheduler {
   }
 
   fun scheduleAlarm(context: Context, alarm: AlarmEntity) {
-    if (!alarm.isEnabled) {
+    // Anti-doze rules are activated immediately on add/start and never scheduled in advance.
+    if (!alarm.isEnabled || alarm.isAntiDoze) {
       cancelAlarmById(context, alarm.id)
       return
     }

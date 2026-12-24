@@ -165,15 +165,6 @@ sealed class AlarmTriggerDecision {
     val postFireAction: AlarmPostFireAction,
   ) : AlarmTriggerDecision()
 
-  /**
-   * An anti-doze schedule reached its start time. Instead of ringing immediately, start the
-   * shared physical + software inactivity monitoring session in [ActivityMonitorMode.ANTI_DOZE].
-   */
-  data class StartAntiDozeSession(
-    val payload: AlarmTriggerPayload,
-    val postFireAction: AlarmPostFireAction,
-  ) : AlarmTriggerDecision()
-
   data class IgnoreAndCancelAlarm(val alarmId: Long) : AlarmTriggerDecision()
 
   data object IgnoreAndCancelFollowup : AlarmTriggerDecision()
@@ -308,10 +299,8 @@ object AlarmTriggerResolver {
         difficulty = normalizeDifficulty(dbAlarm.difficulty),
       )
       if (dbAlarm.isAntiDoze) {
-        return AlarmTriggerDecision.StartAntiDozeSession(
-          payload = resolved,
-          postFireAction = postAction,
-        )
+        // Anti-doze rules are never scheduled in advance; cancel any stale PendingIntent.
+        return AlarmTriggerDecision.IgnoreAndCancelAlarm(dbAlarm.id)
       }
       return AlarmTriggerDecision.Fire(
         payload = resolved,
@@ -333,10 +322,7 @@ object AlarmTriggerResolver {
       requiredCorrectCount = intentPayload.requiredCorrectCount.coerceAtLeast(1),
     )
     if (fallbackPayload.isAntiDoze) {
-      return AlarmTriggerDecision.StartAntiDozeSession(
-        payload = fallbackPayload,
-        postFireAction = AlarmPostFireAction.None,
-      )
+      return AlarmTriggerDecision.IgnoreAndCancelAlarm(fallbackPayload.alarmId)
     }
     return AlarmTriggerDecision.Fire(
       payload = fallbackPayload,

@@ -166,11 +166,12 @@ fun AlarmListScreen(
 
   fun deleteWithUndo(alarm: AlarmEntity) {
     val itemKind = if (alarm.isAntiDoze) "寝落ち対策" else "アラーム"
+    val itemTitle = if (alarm.isAntiDoze) alarm.label else "${alarm.formattedTime} の${itemKind}"
     onDeleteAlarm(alarm)
     coroutineScope.launch {
       snackbarHostState.currentSnackbarData?.dismiss()
       val result = snackbarHostState.showSnackbar(
-        message = "${alarm.formattedTime} の${itemKind}を削除しました",
+        message = "${itemTitle}を削除しました",
         actionLabel = "元に戻す",
         duration = SnackbarDuration.Short
       )
@@ -502,7 +503,7 @@ fun AlarmListScreen(
           Spacer(modifier = Modifier.height(6.dp))
           Text(
             text = if (isAntiDozeTab) {
-              "右下の「寝落ち対策追加」ボタンを押して\n無操作を検知して警告→アラームを鳴らす\n寝落ち対策モードを作成しましょう。"
+              "右下の「寝落ち対策追加」ボタンを押して\n追加した時点からすぐに操作監視を始める\n寝落ち対策を作成しましょう。"
             } else {
               "右下の「アラーム追加」ボタンを押して\n計算パズル付きのアラームを作成しましょう。"
             },
@@ -523,7 +524,7 @@ fun AlarmListScreen(
           item {
             Text(
               text = if (isAntiDozeTab) {
-                "開始時刻になると操作監視を開始し、無操作を検知すると警告後にアラームが鳴ります"
+                "追加した時点からすぐに操作監視を開始します。無操作を検知すると警告後に設定したアラームが鳴ります"
               } else {
                 "← 左にスワイプでアラームを削除"
               },
@@ -565,7 +566,11 @@ fun AlarmListScreen(
       title = { Text("${itemKind}を削除しますか？", color = Slate100, fontWeight = FontWeight.Bold) },
       text = {
         Text(
-          "${alarm.formattedTime} (${alarm.label}) の${itemKind}を削除します。",
+          if (alarm.isAntiDoze) {
+            "「${alarm.label}」の${itemKind}を削除します。"
+          } else {
+            "${alarm.formattedTime} (${alarm.label}) の${itemKind}を削除します。"
+          },
           color = Slate400
         )
       },
@@ -619,7 +624,7 @@ fun AlarmListScreen(
           )
           Spacer(modifier = Modifier.height(4.dp))
           Text(
-            text = "${alarm.formattedTime} (${alarm.label})",
+            text = if (alarm.isAntiDoze) alarm.label else "${alarm.formattedTime} (${alarm.label})",
             fontSize = 13.sp,
             color = Slate400
           )
@@ -864,17 +869,18 @@ fun AlarmCard(
   onStartNow: () -> Unit = {},
 ) {
   val accentColor = if (alarm.isAntiDoze) IndigoDoze else AmberPrimary
+  val isCardActive = if (alarm.isAntiDoze) true else alarm.isEnabled
   Card(
     modifier = Modifier
       .fillMaxWidth()
       .testTag("alarm_card_${alarm.id}"),
     colors = CardDefaults.cardColors(
-      containerColor = if (alarm.isEnabled) Slate900 else Slate900.copy(alpha = 0.6f)
+      containerColor = if (isCardActive) Slate900 else Slate900.copy(alpha = 0.6f)
     ),
     shape = RoundedCornerShape(20.dp),
     border = androidx.compose.foundation.BorderStroke(
       1.dp,
-      if (alarm.isEnabled) accentColor.copy(alpha = 0.4f) else Slate800
+      if (isCardActive) accentColor.copy(alpha = 0.4f) else Slate800
     )
   ) {
     Column(
@@ -882,50 +888,87 @@ fun AlarmCard(
         .fillMaxWidth()
         .padding(18.dp)
     ) {
-      // Row 1: Time, Label, and Switch
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        Column {
-          Row(verticalAlignment = Alignment.Bottom) {
-            Text(
-              text = alarm.formattedTime,
-              fontSize = 38.sp,
-              fontWeight = FontWeight.Black,
-              fontFamily = FontFamily.Monospace,
-              color = if (alarm.isEnabled) Slate100 else Slate600
+      // Row 1: Header (Anti-doze has no scheduled time/days and starts immediately on add/tap)
+      if (alarm.isAntiDoze) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Box(
+            modifier = Modifier
+              .size(40.dp)
+              .clip(CircleShape)
+              .background(IndigoDoze.copy(alpha = 0.18f)),
+            contentAlignment = Alignment.Center
+          ) {
+            Icon(
+              imageVector = Icons.Default.Bedtime,
+              contentDescription = null,
+              tint = IndigoDoze,
+              modifier = Modifier.size(22.dp)
             )
-            Spacer(modifier = Modifier.width(8.dp))
+          }
+          Spacer(modifier = Modifier.width(12.dp))
+          Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = if (alarm.isAntiDoze) "開始 ${alarm.daysSummary}" else alarm.daysSummary,
-              fontSize = 12.sp,
-              color = if (alarm.isEnabled) accentColor else Slate600,
-              fontWeight = FontWeight.SemiBold,
-              modifier = Modifier.padding(bottom = 6.dp)
+              text = alarm.label.ifBlank { "寝落ち対策" },
+              fontSize = 18.sp,
+              fontWeight = FontWeight.Black,
+              color = Slate100
+            )
+            Text(
+              text = "事前予約なし・追加/開始ですぐに監視オン",
+              fontSize = 11.sp,
+              color = IndigoDoze,
+              fontWeight = FontWeight.SemiBold
+            )
+          }
+        }
+      } else {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Column {
+            Row(verticalAlignment = Alignment.Bottom) {
+              Text(
+                text = alarm.formattedTime,
+                fontSize = 38.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                color = if (alarm.isEnabled) Slate100 else Slate600
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = alarm.daysSummary,
+                fontSize = 12.sp,
+                color = if (alarm.isEnabled) accentColor else Slate600,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 6.dp)
+              )
+            }
+
+            Text(
+              text = alarm.label.ifBlank { "アラーム" },
+              fontSize = 14.sp,
+              fontWeight = FontWeight.Medium,
+              color = if (alarm.isEnabled) Slate200 else Slate600
             )
           }
 
-          Text(
-            text = alarm.label.ifBlank { if (alarm.isAntiDoze) "寝落ち対策" else "アラーム" },
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium,
-            color = if (alarm.isEnabled) Slate200 else Slate600
+          Switch(
+            checked = alarm.isEnabled,
+            onCheckedChange = onToggle,
+            modifier = Modifier.testTag("alarm_switch_${alarm.id}"),
+            colors = SwitchDefaults.colors(
+              checkedThumbColor = accentColor,
+              checkedTrackColor = Slate800,
+              uncheckedThumbColor = Slate600,
+              uncheckedTrackColor = Slate800
+            )
           )
         }
-
-        Switch(
-          checked = alarm.isEnabled,
-          onCheckedChange = onToggle,
-          modifier = Modifier.testTag("alarm_switch_${alarm.id}"),
-          colors = SwitchDefaults.colors(
-            checkedThumbColor = accentColor,
-            checkedTrackColor = Slate800,
-            uncheckedThumbColor = Slate600,
-            uncheckedTrackColor = Slate800
-          )
-        )
       }
 
       Spacer(modifier = Modifier.height(12.dp))
