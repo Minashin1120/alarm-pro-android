@@ -145,6 +145,9 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
     val session = AntiOversleepV2Manager.getActiveSession(this)
     if (session == null) {
+      // Callers use startForegroundService(); satisfy the FGS contract briefly before stopping
+      // so Android 12-16 does not kill the entire process with ForegroundServiceDidNotStartInTimeException.
+      startForegroundMinimalForImmediateStop()
       stopMonitoringAndSelf()
       return START_NOT_STICKY
     }
@@ -160,21 +163,55 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     return START_STICKY
   }
 
+  private fun startForegroundMinimalForImmediateStop() {
+    val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("操作監視を終了しています")
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setOngoing(true)
+      .build()
+    startForegroundCompat(notification)
+  }
+
   private fun startForegroundWithNotification(session: AntiOversleepV2Session) {
     val now = System.currentTimeMillis()
-    val notification = buildMonitorNotification(session, now)
+    val notification = try {
+      buildMonitorNotification(session, now)
+    } catch (e: Throwable) {
+      Log.w(TAG, "Primary v2 monitor notification failed, using minimal fallback", e)
+      NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("${session.mode.displayName} 監視中")
+        .setContentText("物理＋画面操作を監視中です")
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setOngoing(true)
+        .build()
+    }
     synchronized(notificationLock) {
       lastNotificationUpdateAt = now
       lastNotificationSignature = buildNotificationSignature(session, now)
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-      startForeground(
-        NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-      )
-    } else {
-      startForeground(NOTIFICATION_ID, notification)
+    startForegroundCompat(notification)
+  }
+
+  private fun startForegroundCompat(notification: Notification) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "startForeground with SPECIAL_USE failed, retrying fallback", e)
+      try {
+        startForeground(NOTIFICATION_ID, notification)
+      } catch (fallbackError: Exception) {
+        Log.e(TAG, "Fallback startForeground failed for v2 monitor service", fallbackError)
+      }
     }
   }
 

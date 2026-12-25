@@ -181,22 +181,31 @@ object LiveUpdatesHelper {
 
     builder
       .setOngoing(true)
-      .setRequestPromotedOngoing(true)
-      .setShortCriticalText(effectiveShortText)
       .setColorized(false)
+
+    try {
+      builder
+        .setRequestPromotedOngoing(true)
+        .setShortCriticalText(effectiveShortText)
+    } catch (_: Throwable) {
+      // Degrade gracefully to a standard ongoing notification if promoted APIs fail on an OEM ROM.
+    }
 
     if (onlyAlertOnce) {
       builder.setOnlyAlertOnce(true)
     }
 
     if (targetWhenMillis != null && targetWhenMillis > 0L) {
-      builder
-        .setWhen(targetWhenMillis)
-        .setShowWhen(true)
-      if (useChronometer) {
+      try {
         builder
-          .setUsesChronometer(true)
-          .setChronometerCountDown(true)
+          .setWhen(targetWhenMillis)
+          .setShowWhen(true)
+        if (useChronometer) {
+          builder
+            .setUsesChronometer(true)
+            .setChronometerCountDown(true)
+        }
+      } catch (_: Throwable) {
       }
     }
 
@@ -223,18 +232,23 @@ object LiveUpdatesHelper {
     val remainder = PROGRESS_MAX % safeSegments
     val activeColor = if (isAlertState) COLOR_ALERT else COLOR_COMPLETED
 
-    val segments = List(safeSegments) { index ->
-      val length = baseLength + if (index == safeSegments - 1) remainder else 0
-      NotificationCompat.ProgressStyle.Segment(length).setColor(
-        if (isAlertState) activeColor else COLOR_REMAINING
-      )
+    try {
+      val segments = List(safeSegments) { index ->
+        val length = baseLength + if (index == safeSegments - 1) remainder else 0
+        NotificationCompat.ProgressStyle.Segment(length).setColor(
+          if (isAlertState) activeColor else COLOR_REMAINING
+        )
+      }
+
+      val style = NotificationCompat.ProgressStyle()
+        .setProgress(clampedProgress)
+        .setProgressSegments(segments)
+        .setStyledByProgress(true)
+
+      builder.setStyle(style)
+    } catch (_: Throwable) {
+      // Degrade gracefully without ProgressStyle if unavailable on this build.
     }
-
-    val style = NotificationCompat.ProgressStyle()
-      .setProgress(clampedProgress)
-      .setProgressSegments(segments)
-      .setStyledByProgress(true)
-
-    return builder.setStyle(style)
+    return builder
   }
 }

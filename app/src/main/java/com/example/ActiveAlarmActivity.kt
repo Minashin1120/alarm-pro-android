@@ -148,6 +148,7 @@ class ActiveAlarmActivity : ComponentActivity() {
   private var statusBarBlockerView: View? = null
   private var focusWatchdogJob: Job? = null
   private var hasDismissed: Boolean = false
+  private var lastServiceEnsureAtMillis: Long = 0L
   private var alarmParams by mutableStateOf<ActiveAlarmParams?>(null)
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -308,6 +309,9 @@ class ActiveAlarmActivity : ComponentActivity() {
       if (current != null && reconciled != null && !current.hasSameAlarmConfig(reconciled)) {
         applyIntentParams(reconciled.copy(launchNonce = nextLaunchNonce()))
       }
+      // Since ActiveAlarmActivity is in the foreground, it is always eligible to start or recover
+      // AlarmService if background FGS startup failed or the service was killed mid-alarm.
+      ensureAlarmServiceRunningIfNeeded()
     }
     // Device Owner: enter fully-locked kiosk mode (blocks power menu, shade and keyguard).
     // Non-Device-Owner installs fall back to the accessibility service.
@@ -324,7 +328,56 @@ class ActiveAlarmActivity : ComponentActivity() {
         if (!hasWindowFocus()) {
           collapseStatusBar()
         }
+        if (!hasDismissed && !AlarmService.isAlarmActive) {
+          ensureAlarmServiceRunningIfNeeded()
+        }
       }
+    }
+  }
+
+  private fun ensureAlarmServiceRunningIfNeeded() {
+    if (hasDismissed || AlarmService.isAlarmActive) return
+    val params = alarmParams ?: return
+    val now = System.currentTimeMillis()
+    if (now - lastServiceEnsureAtMillis < 2_500L) return
+    lastServiceEnsureAtMillis = now
+
+    val triggerId = if (params.triggerId > 0L) params.triggerId else AlarmScheduler.nextTriggerId()
+    val serviceIntent = Intent(this, AlarmService::class.java).apply {
+      action = AlarmService.ACTION_START_ALARM
+      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, params.alarmId)
+      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, params.label)
+      putExtra(AlarmScheduler.EXTRA_DIFFICULTY, params.baseDifficulty)
+      putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, params.requiredCount)
+      putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, params.useDeviceVolume)
+      putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, params.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, params.vibrate)
+      putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, params.qrRequired)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, params.antiOversleepSessionId)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, params.antiOversleepStep)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_TOTAL, params.antiOversleepTotal)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_INTERVAL_MINUTES, params.antiOversleepIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, params.antiOversleepStage.name)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_ENABLED, params.thirdSleepEnabled)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_INTERVAL_MINUTES, params.thirdSleepIntervalMinutes)
+      putExtra(AlarmScheduler.EXTRA_THIRD_SLEEP_REPEAT_COUNT, params.thirdSleepRepeatCount)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, params.antiOversleepV2Enabled)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, params.antiOversleepV2InactivityMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, params.antiOversleepV2ConfirmSeconds)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, params.antiOversleepV2MonitorMinutes)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, params.antiOversleepV2SessionId)
+      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT, params.antiOversleepV2RetriggerCount)
+      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, params.monitorMode.name)
+      putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, params.isTestAlarm)
+    }
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        startForegroundService(serviceIntent)
+      } else {
+        startService(serviceIntent)
+      }
+    } catch (_: Exception) {
     }
   }
 
@@ -358,10 +411,16 @@ class ActiveAlarmActivity : ComponentActivity() {
           }
         }
         val heightPx = (resources.displayMetrics.density * 56).toInt().coerceAtLeast(120)
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+          @Suppress("DEPRECATION")
+          WindowManager.LayoutParams.TYPE_PHONE
+        }
         val params = WindowManager.LayoutParams(
           WindowManager.LayoutParams.MATCH_PARENT,
           heightPx,
-          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+          overlayType,
           WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -591,11 +650,17 @@ class ActiveAlarmActivity : ComponentActivity() {
 
     val stopIntent = Intent(this, AlarmService::class.java).apply {
       action = AlarmService.ACTION_STOP_ALARM
+      val activeTriggerId = params?.triggerId ?: 0L
+      if (activeTriggerId > 0L) {
+        putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, activeTriggerId)
+      }
     }
     try {
       startService(stopIntent)
     } catch (_: Exception) {
-      stopService(Intent(this, AlarmService::class.java))
+      if (params?.triggerId == null || params.triggerId <= 0L || AlarmService.currentTriggerId == params.triggerId) {
+        stopService(Intent(this, AlarmService::class.java))
+      }
     }
     finishAndRemoveTask()
   }

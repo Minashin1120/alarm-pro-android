@@ -115,7 +115,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     if (isLockdownActiveFast()) {
       ensureShieldOverlay()
     }
-    if (AlarmService.isAlarmActive) {
+    if (isEffectivelyRingingFast()) {
       ensureTopShield()
     }
 
@@ -123,7 +123,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-    val isRinging = AlarmService.isAlarmActive
+    val isRinging = isEffectivelyRingingFast()
     val isAntiOversleepLocked = AntiOversleepManager.isLockedFast(this) ||
       AntiOversleepV2Manager.isActiveFast(this)
     if (!isRinging && !isAntiOversleepLocked) return
@@ -181,7 +181,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       )
     ) {
       activeBlockedWindow = true
-      blockSettingsWindow(isRinging = isRinging)
+      blockSettingsWindow()
       return
     }
 
@@ -259,7 +259,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     monitorJob = serviceScope.launch {
       var consecutiveIdlePolls = 0
       while (isActive) {
-        val isRinging = AlarmService.isAlarmActive
+        val isRinging = isEffectivelyRingingFast()
         val isAntiOversleepLocked =
           AntiOversleepManager.isLocked(this@PowerMenuBlockerAccessibilityService) ||
             AntiOversleepV2Manager.isActive(this@PowerMenuBlockerAccessibilityService)
@@ -572,7 +572,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
    * windows, launches MathWake right away, and dismisses them with tight Back + Home retries.
    * Retries stop automatically as soon as a non-blocked window takes foreground.
    */
-  private fun blockSettingsWindow(isRinging: Boolean) {
+  private fun blockSettingsWindow() {
     val now = SystemClock.uptimeMillis()
     settingsBlockerShownAt = now
     settingsBlockerHideAt = now + SETTINGS_BLOCKER_DURATION_MS
@@ -582,40 +582,78 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     lastSettingsBlockAt = now
 
     performGlobalAction(GLOBAL_ACTION_BACK)
-    returnToMathWake(isRinging = isRinging)
+    returnToMathWake()
 
     serviceScope.launch {
       delay(35L)
       if (!isLockdownActiveFast() || !activeBlockedWindow) return@launch
-      performGlobalAction(GLOBAL_ACTION_HOME)
-      returnToMathWake(isRinging = isRinging)
+      if (shouldSendHomeNow()) {
+        performGlobalAction(GLOBAL_ACTION_HOME)
+      } else {
+        performGlobalAction(GLOBAL_ACTION_BACK)
+      }
+      returnToMathWake()
 
       delay(90L)
       if (!isLockdownActiveFast()) return@launch
       if (activeBlockedWindow) {
         performGlobalAction(GLOBAL_ACTION_BACK)
-        performGlobalAction(GLOBAL_ACTION_HOME)
+        if (shouldSendHomeNow()) {
+          performGlobalAction(GLOBAL_ACTION_HOME)
+        }
       }
-      returnToMathWake(isRinging = isRinging)
+      returnToMathWake()
 
       delay(180L)
       if (!isLockdownActiveFast() || !activeBlockedWindow) return@launch
       performGlobalAction(GLOBAL_ACTION_BACK)
-      performGlobalAction(GLOBAL_ACTION_HOME)
-      returnToMathWake(isRinging = isRinging)
+      if (shouldSendHomeNow()) {
+        performGlobalAction(GLOBAL_ACTION_HOME)
+      }
+      returnToMathWake()
     }
   }
+
+  private fun isEffectivelyRingingFast(): Boolean =
+    AlarmService.isAlarmActive ||
+      AntiOversleepManager.isRingingFast(this) ||
+      AntiOversleepV2Manager.isRingingFast(this)
+
+  private fun shouldSendHomeNow(): Boolean =
+    AntiOversleepSettingsBlocker.shouldSendHomeOnSettingsBlock(
+      isServiceRinging = AlarmService.isAlarmActive,
+      isV1Ringing = AntiOversleepManager.isRingingFast(this),
+      isV2Ringing = AntiOversleepV2Manager.isRingingFast(this),
+    )
 
   private fun isLockdownActiveFast(): Boolean =
     AlarmService.isAlarmActive ||
       AntiOversleepManager.isLockedFast(this) ||
       AntiOversleepV2Manager.isActiveFast(this)
 
-  private fun returnToMathWake(isRinging: Boolean) {
-    if (isRinging && AlarmService.isAlarmActive) {
-      AlarmService.notifyActivityPaused(this)
-    } else if (AntiOversleepManager.isLockedFast(this) || AntiOversleepV2Manager.isActiveFast(this)) {
-      launchAntiOversleepLockScreen()
+  private fun returnToMathWake() {
+    when (
+      AntiOversleepSettingsBlocker.resolveReturnTarget(
+        isServiceRinging = AlarmService.isAlarmActive,
+        isV1Ringing = AntiOversleepManager.isRingingFast(this),
+        isV2Ringing = AntiOversleepV2Manager.isRingingFast(this),
+        isV1Locked = AntiOversleepManager.isLockedFast(this),
+        isV2Active = AntiOversleepV2Manager.isActiveFast(this),
+      )
+    ) {
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.RECLAIM_ACTIVE_ALARM -> {
+        AlarmService.notifyActivityPaused(this)
+      }
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.RESUME_V1_RINGING -> {
+        AntiOversleepManager.resumeRingingAlarm(this)
+      }
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.RESUME_V2_RINGING -> {
+        AntiOversleepV2Manager.resumeRingingAlarm(this)
+      }
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.ANTI_OVERSLEEP_LOCK_SCREEN -> {
+        launchAntiOversleepLockScreen()
+      }
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.NONE -> Unit
     }
   }
 

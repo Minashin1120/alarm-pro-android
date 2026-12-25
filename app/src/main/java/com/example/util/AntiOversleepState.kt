@@ -237,7 +237,6 @@ object AntiOversleepStateMachine {
     if (current == null) return null
     if (current.sessionId != dismissedSessionId) return current
     if (!current.isRinging || dismissedStep != current.currentStep) return current
-    if (!current.isRinging || dismissedStep != current.currentStep) return current
 
     if (dismissedStep >= current.totalRepeats) {
       if (current.stage == AntiOversleepStage.SECOND_SLEEP && current.thirdSleepEnabled) {

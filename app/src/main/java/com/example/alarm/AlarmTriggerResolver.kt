@@ -528,3 +528,22 @@ object ActiveAlarmDismissGuard {
     return true
   }
 }
+
+/**
+ * Pure guard for [AlarmService.ACTION_STOP_ALARM].
+ *
+ * When a new alarm triggers right as an outgoing [com.example.ActiveAlarmActivity] sends
+ * `ACTION_STOP_ALARM`, matching [stopTriggerId] against [currentTriggerId] prevents the stale
+ * stop intent from abruptly silencing the new alarm.
+ */
+object AlarmServiceStopGuard {
+  fun shouldStop(
+    stopTriggerId: Long,
+    currentTriggerId: Long,
+    isAlarmActive: Boolean,
+  ): Boolean {
+    if (!isAlarmActive) return true
+    if (stopTriggerId <= 0L || currentTriggerId <= 0L) return true
+    return stopTriggerId == currentTriggerId
+  }
+}

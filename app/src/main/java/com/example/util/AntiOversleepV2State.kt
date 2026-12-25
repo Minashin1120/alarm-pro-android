@@ -624,4 +624,29 @@ object AntiOversleepV2StateMachine {
     if (session == null || resumeAfterReboot) return false
     return RebootRecoveryPolicy.hasDeviceRebootedSince(session.bootCount, currentBootCount)
   }
+
+  /**
+   * Decides whether the v2 `ACTION_V2_EVALUATE_TICK` AlarmManager backup alarm must be
+   * (re-)scheduled.
+   *
+   * Returns true whenever:
+   * - [force] is true,
+   * - no alarm is currently tracked ([lastScheduledAtMillis] <= 0),
+   * - the previously scheduled alarm timestamp has already passed or is imminent
+   *   (`nowMillis + 1_000L >= lastScheduledAtMillis`), meaning the OS alarm was already consumed,
+   * - or the target trigger time shifted by at least [minDeltaMs].
+   */
+  fun shouldScheduleEvaluateAlarm(
+    triggerAtMillis: Long,
+    lastScheduledAtMillis: Long,
+    nowMillis: Long,
+    force: Boolean,
+    minDeltaMs: Long = 20_000L,
+  ): Boolean {
+    if (triggerAtMillis <= 0L) return false
+    if (force) return true
+    if (lastScheduledAtMillis <= 0L) return true
+    if (nowMillis + 1_000L >= lastScheduledAtMillis) return true
+    return kotlin.math.abs(triggerAtMillis - lastScheduledAtMillis) >= minDeltaMs
+  }
 }

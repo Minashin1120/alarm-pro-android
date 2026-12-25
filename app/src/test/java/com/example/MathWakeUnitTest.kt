@@ -5,6 +5,7 @@ import com.example.alarm.ActiveAlarmIntentDecider
 import com.example.alarm.ActiveAlarmParams
 import com.example.alarm.AlarmPostFireAction
 import com.example.alarm.AlarmScheduler
+import com.example.alarm.AlarmServiceStopGuard
 import com.example.alarm.AlarmTriggerDecision
 import com.example.alarm.AlarmTriggerPayload
 import com.example.alarm.AlarmTriggerResolver
@@ -1902,6 +1903,137 @@ class MathWakeUnitTest {
         isMathCompleted = true,
         isQrVerified = true,
         isServiceQrRequired = true,
+      )
+    )
+  }
+
+  @Test
+  fun testAlarmServiceStopGuard_ignoresStaleTriggerStopAndStopsMatchingTrigger() {
+    // A late ACTION_STOP_ALARM from trigger 100 must NOT stop newly started trigger 200.
+    assertFalse(
+      AlarmServiceStopGuard.shouldStop(
+        stopTriggerId = 100L,
+        currentTriggerId = 200L,
+        isAlarmActive = true,
+      )
+    )
+
+    // Matching trigger ID must stop cleanly.
+    assertTrue(
+      AlarmServiceStopGuard.shouldStop(
+        stopTriggerId = 200L,
+        currentTriggerId = 200L,
+        isAlarmActive = true,
+      )
+    )
+
+    // Legacy stop intents without triggerId (0L) still stop when requested.
+    assertTrue(
+      AlarmServiceStopGuard.shouldStop(
+        stopTriggerId = 0L,
+        currentTriggerId = 200L,
+        isAlarmActive = true,
+      )
+    )
+
+    // Inactive service always allows cleanup stop.
+    assertTrue(
+      AlarmServiceStopGuard.shouldStop(
+        stopTriggerId = 100L,
+        currentTriggerId = 200L,
+        isAlarmActive = false,
+      )
+    )
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_neverRoutesRingingAlarmToLockScreenOrHome() {
+    // Active service ringing always reclaims ActiveAlarmActivity and suppresses HOME.
+    assertEquals(
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.RECLAIM_ACTIVE_ALARM,
+      AntiOversleepSettingsBlocker.resolveReturnTarget(
+        isServiceRinging = true,
+        isV1Ringing = true,
+        isV2Ringing = false,
+        isV1Locked = true,
+        isV2Active = false,
+      )
+    )
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldSendHomeOnSettingsBlock(
+        isServiceRinging = true,
+        isV1Ringing = false,
+        isV2Ringing = false,
+      )
+    )
+
+    // Race window: v1 session already marked INITIAL_RINGING/FOLLOWUP_RINGING before AlarmService
+    // sets isAlarmActive=true -> MUST resume v1 ringing alarm, NOT launch AntiOversleepLockScreen!
+    assertEquals(
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.RESUME_V1_RINGING,
+      AntiOversleepSettingsBlocker.resolveReturnTarget(
+        isServiceRinging = false,
+        isV1Ringing = true,
+        isV2Ringing = false,
+        isV1Locked = true,
+        isV2Active = false,
+      )
+    )
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldSendHomeOnSettingsBlock(
+        isServiceRinging = false,
+        isV1Ringing = true,
+        isV2Ringing = false,
+      )
+    )
+
+    // Race window for v2 RETRIGGER_RINGING before AlarmService starts -> resume v2 ringing.
+    assertEquals(
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.RESUME_V2_RINGING,
+      AntiOversleepSettingsBlocker.resolveReturnTarget(
+        isServiceRinging = false,
+        isV1Ringing = false,
+        isV2Ringing = true,
+        isV1Locked = false,
+        isV2Active = true,
+      )
+    )
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldSendHomeOnSettingsBlock(
+        isServiceRinging = false,
+        isV1Ringing = false,
+        isV2Ringing = true,
+      )
+    )
+
+    // Waiting between follow-ups (not ringing) -> return to AntiOversleepLockScreen and allow HOME.
+    assertEquals(
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.ANTI_OVERSLEEP_LOCK_SCREEN,
+      AntiOversleepSettingsBlocker.resolveReturnTarget(
+        isServiceRinging = false,
+        isV1Ringing = false,
+        isV2Ringing = false,
+        isV1Locked = true,
+        isV2Active = false,
+      )
+    )
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldSendHomeOnSettingsBlock(
+        isServiceRinging = false,
+        isV1Ringing = false,
+        isV2Ringing = false,
+      )
+    )
+
+    // Completely idle -> NONE.
+    assertEquals(
+      AntiOversleepSettingsBlocker.LockdownReturnTarget.NONE,
+      AntiOversleepSettingsBlocker.resolveReturnTarget(
+        isServiceRinging = false,
+        isV1Ringing = false,
+        isV2Ringing = false,
+        isV1Locked = false,
+        isV2Active = false,
       )
     )
   }

@@ -304,10 +304,14 @@ class AlarmReceiver : BroadcastReceiver() {
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, isTestAlarm)
     }
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      context.startForegroundService(serviceIntent)
-    } else {
-      context.startService(serviceIntent)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        context.startForegroundService(serviceIntent)
+      } else {
+        context.startService(serviceIntent)
+      }
+    } catch (_: Exception) {
+      // Still proceed to launch ActiveAlarmActivity; its onResume() will start AlarmService from foreground.
     }
 
     // 2. Launch ActiveAlarmActivity directly over lock screen

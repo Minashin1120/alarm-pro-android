@@ -292,4 +292,50 @@ object AntiOversleepSettingsBlocker {
 
   private fun isRuntimePermissionGrantDialog(pkgLower: String, clsLower: String): Boolean =
     pkgLower.contains("permissioncontroller") && clsLower.contains("grantpermissions")
+
+  /**
+   * Destination to bring to the foreground after blocking a Settings/Uninstall/Device-Admin window.
+   */
+  enum class LockdownReturnTarget {
+    NONE,
+    RECLAIM_ACTIVE_ALARM,
+    RESUME_V1_RINGING,
+    RESUME_V2_RINGING,
+    ANTI_OVERSLEEP_LOCK_SCREEN,
+  }
+
+  /**
+   * Pure decision logic for choosing which MathWake screen to return to after blocking a
+   * restricted system window.
+   *
+   * Any ringing alarm (including the brief window after an anti-oversleep session marks itself
+   * ringing before [AlarmService.onStartCommand] runs) MUST return to the alarm screen and NEVER
+   * launch `MainActivity` ([AntiOversleepLockScreen]) on top of [com.example.ActiveAlarmActivity].
+   */
+  fun resolveReturnTarget(
+    isServiceRinging: Boolean,
+    isV1Ringing: Boolean,
+    isV2Ringing: Boolean,
+    isV1Locked: Boolean,
+    isV2Active: Boolean,
+  ): LockdownReturnTarget {
+    return when {
+      isServiceRinging -> LockdownReturnTarget.RECLAIM_ACTIVE_ALARM
+      isV1Ringing -> LockdownReturnTarget.RESUME_V1_RINGING
+      isV2Ringing -> LockdownReturnTarget.RESUME_V2_RINGING
+      isV1Locked || isV2Active -> LockdownReturnTarget.ANTI_OVERSLEEP_LOCK_SCREEN
+      else -> LockdownReturnTarget.NONE
+    }
+  }
+
+  /**
+   * Returns true only when it is safe to dispatch `GLOBAL_ACTION_HOME` while dismissing a blocked
+   * Settings window. Sending HOME while an alarm is ringing or starting can yank
+   * [com.example.ActiveAlarmActivity] to the background.
+   */
+  fun shouldSendHomeOnSettingsBlock(
+    isServiceRinging: Boolean,
+    isV1Ringing: Boolean,
+    isV2Ringing: Boolean,
+  ): Boolean = !isServiceRinging && !isV1Ringing && !isV2Ringing
 }

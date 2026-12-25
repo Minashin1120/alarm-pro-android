@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
@@ -199,6 +200,14 @@ class AlarmService : Service() {
     val action = intent.action ?: ACTION_START_ALARM
 
     if (action == ACTION_STOP_ALARM) {
+      val stopTriggerId = intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_ID, 0L)
+      if (!AlarmServiceStopGuard.shouldStop(stopTriggerId, currentTriggerId, isAlarmActive)) {
+        Log.w(
+          "AlarmService",
+          "Ignoring stale ACTION_STOP_ALARM (stopTriggerId=$stopTriggerId, currentTriggerId=$currentTriggerId)"
+        )
+        return START_NOT_STICKY
+      }
       // Only clear the reboot-recovery ringing snapshot on explicit dismissal (not on OS shutdown).
       RebootRecoveryManager.clearRingingAlarm(this)
       AlarmScheduler.cancelBootRecoveryAlarm(this)
@@ -295,7 +304,7 @@ class AlarmService : Service() {
       if (baseResolvedPayload.antiOversleepSessionId <= 0L) {
         // Keep the active QR alarm untouched; re-post foreground notification to satisfy
         // startForegroundService() timing contract without overwriting cached state.
-        val existingNotification = buildAlarmNotification(
+        val existingNotification = buildAlarmNotificationSafe(
           currentTriggerId,
           currentAlarmId,
           cachedLabel,
@@ -310,7 +319,7 @@ class AlarmService : Service() {
           cachedAntiOversleepIntervalMinutes,
           cachedAntiOversleepStage
         )
-        startForeground(NOTIFICATION_ID, existingNotification)
+        startForegroundCompat(existingNotification)
         return START_NOT_STICKY
       }
     }
@@ -351,23 +360,6 @@ class AlarmService : Service() {
       )
     cachedIsTestAlarm = isTestAlarm
 
-    if (!isTestAlarm && cachedAntiOversleepSessionId <= 0L && cachedAntiOversleepV2SessionId <= 0L) {
-      RebootRecoveryManager.recordRingingAlarm(
-        context = this,
-        alarmId = alarmId,
-        label = cachedLabel,
-        difficulty = cachedDifficulty,
-        requiredCorrectCount = cachedRequiredCount,
-        useDeviceVolume = cachedUseDeviceVolume,
-        volumePercent = cachedVolumePercent,
-        vibrate = shouldVibrate,
-        qrRequired = cachedQrRequired,
-      )
-    } else if (cachedAntiOversleepSessionId > 0L || cachedAntiOversleepV2SessionId > 0L) {
-      // Anti-oversleep sessions manage their own reboot policy independently.
-      RebootRecoveryManager.clearRingingAlarm(this)
-    }
-
     currentAlarmId = alarmId
     currentTriggerId = triggerId
     currentQrRequired = cachedQrRequired
@@ -376,13 +368,9 @@ class AlarmService : Service() {
     currentAntiOversleepStage = resolvedPayload.antiOversleepStage
     isAlarmActive = true
 
-    // Enable the optional accessibility fallback only for the duration of this alarm.
-    // It must be enabled after isAlarmActive is set, otherwise the service would see an
-    // idle state and immediately disable itself again.
-    AccessibilityController.enableForAlarm(this)
-
-    // 1. Start foreground with high priority full-screen intent
-    val notification = buildAlarmNotification(
+    // 1. Satisfy startForegroundService() contract IMMEDIATELY before any blocking disk or
+    //    Settings.Secure IPC calls so Android 12-16 never kills the service with a timeout.
+    val notification = buildAlarmNotificationSafe(
       triggerId,
       alarmId,
       cachedLabel,
@@ -397,7 +385,40 @@ class AlarmService : Service() {
       cachedAntiOversleepIntervalMinutes,
       cachedAntiOversleepStage
     )
-    startForeground(NOTIFICATION_ID, notification)
+    startForegroundCompat(notification)
+
+    if (!isTestAlarm && cachedAntiOversleepSessionId <= 0L && cachedAntiOversleepV2SessionId <= 0L) {
+      try {
+        RebootRecoveryManager.recordRingingAlarm(
+          context = this,
+          alarmId = alarmId,
+          label = cachedLabel,
+          difficulty = cachedDifficulty,
+          requiredCorrectCount = cachedRequiredCount,
+          useDeviceVolume = cachedUseDeviceVolume,
+          volumePercent = cachedVolumePercent,
+          vibrate = shouldVibrate,
+          qrRequired = cachedQrRequired,
+        )
+      } catch (e: Exception) {
+        Log.w("AlarmService", "Could not record ringing alarm snapshot", e)
+      }
+    } else if (cachedAntiOversleepSessionId > 0L || cachedAntiOversleepV2SessionId > 0L) {
+      // Anti-oversleep sessions manage their own reboot policy independently.
+      try {
+        RebootRecoveryManager.clearRingingAlarm(this)
+      } catch (_: Exception) {
+      }
+    }
+
+    // Enable the optional accessibility fallback only for the duration of this alarm.
+    // It must be enabled after isAlarmActive is set, otherwise the service would see an
+    // idle state and immediately disable itself again.
+    try {
+      AccessibilityController.enableForAlarm(this)
+    } catch (e: Exception) {
+      Log.w("AlarmService", "Could not enable accessibility fallback for alarm", e)
+    }
 
     // 2. Play Sound
     startSoundPlayback()
@@ -412,13 +433,80 @@ class AlarmService : Service() {
       }
     }
 
-    // 4. Volume + Ringer Mode Lockdown
+    // 4. Volume + Ringer Mode Lockdown (and audio playback watchdog)
     manageVolumeAndRinger(cachedUseDeviceVolume, cachedVolumePercent)
 
     // 5. Watchdog to continuously pull screen to front if Camera or other activity interrupts
     startForegroundEnforcer()
 
     return START_NOT_STICKY
+  }
+
+  private fun startForegroundCompat(notification: Notification) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+    } catch (e: Exception) {
+      Log.w("AlarmService", "startForeground with MEDIA_PLAYBACK type failed, retrying fallback", e)
+      try {
+        startForeground(NOTIFICATION_ID, notification)
+      } catch (fallbackError: Exception) {
+        Log.e("AlarmService", "Fallback startForeground also failed", fallbackError)
+      }
+    }
+  }
+
+  private fun buildAlarmNotificationSafe(
+    triggerId: Long,
+    alarmId: Long,
+    label: String,
+    difficulty: String,
+    requiredCount: Int,
+    useDeviceVolume: Boolean,
+    volumePercent: Int,
+    qrRequired: Boolean,
+    antiOversleepSessionId: Long,
+    antiOversleepStep: Int,
+    antiOversleepTotal: Int,
+    antiOversleepIntervalMinutes: Int,
+    antiOversleepStage: String,
+  ): Notification {
+    return try {
+      buildAlarmNotification(
+        triggerId,
+        alarmId,
+        label,
+        difficulty,
+        requiredCount,
+        useDeviceVolume,
+        volumePercent,
+        qrRequired,
+        antiOversleepSessionId,
+        antiOversleepStep,
+        antiOversleepTotal,
+        antiOversleepIntervalMinutes,
+        antiOversleepStage,
+      )
+    } catch (e: Throwable) {
+      Log.w("AlarmService", "Primary alarm notification failed, using minimal fallback", e)
+      NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("【MathWake】アラーム鳴動中！")
+        .setContentText("計算問題を解いてアラームを停止してください")
+        .setPriority(NotificationCompat.PRIORITY_MAX)
+        .setCategory(NotificationCompat.CATEGORY_ALARM)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setOngoing(true)
+        .setAutoCancel(false)
+        .build()
+    }
   }
 
   private fun reclaimScreenFocus() {
@@ -614,18 +702,20 @@ class AlarmService : Service() {
   }
 
   private fun startSoundPlayback() {
-    try {
-      releaseMediaPlayer()
+    val expectedTriggerId = currentTriggerId
+    val candidateUris = listOfNotNull(
+      RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+      RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+      RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+      Settings.System.DEFAULT_ALARM_ALERT_URI,
+      Settings.System.DEFAULT_RINGTONE_URI,
+    ).distinct()
 
-      var alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-      if (alarmUri == null) {
-        alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-      }
-      if (alarmUri == null) {
-        alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-      }
-      if (alarmUri == null) return
+    if (candidateUris.isEmpty()) return
 
+    releaseMediaPlayer()
+
+    for (alarmUri in candidateUris) {
       val player = MediaPlayer()
       try {
         player.setDataSource(this@AlarmService, alarmUri)
@@ -636,18 +726,47 @@ class AlarmService : Service() {
             .build()
         )
         player.isLooping = true
+        player.setOnErrorListener { mp, what, extra ->
+          Log.w("AlarmService", "MediaPlayer error (what=$what, extra=$extra); restarting playback")
+          if (mediaPlayer === mp) {
+            releaseMediaPlayer()
+            scheduleSoundRestart(expectedTriggerId)
+          }
+          true
+        }
+        player.setOnCompletionListener { mp ->
+          // Some OEM ringtone codecs ignore isLooping; manually restart if still ringing.
+          if (isAlarmActive && currentTriggerId == expectedTriggerId && mediaPlayer === mp) {
+            try {
+              mp.seekTo(0)
+              mp.start()
+            } catch (_: Exception) {
+              releaseMediaPlayer()
+              scheduleSoundRestart(expectedTriggerId)
+            }
+          }
+        }
         player.prepare()
         player.start()
         mediaPlayer = player
+        return
       } catch (e: Exception) {
+        Log.w("AlarmService", "Failed to start MediaPlayer with $alarmUri", e)
         try {
           player.release()
         } catch (_: Exception) {
         }
-        throw e
       }
-    } catch (e: Exception) {
-      Log.e("AlarmService", "Failed to start media player", e)
+    }
+    Log.e("AlarmService", "All alarm audio URIs failed to start playback")
+  }
+
+  private fun scheduleSoundRestart(expectedTriggerId: Long) {
+    serviceScope.launch(Dispatchers.Main) {
+      delay(400L)
+      if (isAlarmActive && currentTriggerId == expectedTriggerId && mediaPlayer == null) {
+        startSoundPlayback()
+      }
     }
   }
 
@@ -718,8 +837,10 @@ class AlarmService : Service() {
       }
     }
 
+    val expectedTriggerId = currentTriggerId
     volumeLockJob = serviceScope.launch {
-      while (isActive && isAlarmActive) {
+      var silentTicks = 0
+      while (isActive && isAlarmActive && currentTriggerId == expectedTriggerId) {
         delay(300)
         try {
           // Continuously force ringer mode back to NORMAL
@@ -736,6 +857,34 @@ class AlarmService : Service() {
                 audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
               }
             }
+          }
+
+          // Audio playback watchdog: if MediaPlayer unexpectedly paused or died (e.g. audio
+          // route change or OEM interruption) while the alarm is active, restart sound playback.
+          val playing = try {
+            mediaPlayer?.isPlaying == true
+          } catch (_: Exception) {
+            false
+          }
+          if (!playing) {
+            silentTicks += 1
+            if (silentTicks >= 4) {
+              silentTicks = 0
+              launch(Dispatchers.Main) {
+                if (isAlarmActive && currentTriggerId == expectedTriggerId) {
+                  val stillSilent = try {
+                    mediaPlayer?.isPlaying != true
+                  } catch (_: Exception) {
+                    true
+                  }
+                  if (stillSilent) {
+                    startSoundPlayback()
+                  }
+                }
+              }
+            }
+          } else {
+            silentTicks = 0
           }
         } catch (_: Exception) {
         }

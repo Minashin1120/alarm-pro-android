@@ -95,12 +95,10 @@ fun AntiOversleepLockScreen(
   val context = LocalContext.current
   var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-  LaunchedEffect(session.sessionId, session.currentStep, session.phase) {
+  LaunchedEffect(session.sessionId, session.currentStep, session.phase, session.nextTriggerAtMillis) {
     while (true) {
       nowMillis = System.currentTimeMillis()
-      if (session.phase == AntiOversleepPhase.WAITING_NEXT) {
-        AntiOversleepManager.ensureOverdueFollowupTriggered(context)
-      }
+      AntiOversleepManager.ensureOverdueFollowupTriggered(context)
       delay(1000L)
     }
   }

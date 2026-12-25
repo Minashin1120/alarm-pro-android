@@ -28,7 +28,8 @@ object AntiOversleepManager {
   private const val PREFS_NAME = "mathwake_anti_oversleep"
   private const val NOTIFICATION_CHANNEL_ID = "mathwake_anti_oversleep_channel"
   private const val NOTIFICATION_ID = 1002
-  private const val OVERDUE_GRACE_MS = 5_000L
+  private const val OVERDUE_GRACE_MS = 1_500L
+  private const val AUTO_RESUME_COOLDOWN_MS = 2_500L
   private const val BOOT_IMMEDIATE_DELAY_MS = 3_000L
 
   private const val KEY_ACTIVE = "active"
@@ -60,12 +61,19 @@ object AntiOversleepManager {
   @Volatile
   private var cachedActiveFlag: Boolean? = null
 
+  @Volatile
+  private var cachedRingingFlag: Boolean? = null
+
+  @Volatile
+  private var lastAutoResumeAttemptAtMillis: Long = 0L
+
   @Synchronized
   fun getActiveSession(context: Context): AntiOversleepSession? {
     val appContext = context.applicationContext
     val session = readStoredSession(appContext)
     if (session == null) {
       cachedActiveFlag = false
+      cachedRingingFlag = false
       return null
     }
     val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
@@ -75,6 +83,7 @@ object AntiOversleepManager {
       return null
     }
     cachedActiveFlag = true
+    cachedRingingFlag = session.isRinging
     return session
   }
 
@@ -86,6 +95,16 @@ object AntiOversleepManager {
     val cached = cachedActiveFlag
     if (cached != null) return cached
     return isLocked(context)
+  }
+
+  /**
+   * Lock-free check indicating whether an anti-oversleep v1 session is currently in a ringing
+   * phase ([AntiOversleepPhase.INITIAL_RINGING] or [AntiOversleepPhase.FOLLOWUP_RINGING]).
+   */
+  fun isRingingFast(context: Context): Boolean {
+    val cached = cachedRingingFlag
+    if (cached != null) return cached
+    return getActiveSession(context)?.isRinging == true
   }
 
   private fun readStoredSession(context: Context): AntiOversleepSession? {
@@ -341,9 +360,12 @@ object AntiOversleepManager {
   }
 
   /**
-   * Safety net called from the lock screen: if the scheduled follow-up time has already passed
-   * (e.g. delayed by aggressive OEM battery restrictions) and no alarm is ringing, fire it now
-   * so the user is never trapped in an unrecoverable lock state.
+   * Safety net called from the lock screen:
+   * - If the session is in a ringing phase (`INITIAL_RINGING` / `FOLLOWUP_RINGING`) but
+   *   [AlarmService.isAlarmActive] is false (e.g. service died or failed to start), immediately
+   *   re-launches the ringing alarm instead of leaving the user stuck on the lock screen.
+   * - If the scheduled follow-up time has already passed (e.g. delayed by OEM restrictions) or
+   *   was missing, repairs/triggers it now so the anti-oversleep sequence never stalls.
    */
   @Synchronized
   fun ensureOverdueFollowupTriggered(context: Context) {
@@ -351,12 +373,28 @@ object AntiOversleepManager {
     if (AlarmService.isAlarmActive) return
 
     val now = System.currentTimeMillis()
-    if (session.phase == AntiOversleepPhase.WAITING_NEXT &&
-      session.nextTriggerAtMillis > 0L &&
-      now >= session.nextTriggerAtMillis + OVERDUE_GRACE_MS
-    ) {
-      val ringing = markFollowupRinging(context, session.sessionId, session.currentStep) ?: session
-      launchRingingAlarm(context, ringing)
+    if (session.isRinging) {
+      if (now - lastAutoResumeAttemptAtMillis >= AUTO_RESUME_COOLDOWN_MS) {
+        lastAutoResumeAttemptAtMillis = now
+        launchRingingAlarm(context, session)
+      }
+      return
+    }
+
+    if (session.phase == AntiOversleepPhase.WAITING_NEXT) {
+      if (session.nextTriggerAtMillis <= 0L) {
+        val repairedTrigger = now + session.intervalMinutes * AntiOversleepStateMachine.MILLIS_PER_MINUTE
+        val repaired = session.copy(nextTriggerAtMillis = repairedTrigger)
+        persistSession(context, repaired)
+        AlarmScheduler.scheduleAntiOversleepFollowup(context, repaired, repairedTrigger)
+        showWaitingNotification(context, repaired)
+        return
+      }
+      if (now >= session.nextTriggerAtMillis + OVERDUE_GRACE_MS) {
+        lastAutoResumeAttemptAtMillis = now
+        val ringing = markFollowupRinging(context, session.sessionId, session.currentStep) ?: session
+        launchRingingAlarm(context, ringing)
+      }
     }
   }
 
@@ -368,6 +406,7 @@ object AntiOversleepManager {
   fun resumeRingingAlarm(context: Context) {
     val session = getActiveSession(context) ?: return
     if (session.isRinging) {
+      lastAutoResumeAttemptAtMillis = System.currentTimeMillis()
       launchRingingAlarm(context, session)
     }
   }
@@ -409,14 +448,24 @@ object AntiOversleepManager {
         putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, session.antiOversleepV2ConfirmSeconds)
         putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, session.antiOversleepV2MonitorMinutes)
       }
+      var serviceStarted = false
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
           appContext.startForegroundService(serviceIntent)
         } else {
           appContext.startService(serviceIntent)
         }
+        serviceStarted = true
       } catch (e: Exception) {
         Log.w(TAG, "Could not start AlarmService for anti-oversleep recovery", e)
+      }
+      if (!serviceStarted) {
+        // Fallback: schedule an immediate AlarmClock trigger so AlarmReceiver gets an OS FGS exemption.
+        AlarmScheduler.scheduleAntiOversleepFollowup(
+          context = appContext,
+          session = session,
+          triggerAtMillis = System.currentTimeMillis() + 1_000L,
+        )
       }
     }
 
@@ -484,6 +533,7 @@ object AntiOversleepManager {
       .putInt(KEY_V2_MONITOR_MINUTES, session.antiOversleepV2MonitorMinutes)
       .commit()
     cachedActiveFlag = true
+    cachedRingingFlag = session.isRinging
   }
 
   private fun clearSession(context: Context) {
@@ -493,6 +543,8 @@ object AntiOversleepManager {
       .clear()
       .commit()
     cachedActiveFlag = false
+    cachedRingingFlag = false
+    lastAutoResumeAttemptAtMillis = 0L
   }
 
   private fun showWaitingNotification(context: Context, session: AntiOversleepSession) {

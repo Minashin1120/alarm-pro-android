@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import com.example.MainActivity
 import com.example.data.model.AlarmEntity
 import com.example.util.AntiOversleepSession
 import com.example.util.RingingAlarmSnapshot
@@ -48,6 +49,7 @@ object AlarmScheduler {
   const val LOCK_SCREEN_TEST_ALARM_ID = 999999L
   private const val FOLLOWUP_REQUEST_CODE = 888888
   private const val BOOT_RECOVERY_REQUEST_CODE = 888889
+  private const val ALARM_CLOCK_SHOW_REQUEST_CODE = 888890
   private val triggerIdCounter = AtomicLong(0L)
 
   fun nextTriggerId(): Long {
@@ -101,7 +103,7 @@ object AlarmScheduler {
     )
 
     val triggerAtMillis = calculateNextTriggerTime(alarm)
-    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
+    scheduleExactOrFallback(context, alarmManager, triggerAtMillis, pendingIntent)
   }
 
   fun scheduleAntiOversleepFollowup(
@@ -146,7 +148,7 @@ object AlarmScheduler {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
+    scheduleExactOrFallback(context, alarmManager, triggerAtMillis, pendingIntent)
   }
 
   fun cancelAntiOversleepFollowup(context: Context) {
@@ -183,7 +185,7 @@ object AlarmScheduler {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
+    scheduleExactOrFallback(context, alarmManager, triggerAtMillis, pendingIntent)
   }
 
   fun cancelBootRecoveryAlarm(context: Context) {
@@ -191,39 +193,51 @@ object AlarmScheduler {
   }
 
   private fun scheduleExactOrFallback(
+    context: Context,
     alarmManager: AlarmManager,
     triggerAtMillis: Long,
     pendingIntent: PendingIntent
   ) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      if (alarmManager.canScheduleExactAlarms()) {
-        try {
-          alarmManager.setExactAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
-            triggerAtMillis,
-            pendingIntent
-          )
-        } catch (_: SecurityException) {
-          alarmManager.setAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
-            triggerAtMillis,
-            pendingIntent
-          )
-        }
-      } else {
-        alarmManager.setAndAllowWhileIdle(
+    val safeTrigger = triggerAtMillis.coerceAtLeast(System.currentTimeMillis() + 500L)
+    val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+    if (canExact) {
+      // Use setAlarmClock so Doze mode never throttles 1-5 minute anti-oversleep follow-ups
+      // and Android 12-16 grants full background foreground-service launch exemptions.
+      try {
+        val showIntent = PendingIntent.getActivity(
+          context.applicationContext,
+          ALARM_CLOCK_SHOW_REQUEST_CODE,
+          Intent(context.applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+          },
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        alarmManager.setAlarmClock(
+          AlarmManager.AlarmClockInfo(safeTrigger, showIntent),
+          pendingIntent,
+        )
+        return
+      } catch (_: SecurityException) {
+        // Fallback below
+      } catch (_: Exception) {
+        // Fallback below
+      }
+      try {
+        alarmManager.setExactAndAllowWhileIdle(
           AlarmManager.RTC_WAKEUP,
-          triggerAtMillis,
+          safeTrigger,
           pendingIntent
         )
+        return
+      } catch (_: SecurityException) {
+        // Fallback below
       }
-    } else {
-      alarmManager.setExactAndAllowWhileIdle(
-        AlarmManager.RTC_WAKEUP,
-        triggerAtMillis,
-        pendingIntent
-      )
     }
+    alarmManager.setAndAllowWhileIdle(
+      AlarmManager.RTC_WAKEUP,
+      safeTrigger,
+      pendingIntent
+    )
   }
 
   fun cancelAlarm(context: Context, alarm: AlarmEntity) {
@@ -325,6 +339,6 @@ object AlarmScheduler {
     )
 
     val triggerAtMillis = System.currentTimeMillis() + (delaySeconds * 1000L)
-    scheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent)
+    scheduleExactOrFallback(context, alarmManager, triggerAtMillis, pendingIntent)
   }
 }

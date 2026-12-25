@@ -32,7 +32,7 @@ class AntiOversleepV2Receiver : BroadcastReceiver() {
     try {
       when (intent.action) {
         ACTION_V2_EVALUATE_TICK -> {
-          AntiOversleepV2Manager.evaluateAndAdvance(appContext)
+          AntiOversleepV2Manager.onEvaluateTickAlarmFired(appContext)
         }
 
         ACTION_V2_CONFIRM_TIMEOUT -> {

@@ -617,4 +617,60 @@ class AntiOversleepV2UnitTest {
     assertEquals(90, testFire.volumePercent)
     assertTrue(testFire.qrRequired)
   }
+
+  @Test
+  fun shouldScheduleEvaluateAlarm_reschedulesAfterConsumedOrEarlyTickAndSmallShift() {
+    val scheduledAt = 300_000L
+
+    // Small shift (+8s) while the previously scheduled alarm is still far in the future -> skip redundant reschedule.
+    assertFalse(
+      AntiOversleepV2StateMachine.shouldScheduleEvaluateAlarm(
+        triggerAtMillis = scheduledAt + 8_000L,
+        lastScheduledAtMillis = scheduledAt,
+        nowMillis = 100_000L,
+        force = false,
+      )
+    )
+
+    // Large shift (>= 20s) while still in the future -> must reschedule.
+    assertTrue(
+      AntiOversleepV2StateMachine.shouldScheduleEvaluateAlarm(
+        triggerAtMillis = scheduledAt + 25_000L,
+        lastScheduledAtMillis = scheduledAt,
+        nowMillis = 100_000L,
+        force = false,
+      )
+    )
+
+    // Previously scheduled alarm just fired (even 500ms early) and new target is only +8s later:
+    // the OS alarm has been consumed so we MUST schedule a new alarm instead of dropping it!
+    assertTrue(
+      AntiOversleepV2StateMachine.shouldScheduleEvaluateAlarm(
+        triggerAtMillis = scheduledAt + 8_000L,
+        lastScheduledAtMillis = scheduledAt,
+        nowMillis = scheduledAt - 500L,
+        force = false,
+      )
+    )
+
+    // After cancel or onEvaluateTickAlarmFired resets lastScheduledAtMillis to 0 -> must schedule.
+    assertTrue(
+      AntiOversleepV2StateMachine.shouldScheduleEvaluateAlarm(
+        triggerAtMillis = scheduledAt + 8_000L,
+        lastScheduledAtMillis = 0L,
+        nowMillis = 100_000L,
+        force = false,
+      )
+    )
+
+    // Invalid trigger timestamp -> never schedule.
+    assertFalse(
+      AntiOversleepV2StateMachine.shouldScheduleEvaluateAlarm(
+        triggerAtMillis = 0L,
+        lastScheduledAtMillis = 0L,
+        nowMillis = 100_000L,
+        force = true,
+      )
+    )
+  }
 }
