@@ -3,6 +3,9 @@ package com.example
 import com.example.alarm.ActiveAlarmDismissGuard
 import com.example.alarm.ActiveAlarmIntentDecider
 import com.example.alarm.ActiveAlarmParams
+import com.example.alarm.ActiveAlarmProgress
+import com.example.alarm.ActiveAlarmProgressKey
+import com.example.alarm.ActiveAlarmProgressResolver
 import com.example.alarm.AlarmPostFireAction
 import com.example.alarm.AlarmScheduler
 import com.example.alarm.AlarmServiceStopGuard
@@ -2034,6 +2037,238 @@ class MathWakeUnitTest {
         isV2Ringing = false,
         isV1Locked = false,
         isV2Active = false,
+      )
+    )
+  }
+
+  @Test
+  fun testActiveAlarmProgressKeyAndResolver_preservesCompletedMathForSameAlarmAndResetsForNext() {
+    val v1Step0TriggerA = ActiveAlarmParams(
+      alarmId = 10L,
+      triggerId = 1001L,
+      label = "朝",
+      baseDifficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 55L,
+      antiOversleepStep = 0,
+      antiOversleepTotal = 3,
+      antiOversleepIntervalMinutes = 5,
+      launchNonce = 1L,
+      antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+    )
+    val v1Step0TriggerB = v1Step0TriggerA.copy(triggerId = 1002L, launchNonce = 2L)
+    val v1Step1 = v1Step0TriggerA.copy(triggerId = 1003L, antiOversleepStep = 1, launchNonce = 3L)
+    val v1ThirdSleepStep1 = v1Step1.copy(
+      triggerId = 1004L,
+      launchNonce = 4L,
+      antiOversleepStage = AntiOversleepStage.THIRD_SLEEP,
+    )
+
+    val keyStep0A = ActiveAlarmProgressKey.build(v1Step0TriggerA)
+    val keyStep0B = ActiveAlarmProgressKey.build(v1Step0TriggerB)
+    val keyStep1 = ActiveAlarmProgressKey.build(v1Step1)
+    val keyThirdStep1 = ActiveAlarmProgressKey.build(v1ThirdSleepStep1)
+
+    // Same v1 (sessionId, stage, step) maps to the exact same key even with a new triggerId.
+    assertEquals(keyStep0A, keyStep0B)
+    assertFalse(keyStep0A == keyStep1)
+    assertFalse(keyStep1 == keyThirdStep1)
+
+    // v2 retrigger keys remain stable across triggerId changes and advance on retriggerCount.
+    val v2Retrigger1A = ActiveAlarmParams(
+      alarmId = 11L,
+      triggerId = 2001L,
+      label = "v2",
+      baseDifficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 10L,
+      antiOversleepV2SessionId = 88L,
+      antiOversleepV2RetriggerCount = 1,
+    )
+    val v2Retrigger1B = v2Retrigger1A.copy(triggerId = 2002L, launchNonce = 11L)
+    val v2Retrigger2 = v2Retrigger1A.copy(
+      triggerId = 2003L,
+      launchNonce = 12L,
+      antiOversleepV2RetriggerCount = 2,
+    )
+    assertEquals(
+      ActiveAlarmProgressKey.build(v2Retrigger1A),
+      ActiveAlarmProgressKey.build(v2Retrigger1B),
+    )
+    assertFalse(
+      ActiveAlarmProgressKey.build(v2Retrigger1A) == ActiveAlarmProgressKey.build(v2Retrigger2)
+    )
+
+    // Regular alarms key on triggerId so a subsequent alarm run always starts fresh.
+    val regularRun1 = ActiveAlarmParams(
+      alarmId = 12L,
+      triggerId = 3001L,
+      label = "通常QR",
+      baseDifficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCount = 2,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 20L,
+    )
+    val regularRun2 = regularRun1.copy(triggerId = 3002L, launchNonce = 21L)
+    assertFalse(
+      ActiveAlarmProgressKey.build(regularRun1) == ActiveAlarmProgressKey.build(regularRun2)
+    )
+
+    // Resolver restores completed math / QR stage when key matches and snapshot is fresh.
+    val now = 1_700_000_000_000L
+    val savedQrStage = ActiveAlarmProgress(
+      progressKey = keyStep0A,
+      streak = 3,
+      isMathCompleted = true,
+      isQrVerified = false,
+      isScannerOpen = true,
+      updatedAtMillis = now - 60_000L,
+    )
+    val restored = ActiveAlarmProgressResolver.resolveInitialProgress(
+      saved = savedQrStage,
+      currentKey = keyStep0B,
+      nowMillis = now,
+    )
+    assertNotNull(restored)
+    assertTrue(restored!!.isMathCompleted)
+    assertTrue(restored.isScannerOpen)
+    assertEquals(3, restored.streak)
+
+    // Next step must NOT inherit completed math from step 0.
+    assertNull(
+      ActiveAlarmProgressResolver.resolveInitialProgress(
+        saved = savedQrStage,
+        currentKey = keyStep1,
+        nowMillis = now,
+      )
+    )
+
+    // Expired progress (> 3 hours) must be ignored.
+    assertNull(
+      ActiveAlarmProgressResolver.resolveInitialProgress(
+        saved = savedQrStage,
+        currentKey = keyStep0B,
+        nowMillis = now + ActiveAlarmProgressResolver.DEFAULT_MAX_AGE_MILLIS + 1L,
+      )
+    )
+  }
+
+  @Test
+  fun testActiveAlarmIntentDecider_preservesProgressOnDuplicateSameAlarmOrStepWithNewTriggerId() {
+    val currentV1 = ActiveAlarmParams(
+      alarmId = 20L,
+      triggerId = 4001L,
+      label = "二度寝QR",
+      baseDifficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      qrRequired = true,
+      antiOversleepSessionId = 77L,
+      antiOversleepStep = 0,
+      antiOversleepTotal = 2,
+      antiOversleepIntervalMinutes = 5,
+      launchNonce = 1L,
+      antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+    )
+
+    // Re-delivery of the same v1 step with a new triggerId must NOT reset the QR screen.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentV1,
+        hasDismissed = false,
+        incoming = currentV1.copy(triggerId = 4002L, launchNonce = 2L),
+        isFocusReclaim = false,
+      )
+    )
+    // Advancing to the next v1 step MUST apply.
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentV1,
+        hasDismissed = false,
+        incoming = currentV1.copy(triggerId = 4003L, antiOversleepStep = 1, launchNonce = 3L),
+        isFocusReclaim = false,
+      )
+    )
+
+    val currentV2 = ActiveAlarmParams(
+      alarmId = 21L,
+      triggerId = 5001L,
+      label = "v2 QR",
+      baseDifficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 10L,
+      antiOversleepV2SessionId = 99L,
+      antiOversleepV2RetriggerCount = 1,
+    )
+    // Same v2 retrigger count with new triggerId must NOT reset progress.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentV2,
+        hasDismissed = false,
+        incoming = currentV2.copy(triggerId = 5002L, launchNonce = 11L),
+        isFocusReclaim = false,
+      )
+    )
+    // Next v2 retrigger count MUST apply.
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentV2,
+        hasDismissed = false,
+        incoming = currentV2.copy(
+          triggerId = 5003L,
+          launchNonce = 12L,
+          antiOversleepV2RetriggerCount = 2,
+        ),
+        isFocusReclaim = false,
+      )
+    )
+
+    val currentRegularQr = ActiveAlarmParams(
+      alarmId = 22L,
+      triggerId = 6001L,
+      label = "通常QR",
+      baseDifficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 20L,
+    )
+    // Duplicate delivery of the exact same actively ringing regular QR alarm must NOT reset progress.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentRegularQr,
+        hasDismissed = false,
+        incoming = currentRegularQr.copy(triggerId = 6002L, launchNonce = 21L),
+        isFocusReclaim = false,
       )
     )
   }

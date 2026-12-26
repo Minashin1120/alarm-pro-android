@@ -684,10 +684,16 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     }
 
     // Second attempt in case the shade animation was still starting.
+    // On Android 12+, retry GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE instead of sending a stray
+    // GLOBAL_ACTION_BACK into ActiveAlarmActivity (which could interrupt the QR scanner).
     serviceScope.launch {
       delay(60L)
       if (AlarmService.isAlarmActive) {
-        performGlobalAction(GLOBAL_ACTION_BACK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+        } else {
+          performGlobalAction(GLOBAL_ACTION_BACK)
+        }
       }
     }
   }

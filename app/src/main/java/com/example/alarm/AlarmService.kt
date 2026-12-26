@@ -14,6 +14,7 @@ import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -149,6 +150,7 @@ class AlarmService : Service() {
 
   private var mediaPlayer: MediaPlayer? = null
   private var vibrator: Vibrator? = null
+  private var wakeLock: PowerManager.WakeLock? = null
   private var volumeLockJob: Job? = null
   private var foregroundEnforcerJob: Job? = null
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -208,9 +210,10 @@ class AlarmService : Service() {
         )
         return START_NOT_STICKY
       }
-      // Only clear the reboot-recovery ringing snapshot on explicit dismissal (not on OS shutdown).
+      // Only clear the reboot-recovery ringing snapshot and unlock progress on explicit dismissal.
       RebootRecoveryManager.clearRingingAlarm(this)
       AlarmScheduler.cancelBootRecoveryAlarm(this)
+      ActiveAlarmProgressStore.clear(this)
       stopAlarm()
       return START_NOT_STICKY
     }
@@ -419,6 +422,9 @@ class AlarmService : Service() {
     } catch (e: Exception) {
       Log.w("AlarmService", "Could not enable accessibility fallback for alarm", e)
     }
+
+    // Hold a partial wake lock while ringing so CPU sleep never stalls audio or watchdogs.
+    acquireWakeLock()
 
     // 2. Play Sound
     startSoundPlayback()
@@ -794,16 +800,46 @@ class AlarmService : Service() {
   }
 
   private fun startVibration() {
-    vibrator?.let { vib ->
-      if (!vib.hasVibrator()) return
-      val pattern = longArrayOf(0, 800, 300, 800, 300)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val effect = VibrationEffect.createWaveform(pattern, 0)
-        vib.vibrate(effect)
-      } else {
-        @Suppress("DEPRECATION")
-        vib.vibrate(pattern, 0)
+    try {
+      vibrator?.let { vib ->
+        if (!vib.hasVibrator()) return
+        val pattern = longArrayOf(0, 800, 300, 800, 300)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          val effect = VibrationEffect.createWaveform(pattern, 0)
+          vib.vibrate(effect)
+        } else {
+          @Suppress("DEPRECATION")
+          vib.vibrate(pattern, 0)
+        }
       }
+    } catch (e: Exception) {
+      Log.w("AlarmService", "Could not start alarm vibration", e)
+    }
+  }
+
+  private fun acquireWakeLock() {
+    try {
+      val existing = wakeLock
+      if (existing != null && existing.isHeld) return
+      val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MathWake:AlarmServiceWakeLock").apply {
+        setReferenceCounted(false)
+      }
+      lock.acquire(60L * 60L * 1000L) // 60-minute safety timeout; released explicitly on stopAlarm()
+      wakeLock = lock
+    } catch (e: Exception) {
+      Log.w("AlarmService", "Could not acquire AlarmService WakeLock", e)
+    }
+  }
+
+  private fun releaseWakeLock() {
+    val lock = wakeLock ?: return
+    wakeLock = null
+    try {
+      if (lock.isHeld) {
+        lock.release()
+      }
+    } catch (_: Exception) {
     }
   }
 
@@ -954,6 +990,8 @@ class AlarmService : Service() {
     } catch (_: Exception) {
     }
 
+    releaseWakeLock()
+
     stopForeground(STOP_FOREGROUND_REMOVE)
     if (shouldStopSelf) {
       stopSelf()
@@ -981,6 +1019,7 @@ class AlarmService : Service() {
     if (isAlarmActive || mediaPlayer != null || systemAudioStateSaved) {
       stopAlarm(shouldStopSelf = false)
     }
+    releaseWakeLock()
     serviceScope.cancel()
     super.onDestroy()
   }

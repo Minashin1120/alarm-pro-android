@@ -463,8 +463,8 @@ object ActiveAlarmIntentDecider {
       return false
     }
     if (current.antiOversleepSessionId > 0L) {
-      // Never allow an unrelated alarm, backward stage, or stale step to replace
-      // an actively ringing anti-oversleep alarm.
+      // Never allow an unrelated alarm, backward stage, or stale/duplicate step to replace
+      // an actively ringing anti-oversleep alarm (which would reset math/QR progress).
       if (incoming.antiOversleepSessionId != current.antiOversleepSessionId) {
         return false
       }
@@ -476,14 +476,28 @@ object ActiveAlarmIntentDecider {
       }
       if (
         incoming.antiOversleepStage == current.antiOversleepStage &&
-        incoming.antiOversleepStep < current.antiOversleepStep
+        incoming.antiOversleepStep <= current.antiOversleepStep
       ) {
         return false
       }
     }
-    if (current.antiOversleepV2SessionId > 0L &&
-      incoming.antiOversleepV2SessionId != current.antiOversleepV2SessionId
+    if (current.antiOversleepV2SessionId > 0L) {
+      if (incoming.antiOversleepV2SessionId != current.antiOversleepV2SessionId) {
+        return false
+      }
+      if (incoming.antiOversleepV2RetriggerCount <= current.antiOversleepV2RetriggerCount) {
+        return false
+      }
+    }
+    if (
+      current.qrRequired &&
+      incoming.qrRequired &&
+      current.alarmId > 0L &&
+      incoming.alarmId == current.alarmId &&
+      current.hasSameAlarmConfig(incoming)
     ) {
+      // Re-delivery of the same actively ringing QR alarm (e.g., notification fullScreenIntent or
+      // recovery relaunch with a new triggerId) must keep math completion and QR scanner state.
       return false
     }
     if (incoming.triggerId > 0L && current.triggerId > 0L) {

@@ -16,7 +16,10 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -76,12 +79,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,6 +104,9 @@ import androidx.compose.ui.unit.sp
 import com.example.alarm.ActiveAlarmDismissGuard
 import com.example.alarm.ActiveAlarmIntentDecider
 import com.example.alarm.ActiveAlarmParams
+import com.example.alarm.ActiveAlarmProgress
+import com.example.alarm.ActiveAlarmProgressKey
+import com.example.alarm.ActiveAlarmProgressStore
 import com.example.alarm.AlarmScheduler
 import com.example.alarm.AlarmService
 import com.example.alarm.AlarmTriggerResolver
@@ -148,12 +156,45 @@ class ActiveAlarmActivity : ComponentActivity() {
   private var statusBarBlockerView: View? = null
   private var focusWatchdogJob: Job? = null
   private var hasDismissed: Boolean = false
+  private var isRequestingCameraPermission: Boolean = false
   private var lastServiceEnsureAtMillis: Long = 0L
   private var alarmParams by mutableStateOf<ActiveAlarmParams?>(null)
+  private var onBackGestureAttempt: (() -> Unit)? = null
+  private var backInvokedCallback: OnBackInvokedCallback? = null
+
+  private fun handleBackGesture() {
+    // Strictly prevent finishing ActiveAlarmActivity via back gesture or predictive back.
+    // If the in-app QR scanner is open, close only the scanner while keeping math completed.
+    onBackGestureAttempt?.invoke()
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+
+    // Register Activity-level back guards BEFORE setContent so predictive back (Android 14-16)
+    // and system back gestures can never finish or background ActiveAlarmActivity and wipe progress.
+    onBackPressedDispatcher.addCallback(
+      this,
+      object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+          handleBackGesture()
+        }
+      },
+    )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val callback = OnBackInvokedCallback {
+        handleBackGesture()
+      }
+      backInvokedCallback = callback
+      try {
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+          OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+          callback,
+        )
+      } catch (_: Exception) {
+      }
+    }
 
     configureScreenLockdown()
     setupStatusBarBlocker()
@@ -162,14 +203,16 @@ class ActiveAlarmActivity : ComponentActivity() {
 
     setContent {
       MyApplicationTheme {
-        // Prevent dismissal by back gesture or back button
+        // Mirror Activity-level back guard inside Compose so Compose's own back chain agrees.
         BackHandler(enabled = true) {
-          // Strictly disabled: user cannot dismiss without completing the math streak!
+          handleBackGesture()
         }
 
         val params = alarmParams ?: return@MyApplicationTheme
+        val progressKey = ActiveAlarmProgressKey.build(params)
         key(params.launchNonce) {
           ActiveAlarmScreen(
+            progressKey = progressKey,
             label = params.label,
             initialDifficulty = params.baseDifficulty,
             requiredCount = params.requiredCount,
@@ -191,6 +234,12 @@ class ActiveAlarmActivity : ComponentActivity() {
             antiOversleepV2SessionId = params.antiOversleepV2SessionId,
             antiOversleepV2RetriggerCount = params.antiOversleepV2RetriggerCount,
             monitorMode = params.monitorMode,
+            onRegisterBackAction = { action ->
+              onBackGestureAttempt = action
+            },
+            onCameraPermissionRequestChanged = { requesting ->
+              isRequestingCameraPermission = requesting
+            },
             onDismissAlarm = { isMathCompleted, isQrVerified ->
               dismissAlarmAndExit(
                 isMathCompleted = isMathCompleted,
@@ -301,13 +350,19 @@ class ActiveAlarmActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    isRequestingCameraPermission = false
+    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     if (!hasDismissed) {
       val current = alarmParams
       val reconciled = current?.reconcileWithActiveSession(
         AntiOversleepManager.getActiveSession(this)
       )
       if (current != null && reconciled != null && !current.hasSameAlarmConfig(reconciled)) {
-        applyIntentParams(reconciled.copy(launchNonce = nextLaunchNonce()))
+        val oldKey = ActiveAlarmProgressKey.build(current)
+        val newKey = ActiveAlarmProgressKey.build(reconciled)
+        ActiveAlarmProgressStore.migrateKeyIfPresent(this, oldKey, newKey)
+        // Preserve launchNonce when reconciling in-place so completed math / QR stage is never wiped.
+        applyIntentParams(reconciled.copy(launchNonce = current.launchNonce))
       }
       // Since ActiveAlarmActivity is in the foreground, it is always eligible to start or recover
       // AlarmService if background FGS startup failed or the service was killed mid-alarm.
@@ -384,12 +439,22 @@ class ActiveAlarmActivity : ComponentActivity() {
   override fun onPause() {
     super.onPause()
     focusWatchdogJob?.cancel()
-    if (!hasDismissed) {
+    if (!hasDismissed && !isRequestingCameraPermission) {
       AlarmService.notifyActivityPaused(this)
     }
   }
 
   override fun onDestroy() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      backInvokedCallback?.let { callback ->
+        try {
+          onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+        } catch (_: Exception) {
+        }
+      }
+      backInvokedCallback = null
+    }
+    onBackGestureAttempt = null
     super.onDestroy()
     focusWatchdogJob?.cancel()
     removeStatusBarBlocker()
@@ -527,8 +592,11 @@ class ActiveAlarmActivity : ComponentActivity() {
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     if (hasFocus) {
+      if (!hasDismissed) {
+        AlarmService.notifyActivityResumed()
+      }
       applyImmersiveSystemBars()
-    } else if (!hasDismissed) {
+    } else if (!hasDismissed && !isRequestingCameraPermission) {
       // Immediately collapse status bar / quick settings multiple times during pull down
       collapseStatusBar()
       window.decorView.postDelayed({ collapseStatusBar() }, 50)
@@ -541,6 +609,12 @@ class ActiveAlarmActivity : ComponentActivity() {
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+      if (event.action == KeyEvent.ACTION_UP) {
+        handleBackGesture()
+      }
+      return true
+    }
     // Always consume power button to prevent power menu
     if (event.keyCode == KeyEvent.KEYCODE_POWER) {
       return true
@@ -555,6 +629,9 @@ class ActiveAlarmActivity : ComponentActivity() {
   }
 
   override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    if (keyCode == KeyEvent.KEYCODE_BACK) {
+      return true
+    }
     if (keyCode == KeyEvent.KEYCODE_POWER) {
       event?.startTracking()
       return true
@@ -563,13 +640,17 @@ class ActiveAlarmActivity : ComponentActivity() {
   }
 
   override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
-    if (keyCode == KeyEvent.KEYCODE_POWER) {
+    if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_POWER) {
       return true
     }
     return super.onKeyLongPress(keyCode, event)
   }
 
   override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+    if (keyCode == KeyEvent.KEYCODE_BACK) {
+      handleBackGesture()
+      return true
+    }
     if (keyCode == KeyEvent.KEYCODE_POWER) {
       return true
     }
@@ -613,6 +694,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     }
 
     hasDismissed = true
+    ActiveAlarmProgressStore.clear(this)
 
     val params = reconciledParams ?: currentParams
     if (params != null && params.antiOversleepV2SessionId > 0L) {
@@ -668,6 +750,7 @@ class ActiveAlarmActivity : ComponentActivity() {
 
 @Composable
 fun ActiveAlarmScreen(
+  progressKey: String = "",
   label: String,
   initialDifficulty: String,
   requiredCount: Int,
@@ -689,13 +772,24 @@ fun ActiveAlarmScreen(
   antiOversleepV2SessionId: Long = 0L,
   antiOversleepV2RetriggerCount: Int = 0,
   monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
+  onRegisterBackAction: ((() -> Unit)?) -> Unit = {},
+  onCameraPermissionRequestChanged: (Boolean) -> Unit = {},
   onDismissAlarm: (isMathCompleted: Boolean, isQrVerified: Boolean) -> Unit
 ) {
   val context = LocalContext.current
   val difficulty = remember(initialDifficulty) {
     AlarmTriggerResolver.normalizeDifficulty(initialDifficulty)
   }
-  var streak by remember { mutableIntStateOf(0) }
+  val restoredProgress = remember(progressKey) {
+    if (progressKey.isNotBlank()) {
+      ActiveAlarmProgressStore.load(context, progressKey)
+    } else {
+      null
+    }
+  }
+  var streak by rememberSaveable(progressKey) {
+    mutableIntStateOf((restoredProgress?.streak ?: 0).coerceIn(0, requiredCount))
+  }
   var currentProblem by remember { mutableStateOf(MathProblemGenerator.generate(difficulty)) }
 
   // Two-stage dismissal: solve the math streak, then scan the printed QR sheet.
@@ -703,13 +797,60 @@ fun ActiveAlarmScreen(
   // so fall back to math-only instead of trapping the user in an undismissable alarm.
   val qrToken = remember(qrRequired) { QrUnlockManager.getToken(context) }
   val isQrStageRequired = qrRequired && qrToken != null
-  var isMathCompleted by remember { mutableStateOf(false) }
-  var isQrVerified by remember { mutableStateOf(false) }
-  var isScannerOpen by remember { mutableStateOf(false) }
+  var isMathCompleted by rememberSaveable(progressKey) {
+    mutableStateOf(restoredProgress?.isMathCompleted ?: false)
+  }
+  var isQrVerified by rememberSaveable(progressKey) {
+    mutableStateOf(restoredProgress?.isQrVerified ?: false)
+  }
+  var isScannerOpen by rememberSaveable(progressKey) {
+    mutableStateOf(restoredProgress?.isScannerOpen ?: false)
+  }
   var qrFeedbackMessage by remember { mutableStateOf<String?>(null) }
   var isCameraDenied by remember { mutableStateOf(false) }
 
+  LaunchedEffect(progressKey, streak, isMathCompleted, isQrVerified, isScannerOpen) {
+    if (progressKey.isNotBlank()) {
+      ActiveAlarmProgressStore.save(
+        context = context,
+        progress = ActiveAlarmProgress(
+          progressKey = progressKey,
+          streak = streak,
+          isMathCompleted = isMathCompleted,
+          isQrVerified = isQrVerified,
+          isScannerOpen = isScannerOpen,
+          updatedAtMillis = System.currentTimeMillis(),
+        ),
+      )
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onRegisterBackAction {
+      // Back gesture inside the QR camera scanner closes only the scanner back to the QR prompt
+      // without ever leaving the alarm screen or resetting completed math progress.
+      if (isScannerOpen) {
+        isScannerOpen = false
+      }
+    }
+    onDispose {
+      onRegisterBackAction(null)
+    }
+  }
+
   val isCompleted = isMathCompleted && (!isQrStageRequired || isQrVerified)
+  // Brief guard so an accidental double-tap on the final math answer cannot immediately tap
+  // through to the dismiss button and jump straight to the anti-oversleep screen.
+  var isDismissButtonArmed by remember { mutableStateOf(false) }
+  LaunchedEffect(isCompleted) {
+    if (isCompleted) {
+      isDismissButtonArmed = false
+      delay(450L)
+      isDismissButtonArmed = true
+    } else {
+      isDismissButtonArmed = false
+    }
+  }
   val isAntiOversleepActive =
     antiOversleepSessionId > 0L && antiOversleepStep >= 0 && antiOversleepTotal > 0
   val isStageLastStep = isAntiOversleepActive && antiOversleepStep >= antiOversleepTotal
@@ -728,6 +869,7 @@ fun ActiveAlarmScreen(
   val cameraPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission()
   ) { granted ->
+    onCameraPermissionRequestChanged(false)
     if (granted) {
       isCameraDenied = false
       isScannerOpen = true
@@ -745,6 +887,7 @@ fun ActiveAlarmScreen(
     if (granted) {
       isScannerOpen = true
     } else {
+      onCameraPermissionRequestChanged(true)
       cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
     }
   }
@@ -923,6 +1066,7 @@ fun ActiveAlarmScreen(
           Spacer(modifier = Modifier.height(32.dp))
           Button(
             onClick = { onDismissAlarm(isMathCompleted, isQrVerified) },
+            enabled = isDismissButtonArmed,
             modifier = Modifier
               .fillMaxWidth(0.85f)
               .height(56.dp)
