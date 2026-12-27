@@ -6,20 +6,27 @@ import com.example.alarm.ActiveAlarmParams
 import com.example.alarm.ActiveAlarmProgress
 import com.example.alarm.ActiveAlarmProgressKey
 import com.example.alarm.ActiveAlarmProgressResolver
+import com.example.alarm.ActiveRingingAlarmState
 import com.example.alarm.AlarmPostFireAction
 import com.example.alarm.AlarmScheduler
+import com.example.alarm.AlarmServiceStartDecider
+import com.example.alarm.AlarmServiceStartDecision
 import com.example.alarm.AlarmServiceStopGuard
 import com.example.alarm.AlarmTriggerDecision
 import com.example.alarm.AlarmTriggerPayload
 import com.example.alarm.AlarmTriggerResolver
 import com.example.alarm.AntiOversleepSettingsBlocker
+import com.example.alarm.MathAnswerTapGuard
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
 import com.example.util.AccessibilityServiceList
+import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepBootAction
 import com.example.util.AntiOversleepPhase
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2Phase
+import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.QrUnlockPayload
 import com.example.util.RebootRecoveryPolicy
 import com.example.util.RingingAlarmBootAction
@@ -2269,6 +2276,493 @@ class MathWakeUnitTest {
         hasDismissed = false,
         incoming = currentRegularQr.copy(triggerId = 6002L, launchNonce = 21L),
         isFocusReclaim = false,
+      )
+    )
+  }
+
+  @Test
+  fun testAlarmServiceStartDecider_keepsExistingAudioAndTriggerOnDuplicateOrConcurrentTrigger() {
+    val qrPayload = AlarmTriggerPayload(
+      alarmId = 10L,
+      label = "起床QR",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = true,
+    )
+
+    // Idle service always starts.
+    assertEquals(
+      AlarmServiceStartDecision.START_OR_REPLACE,
+      AlarmServiceStartDecider.resolve(
+        current = ActiveRingingAlarmState(isAlarmActive = false),
+        incoming = qrPayload,
+        incomingTriggerId = 1001L,
+      )
+    )
+
+    // Active regular QR alarm: duplicate same triggerId, duplicate same alarm with new triggerId,
+    // or another concurrent QR alarm must KEEP_EXISTING so audio is never cut and triggerId stays aligned.
+    val activeQrState = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 10L,
+      triggerId = 1001L,
+      qrRequired = true,
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(activeQrState, qrPayload, incomingTriggerId = 1001L)
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(activeQrState, qrPayload, incomingTriggerId = 1002L)
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(
+        activeQrState,
+        qrPayload.copy(alarmId = 20L, label = "別QR"),
+        incomingTriggerId = 1003L,
+      )
+    )
+
+    // Active v1 anti-oversleep step 1: duplicate step 1 (even with new triggerId) keeps existing;
+    // advancing to step 2 or THIRD_SLEEP replaces.
+    val activeV1Step1 = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 10L,
+      triggerId = 2001L,
+      qrRequired = true,
+      antiOversleepSessionId = 500L,
+      antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+      antiOversleepStep = 1,
+    )
+    val v1Step1Payload = qrPayload.copy(
+      antiOversleepSessionId = 500L,
+      antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+      antiOversleepStep = 1,
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(activeV1Step1, v1Step1Payload, incomingTriggerId = 2002L)
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(activeV1Step1, qrPayload.copy(alarmId = 99L), incomingTriggerId = 2003L)
+    )
+    assertEquals(
+      AlarmServiceStartDecision.START_OR_REPLACE,
+      AlarmServiceStartDecider.resolve(
+        activeV1Step1,
+        v1Step1Payload.copy(antiOversleepStep = 2),
+        incomingTriggerId = 2004L,
+      )
+    )
+    assertEquals(
+      AlarmServiceStartDecision.START_OR_REPLACE,
+      AlarmServiceStartDecider.resolve(
+        activeV1Step1,
+        v1Step1Payload.copy(antiOversleepStage = AntiOversleepStage.THIRD_SLEEP, antiOversleepStep = 1),
+        incomingTriggerId = 2005L,
+      )
+    )
+
+    // Active v2 re-trigger: duplicate retriggerCount keeps existing; next retriggerCount replaces.
+    val activeV2 = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 12L,
+      triggerId = 3001L,
+      qrRequired = true,
+      antiOversleepV2SessionId = 700L,
+      antiOversleepV2RetriggerCount = 1,
+    )
+    val v2Payload = qrPayload.copy(
+      alarmId = 12L,
+      antiOversleepV2SessionId = 700L,
+      antiOversleepV2RetriggerCount = 1,
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(activeV2, v2Payload, incomingTriggerId = 3002L)
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(activeV2, qrPayload.copy(alarmId = 55L), incomingTriggerId = 3003L)
+    )
+    assertEquals(
+      AlarmServiceStartDecision.START_OR_REPLACE,
+      AlarmServiceStartDecider.resolve(
+        activeV2,
+        v2Payload.copy(antiOversleepV2RetriggerCount = 2),
+        incomingTriggerId = 3004L,
+      )
+    )
+
+    // Active non-QR regular alarm: another non-QR alarm keeps existing (no audio cut),
+    // while a QR-required alarm upgrades cleanly.
+    val activeNonQr = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 30L,
+      triggerId = 4001L,
+      qrRequired = false,
+    )
+    assertEquals(
+      AlarmServiceStartDecision.KEEP_EXISTING,
+      AlarmServiceStartDecider.resolve(
+        activeNonQr,
+        qrPayload.copy(alarmId = 31L, qrRequired = false),
+        incomingTriggerId = 4002L,
+      )
+    )
+    assertEquals(
+      AlarmServiceStartDecision.START_OR_REPLACE,
+      AlarmServiceStartDecider.resolve(activeNonQr, qrPayload, incomingTriggerId = 4003L)
+    )
+  }
+
+  @Test
+  fun testAlarmServiceStopGuard_shouldStopForDismiss_handlesMismatchedTriggerIdForSameAlarmOnly() {
+    val activeRegular = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 42L,
+      triggerId = 9002L,
+      qrRequired = true,
+    )
+    // Same regular alarm stops even if triggerId drifted, preventing a math restart loop after QR scan.
+    assertTrue(
+      AlarmServiceStopGuard.shouldStopForDismiss(
+        current = activeRegular,
+        stopTriggerId = 9001L,
+        stopAlarmId = 42L,
+      )
+    )
+    // Stale stop from a different alarm must still be rejected.
+    assertFalse(
+      AlarmServiceStopGuard.shouldStopForDismiss(
+        current = activeRegular,
+        stopTriggerId = 9001L,
+        stopAlarmId = 99L,
+      )
+    )
+
+    val activeV1 = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 42L,
+      triggerId = 9102L,
+      qrRequired = true,
+      antiOversleepSessionId = 800L,
+      antiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+      antiOversleepStep = 1,
+    )
+    assertTrue(
+      AlarmServiceStopGuard.shouldStopForDismiss(
+        current = activeV1,
+        stopTriggerId = 9101L,
+        stopAlarmId = 42L,
+        stopAntiOversleepSessionId = 800L,
+        stopAntiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+        stopAntiOversleepStep = 1,
+      )
+    )
+    // Stale step 0 stop must NOT silence step 1.
+    assertFalse(
+      AlarmServiceStopGuard.shouldStopForDismiss(
+        current = activeV1,
+        stopTriggerId = 9101L,
+        stopAlarmId = 42L,
+        stopAntiOversleepSessionId = 800L,
+        stopAntiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+        stopAntiOversleepStep = 0,
+      )
+    )
+
+    val activeV2 = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 42L,
+      triggerId = 9202L,
+      qrRequired = true,
+      antiOversleepV2SessionId = 850L,
+      antiOversleepV2RetriggerCount = 2,
+    )
+    assertTrue(
+      AlarmServiceStopGuard.shouldStopForDismiss(
+        current = activeV2,
+        stopTriggerId = 9201L,
+        stopAlarmId = 42L,
+        stopAntiOversleepV2SessionId = 850L,
+        stopAntiOversleepV2RetriggerCount = 2,
+      )
+    )
+    assertFalse(
+      AlarmServiceStopGuard.shouldStopForDismiss(
+        current = activeV2,
+        stopTriggerId = 9201L,
+        stopAlarmId = 42L,
+        stopAntiOversleepV2SessionId = 850L,
+        stopAntiOversleepV2RetriggerCount = 1,
+      )
+    )
+  }
+
+  @Test
+  fun testActiveAlarmIntentDecider_shouldSyncTriggerIdOnly_alignsSameAlarmWithoutReset() {
+    val current = ActiveAlarmParams(
+      alarmId = 22L,
+      triggerId = 6001L,
+      label = "通常QR",
+      baseDifficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 20L,
+    )
+
+    // Matching active service triggerId on duplicate same-alarm intent -> sync triggerId only.
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldSyncTriggerIdOnly(
+        current = current,
+        hasDismissed = false,
+        incoming = current.copy(triggerId = 6002L, launchNonce = 21L),
+        isFocusReclaim = false,
+        activeServiceTriggerId = 6002L,
+      )
+    )
+
+    // Stale triggerId not matching AlarmService -> do NOT overwrite.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldSyncTriggerIdOnly(
+        current = current,
+        hasDismissed = false,
+        incoming = current.copy(triggerId = 5999L, launchNonce = 22L),
+        isFocusReclaim = false,
+        activeServiceTriggerId = 6002L,
+      )
+    )
+
+    // Different alarm -> never sync triggerId onto the wrong alarm.
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldSyncTriggerIdOnly(
+        current = current,
+        hasDismissed = false,
+        incoming = current.copy(alarmId = 99L, triggerId = 6002L, launchNonce = 23L),
+        isFocusReclaim = false,
+        activeServiceTriggerId = 6002L,
+      )
+    )
+  }
+
+  @Test
+  fun testActiveAlarmParams_reconcileWithActiveV2Session_restoresV2RetriggerState() {
+    val started = AntiOversleepV2StateMachine.startSession(
+      sessionId = 999L,
+      sourceAlarmId = 15L,
+      label = "寝落ち対策QR",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
+      inactivityMinutes = 5,
+      confirmSeconds = 30,
+      monitorMinutes = 30,
+      nowMillis = 1_000L,
+      mode = ActivityMonitorMode.ANTI_DOZE,
+    )
+    val ringingV2 = started.copy(
+      phase = AntiOversleepV2Phase.RETRIGGER_RINGING,
+      retriggerCount = 2,
+    )
+
+    val staleParams = ActiveAlarmParams(
+      alarmId = 15L,
+      triggerId = 7001L,
+      label = "寝落ち対策QR",
+      baseDifficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCount = 1,
+      useDeviceVolume = true,
+      volumePercent = 50,
+      qrRequired = false,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 1L,
+      isTestAlarm = true,
+      antiOversleepV2SessionId = 0L,
+      antiOversleepV2RetriggerCount = 0,
+    )
+
+    // Non-ringing v2 session leaves params unchanged.
+    assertEquals(staleParams, staleParams.reconcileWithActiveV2Session(started))
+
+    // Ringing v2 session restores sessionId, retriggerCount, QR flag, and monitorMode so
+    // dismissal always calls handleRetriggerAlarmDismissed and stops the alarm cleanly.
+    val reconciled = staleParams.reconcileWithActiveV2Session(ringingV2)
+    assertEquals(999L, reconciled.antiOversleepV2SessionId)
+    assertEquals(2, reconciled.antiOversleepV2RetriggerCount)
+    assertTrue(reconciled.qrRequired)
+    assertFalse(reconciled.isTestAlarm)
+    assertEquals(ActivityMonitorMode.ANTI_DOZE, reconciled.monitorMode)
+    assertEquals(MathProblemGenerator.DIFF_HARD, reconciled.baseDifficulty)
+    assertEquals(3, reconciled.requiredCount)
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_blocksDuplicateFollowupV2HijackAndConcurrentQrAlarm() {
+    val initialV1 = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 700L,
+      sourceAlarmId = 10L,
+      label = "二度寝QR",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = true,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 1_000L,
+    )!!
+    val waitingStep1 = AntiOversleepStateMachine.onAlarmDismissed(initialV1, 700L, 0, 2_000L)!!
+    val ringingStep1 = AntiOversleepStateMachine.onFollowupTriggered(waitingStep1, 700L, 1)!!
+    val dupFollowupPayload = AlarmTriggerPayload.fromAntiOversleepSession(ringingStep1, step = 1)
+
+    // Duplicate delivery of already-ringing v1 step must NOT re-fire with a new triggerId.
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(AlarmPostFireAction.None),
+      AlarmTriggerResolver.resolve(
+        intentPayload = dupFollowupPayload,
+        isLockScreenTest = false,
+        isExistingSessionTrigger = true,
+        dbAlarm = null,
+        dbLookupSucceeded = false,
+        activeSession = ringingStep1,
+        isSameFollowupCurrentlyRinging = true,
+      )
+    )
+
+    // Another QR-required DB alarm arriving while a QR alarm is already ringing must NOT hijack it.
+    val secondQrAlarm = AlarmEntity(
+      id = 25L,
+      hour = 7,
+      minute = 2,
+      label = "2つ目のQRアラーム",
+      isEnabled = true,
+      daysOfWeek = 127,
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 3,
+      qrRequired = true,
+    )
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(
+        AlarmPostFireAction.RescheduleRepeating(secondQrAlarm)
+      ),
+      AlarmTriggerResolver.resolve(
+        intentPayload = AlarmTriggerPayload.fromAlarmEntity(secondQrAlarm),
+        isLockScreenTest = false,
+        isExistingSessionTrigger = false,
+        dbAlarm = secondQrAlarm,
+        dbLookupSucceeded = true,
+        activeSession = null,
+        isQrAlarmCurrentlyRinging = true,
+      )
+    )
+
+    // A regular DB alarm arriving while v2 is RETRIGGER_RINGING must NOT hijack the v2 alarm.
+    val ringingV2 = AntiOversleepV2StateMachine.startSession(
+      sessionId = 888L,
+      sourceAlarmId = 30L,
+      label = "v2",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = true,
+      inactivityMinutes = 5,
+      confirmSeconds = 30,
+      monitorMinutes = 30,
+      nowMillis = 1_000L,
+    ).copy(phase = AntiOversleepV2Phase.RETRIGGER_RINGING, retriggerCount = 1)
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(
+        AlarmPostFireAction.RescheduleRepeating(secondQrAlarm)
+      ),
+      AlarmTriggerResolver.resolve(
+        intentPayload = AlarmTriggerPayload.fromAlarmEntity(secondQrAlarm),
+        isLockScreenTest = false,
+        isExistingSessionTrigger = false,
+        dbAlarm = secondQrAlarm,
+        dbLookupSucceeded = true,
+        activeSession = null,
+        activeV2Session = ringingV2,
+      )
+    )
+  }
+
+  @Test
+  fun testMathAnswerTapGuard_blocksDuplicateTokenAndRapidBurstTaps() {
+    // First tap on problem 0 succeeds.
+    assertTrue(
+      MathAnswerTapGuard.shouldAcceptTap(
+        isMathCompleted = false,
+        tappedProblemToken = 0,
+        currentProblemToken = 0,
+        lastAcceptedAtMillis = 0L,
+        nowMillis = 1_000L,
+      )
+    )
+
+    // Stale duplicate tap for problem 0 after problem moved to 1 is rejected.
+    assertFalse(
+      MathAnswerTapGuard.shouldAcceptTap(
+        isMathCompleted = false,
+        tappedProblemToken = 0,
+        currentProblemToken = 1,
+        lastAcceptedAtMillis = 1_000L,
+        nowMillis = 1_500L,
+      )
+    )
+
+    // Rapid ghost/queued tap on newly rendered problem 1 (< 180ms) is rejected.
+    assertFalse(
+      MathAnswerTapGuard.shouldAcceptTap(
+        isMathCompleted = false,
+        tappedProblemToken = 1,
+        currentProblemToken = 1,
+        lastAcceptedAtMillis = 1_000L,
+        nowMillis = 1_120L,
+      )
+    )
+
+    // Normal deliberate tap after cooldown on problem 1 is accepted.
+    assertTrue(
+      MathAnswerTapGuard.shouldAcceptTap(
+        isMathCompleted = false,
+        tappedProblemToken = 1,
+        currentProblemToken = 1,
+        lastAcceptedAtMillis = 1_000L,
+        nowMillis = 1_250L,
+      )
+    )
+
+    // Once math is completed, no further taps are accepted.
+    assertFalse(
+      MathAnswerTapGuard.shouldAcceptTap(
+        isMathCompleted = true,
+        tappedProblemToken = 2,
+        currentProblemToken = 2,
+        lastAcceptedAtMillis = 1_000L,
+        nowMillis = 5_000L,
       )
     )
   }

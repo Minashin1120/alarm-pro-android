@@ -9,11 +9,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -89,7 +92,76 @@ class AlarmService : Service() {
       private set
 
     @Volatile
+    var currentAntiOversleepV2SessionId: Long = 0L
+      private set
+
+    @Volatile
+    var currentAntiOversleepV2RetriggerCount: Int = 0
+      private set
+
+    @Volatile
+    var currentIsTestAlarm: Boolean = false
+      private set
+
+    @Volatile
     var isActivityForeground: Boolean = false
+
+    @Volatile
+    private var activeInstance: AlarmService? = null
+
+    @Volatile
+    private var lastStartRequestedAtMillis: Long = 0L
+
+    @Volatile
+    private var lastStartRequestedTriggerId: Long = 0L
+
+    @Volatile
+    private var dismissStopPendingForTriggerId: Long = 0L
+
+    @Volatile
+    private var recentlyDismissedTriggerId: Long = 0L
+
+    @Volatile
+    private var recentlyDismissedAtMillis: Long = 0L
+
+    private const val START_REQUEST_GRACE_MS = 2_500L
+    private const val DISMISSED_TRIGGER_GUARD_MS = 5_000L
+
+    fun currentRingingState(): ActiveRingingAlarmState = ActiveRingingAlarmState(
+      isAlarmActive = isAlarmActive,
+      alarmId = currentAlarmId,
+      triggerId = currentTriggerId,
+      qrRequired = currentQrRequired,
+      antiOversleepSessionId = currentAntiOversleepSessionId,
+      antiOversleepStage = currentAntiOversleepStage,
+      antiOversleepStep = currentAntiOversleepStep,
+      antiOversleepV2SessionId = currentAntiOversleepV2SessionId,
+      antiOversleepV2RetriggerCount = currentAntiOversleepV2RetriggerCount,
+    )
+
+    /**
+     * Records that a caller has just issued `startForegroundService(ACTION_START_ALARM)` so
+     * foreground watchdogs wait briefly instead of firing a duplicate start while the first
+     * service command is still queued on the main thread.
+     */
+    fun markStartRequested(triggerId: Long, nowMillis: Long = System.currentTimeMillis()) {
+      lastStartRequestedAtMillis = nowMillis
+      if (triggerId > 0L) {
+        lastStartRequestedTriggerId = triggerId
+      }
+      dismissStopPendingForTriggerId = 0L
+    }
+
+    fun isStartingOrActive(nowMillis: Long = System.currentTimeMillis()): Boolean {
+      if (isAlarmActive) return true
+      val requestedAt = lastStartRequestedAtMillis
+      return requestedAt > 0L && (nowMillis - requestedAt) in 0L until START_REQUEST_GRACE_MS
+    }
+
+    fun isDismissStopPending(): Boolean {
+      val pending = dismissStopPendingForTriggerId
+      return pending > 0L && (!isAlarmActive || currentTriggerId <= 0L || pending == currentTriggerId)
+    }
 
     fun notifyActivityResumed() {
       isActivityForeground = true
@@ -97,7 +169,7 @@ class AlarmService : Service() {
 
     fun notifyActivityPaused(context: Context) {
       isActivityForeground = false
-      if (isAlarmActive) {
+      if (isAlarmActive && !isDismissStopPending()) {
         // Send reclaim intent immediately to pull alarm screen back over Camera/other apps
         val intent = Intent(context, AlarmService::class.java).apply {
           action = ACTION_RECLAIM_FOCUS
@@ -105,6 +177,76 @@ class AlarmService : Service() {
         try {
           context.startService(intent)
         } catch (_: Exception) {}
+      }
+    }
+
+    /**
+     * Synchronously stops the active alarm on verified dismissal from [ActiveAlarmActivity].
+     *
+     * Marks dismissal immediately so background focus-reclaim / watchdog jobs cannot relaunch
+     * [ActiveAlarmActivity] during the asynchronous gap before `ACTION_STOP_ALARM` is delivered.
+     */
+    fun requestDismissStopSync(
+      context: Context,
+      stopTriggerId: Long,
+      stopAlarmId: Long = -1L,
+      stopAntiOversleepSessionId: Long = 0L,
+      stopAntiOversleepStage: AntiOversleepStage = AntiOversleepStage.SECOND_SLEEP,
+      stopAntiOversleepStep: Int = -1,
+      stopAntiOversleepV2SessionId: Long = 0L,
+      stopAntiOversleepV2RetriggerCount: Int = 0,
+    ): Boolean {
+      val state = currentRingingState()
+      val allowed = AlarmServiceStopGuard.shouldStopForDismiss(
+        current = state,
+        stopTriggerId = stopTriggerId,
+        stopAlarmId = stopAlarmId,
+        stopAntiOversleepSessionId = stopAntiOversleepSessionId,
+        stopAntiOversleepStage = stopAntiOversleepStage,
+        stopAntiOversleepStep = stopAntiOversleepStep,
+        stopAntiOversleepV2SessionId = stopAntiOversleepV2SessionId,
+        stopAntiOversleepV2RetriggerCount = stopAntiOversleepV2RetriggerCount,
+      )
+      if (!allowed) return false
+
+      val now = System.currentTimeMillis()
+      val targetTriggerId = when {
+        state.triggerId > 0L -> state.triggerId
+        stopTriggerId > 0L -> stopTriggerId
+        else -> lastStartRequestedTriggerId
+      }
+      if (targetTriggerId > 0L) {
+        recentlyDismissedTriggerId = targetTriggerId
+        recentlyDismissedAtMillis = now
+      }
+      dismissStopPendingForTriggerId = targetTriggerId.coerceAtLeast(1L)
+      val instance = activeInstance
+      if (instance != null) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+          instance.performVerifiedDismissStop()
+        } else {
+          Handler(Looper.getMainLooper()).post {
+            if (activeInstance === instance && isDismissStopPending()) {
+              instance.performVerifiedDismissStop()
+            }
+          }
+        }
+      } else if (!isAlarmActive) {
+        // Service already stopped; still ensure snapshots and progress are clean.
+        RebootRecoveryManager.clearRingingAlarm(context)
+        AlarmScheduler.cancelBootRecoveryAlarm(context)
+        ActiveAlarmProgressStore.clear(context)
+      }
+      return true
+    }
+
+    fun ensureVibrationRunning() {
+      val instance = activeInstance ?: return
+      if (!isAlarmActive || isDismissStopPending() || !instance.cachedVibrate) return
+      Handler(Looper.getMainLooper()).post {
+        if (activeInstance === instance && isAlarmActive && !isDismissStopPending() && instance.cachedVibrate) {
+          instance.startVibration()
+        }
       }
     }
 
@@ -148,11 +290,33 @@ class AlarmService : Service() {
     }
   }
 
+  @Volatile
   private var mediaPlayer: MediaPlayer? = null
+  private var audioFocusRequest: Any? = null
+  private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+    // Never pause or mute an active alarm on transient audio focus changes (e.g. camera open,
+    // notification chime, or system sound); gently recover playback if the platform stopped it.
+    if (
+      isAlarmActive &&
+      !isDismissStopPending() &&
+      (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+        focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
+        focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+    ) {
+      val expectedTriggerId = currentTriggerId
+      serviceScope.launch(Dispatchers.Main) {
+        if (isAlarmActive && !isDismissStopPending() && currentTriggerId == expectedTriggerId) {
+          requestAlarmAudioFocus()
+          ensureSoundPlaying(expectedTriggerId)
+        }
+      }
+    }
+  }
   private var vibrator: Vibrator? = null
   private var wakeLock: PowerManager.WakeLock? = null
   private var volumeLockJob: Job? = null
   private var foregroundEnforcerJob: Job? = null
+  private var reclaimFocusJob: Job? = null
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
   private var cachedLabel: String = "アラーム"
@@ -184,13 +348,22 @@ class AlarmService : Service() {
 
   override fun onCreate() {
     super.onCreate()
+    activeInstance = this
     createNotificationChannel()
     initVibrator()
     // Recover from a previous run that was killed before restoring the device audio state.
     restoreSystemAudioState()
   }
 
+  private fun performVerifiedDismissStop() {
+    RebootRecoveryManager.clearRingingAlarm(this)
+    AlarmScheduler.cancelBootRecoveryAlarm(this)
+    ActiveAlarmProgressStore.clear(this)
+    stopAlarm()
+  }
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    activeInstance = this
     if (intent == null) {
       // Never start ringing with fallback defaults if the OS restarts the service without extras.
       if (!isAlarmActive) {
@@ -203,7 +376,31 @@ class AlarmService : Service() {
 
     if (action == ACTION_STOP_ALARM) {
       val stopTriggerId = intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_ID, 0L)
-      if (!AlarmServiceStopGuard.shouldStop(stopTriggerId, currentTriggerId, isAlarmActive)) {
+      val stopAlarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L)
+      val stopV1SessionId = intent.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
+      val stopV1Step = intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
+      val stopV1Stage = try {
+        AntiOversleepStage.valueOf(
+          intent.getStringExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE)
+            ?: AntiOversleepStage.SECOND_SLEEP.name
+        )
+      } catch (_: IllegalArgumentException) {
+        AntiOversleepStage.SECOND_SLEEP
+      }
+      val stopV2SessionId = intent.getLongExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, 0L)
+      val stopV2RetriggerCount = intent.getIntExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT, 0)
+      if (
+        !AlarmServiceStopGuard.shouldStopForDismiss(
+          current = currentRingingState(),
+          stopTriggerId = stopTriggerId,
+          stopAlarmId = stopAlarmId,
+          stopAntiOversleepSessionId = stopV1SessionId,
+          stopAntiOversleepStage = stopV1Stage,
+          stopAntiOversleepStep = stopV1Step,
+          stopAntiOversleepV2SessionId = stopV2SessionId,
+          stopAntiOversleepV2RetriggerCount = stopV2RetriggerCount,
+        )
+      ) {
         Log.w(
           "AlarmService",
           "Ignoring stale ACTION_STOP_ALARM (stopTriggerId=$stopTriggerId, currentTriggerId=$currentTriggerId)"
@@ -211,21 +408,37 @@ class AlarmService : Service() {
         return START_NOT_STICKY
       }
       // Only clear the reboot-recovery ringing snapshot and unlock progress on explicit dismissal.
-      RebootRecoveryManager.clearRingingAlarm(this)
-      AlarmScheduler.cancelBootRecoveryAlarm(this)
-      ActiveAlarmProgressStore.clear(this)
-      stopAlarm()
+      performVerifiedDismissStop()
       return START_NOT_STICKY
     }
 
     if (action == ACTION_RECLAIM_FOCUS) {
-      if (isAlarmActive) {
+      if (isAlarmActive && !isActivityForeground && !isDismissStopPending()) {
         reclaimScreenFocus()
       }
       return START_NOT_STICKY
     }
 
     val incomingTriggerId = intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_ID, 0L)
+    if (
+      !isAlarmActive &&
+      incomingTriggerId > 0L &&
+      incomingTriggerId == recentlyDismissedTriggerId &&
+      (System.currentTimeMillis() - recentlyDismissedAtMillis) in 0L until DISMISSED_TRIGGER_GUARD_MS
+    ) {
+      // A delayed/duplicate ACTION_START_ALARM arrived for a trigger the user just dismissed;
+      // satisfy the startForegroundService() contract briefly and exit without ringing again.
+      val cleanupNotification = NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("アラームを終了しています")
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setOngoing(true)
+        .build()
+      startForegroundCompat(cleanupNotification)
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf()
+      return START_NOT_STICKY
+    }
     val triggerId = if (incomingTriggerId > 0L) incomingTriggerId else AlarmScheduler.nextTriggerId()
     val rawStage = try {
       AntiOversleepStage.valueOf(
@@ -303,28 +516,34 @@ class AlarmService : Service() {
     val baseResolvedPayload = rawPayload.reconcileWithActiveSession(
       AntiOversleepManager.getActiveSession(this)
     )
-    if (isAlarmActive && currentQrRequired && !baseResolvedPayload.qrRequired) {
-      if (baseResolvedPayload.antiOversleepSessionId <= 0L) {
-        // Keep the active QR alarm untouched; re-post foreground notification to satisfy
-        // startForegroundService() timing contract without overwriting cached state.
-        val existingNotification = buildAlarmNotificationSafe(
-          currentTriggerId,
-          currentAlarmId,
-          cachedLabel,
-          cachedDifficulty,
-          cachedRequiredCount,
-          cachedUseDeviceVolume,
-          cachedVolumePercent,
-          cachedQrRequired,
-          cachedAntiOversleepSessionId,
-          cachedAntiOversleepStep,
-          cachedAntiOversleepTotal,
-          cachedAntiOversleepIntervalMinutes,
-          cachedAntiOversleepStage
-        )
-        startForegroundCompat(existingNotification)
-        return START_NOT_STICKY
-      }
+    val startDecision = AlarmServiceStartDecider.resolve(
+      current = currentRingingState(),
+      incoming = baseResolvedPayload,
+      incomingTriggerId = incomingTriggerId,
+    )
+    if (startDecision == AlarmServiceStartDecision.KEEP_EXISTING) {
+      // Idempotent handling: keep currentTriggerId, audio playback, watchdogs, and ActiveAlarmActivity
+      // state completely untouched; re-post the foreground notification without fullScreenIntent to
+      // satisfy any startForegroundService() contract without triggering a spurious open animation.
+      val existingNotification = buildAlarmNotificationSafe(
+        triggerId = currentTriggerId,
+        alarmId = currentAlarmId,
+        label = cachedLabel,
+        difficulty = cachedDifficulty,
+        requiredCount = cachedRequiredCount,
+        useDeviceVolume = cachedUseDeviceVolume,
+        volumePercent = cachedVolumePercent,
+        qrRequired = cachedQrRequired,
+        antiOversleepSessionId = cachedAntiOversleepSessionId,
+        antiOversleepStep = cachedAntiOversleepStep,
+        antiOversleepTotal = cachedAntiOversleepTotal,
+        antiOversleepIntervalMinutes = cachedAntiOversleepIntervalMinutes,
+        antiOversleepStage = cachedAntiOversleepStage,
+        includeFullScreenIntent = !isActivityForeground,
+      )
+      startForegroundCompat(existingNotification)
+      ensureSoundPlaying(currentTriggerId)
+      return START_NOT_STICKY
     }
     val resolvedPayload = if (isAlarmActive && currentQrRequired && !baseResolvedPayload.qrRequired) {
       baseResolvedPayload.copy(qrRequired = true)
@@ -363,30 +582,52 @@ class AlarmService : Service() {
       )
     cachedIsTestAlarm = isTestAlarm
 
+    dismissStopPendingForTriggerId = 0L
+    lastStartRequestedAtMillis = 0L
+    lastStartRequestedTriggerId = 0L
+
     currentAlarmId = alarmId
     currentTriggerId = triggerId
     currentQrRequired = cachedQrRequired
     currentAntiOversleepSessionId = cachedAntiOversleepSessionId
     currentAntiOversleepStep = cachedAntiOversleepStep
     currentAntiOversleepStage = resolvedPayload.antiOversleepStage
+    currentAntiOversleepV2SessionId = cachedAntiOversleepV2SessionId
+    currentAntiOversleepV2RetriggerCount = cachedAntiOversleepV2RetriggerCount
+    currentIsTestAlarm = isTestAlarm
     isAlarmActive = true
+
+    val expectedProgressKey = ActiveAlarmProgressKey.buildFromComponents(
+      alarmId = alarmId,
+      triggerId = triggerId,
+      qrRequired = cachedQrRequired,
+      requiredCount = cachedRequiredCount,
+      baseDifficulty = cachedDifficulty,
+      antiOversleepSessionId = cachedAntiOversleepSessionId,
+      antiOversleepStage = resolvedPayload.antiOversleepStage,
+      antiOversleepStep = cachedAntiOversleepStep,
+      antiOversleepV2SessionId = cachedAntiOversleepV2SessionId,
+      antiOversleepV2RetriggerCount = cachedAntiOversleepV2RetriggerCount,
+    )
+    ActiveAlarmProgressStore.clearIfDifferentKey(this, expectedProgressKey)
 
     // 1. Satisfy startForegroundService() contract IMMEDIATELY before any blocking disk or
     //    Settings.Secure IPC calls so Android 12-16 never kills the service with a timeout.
     val notification = buildAlarmNotificationSafe(
-      triggerId,
-      alarmId,
-      cachedLabel,
-      cachedDifficulty,
-      cachedRequiredCount,
-      cachedUseDeviceVolume,
-      cachedVolumePercent,
-      cachedQrRequired,
-      cachedAntiOversleepSessionId,
-      cachedAntiOversleepStep,
-      cachedAntiOversleepTotal,
-      cachedAntiOversleepIntervalMinutes,
-      cachedAntiOversleepStage
+      triggerId = triggerId,
+      alarmId = alarmId,
+      label = cachedLabel,
+      difficulty = cachedDifficulty,
+      requiredCount = cachedRequiredCount,
+      useDeviceVolume = cachedUseDeviceVolume,
+      volumePercent = cachedVolumePercent,
+      qrRequired = cachedQrRequired,
+      antiOversleepSessionId = cachedAntiOversleepSessionId,
+      antiOversleepStep = cachedAntiOversleepStep,
+      antiOversleepTotal = cachedAntiOversleepTotal,
+      antiOversleepIntervalMinutes = cachedAntiOversleepIntervalMinutes,
+      antiOversleepStage = cachedAntiOversleepStage,
+      includeFullScreenIntent = !isActivityForeground,
     )
     startForegroundCompat(notification)
 
@@ -426,8 +667,9 @@ class AlarmService : Service() {
     // Hold a partial wake lock while ringing so CPU sleep never stalls audio or watchdogs.
     acquireWakeLock()
 
-    // 2. Play Sound
-    startSoundPlayback()
+    // 2. Request exclusive alarm audio focus & start sound without cutting already-playing audio.
+    requestAlarmAudioFocus()
+    startSoundPlayback(restartIfPlaying = false)
 
     // 3. Start or stop Vibration according to this alarm's setting
     if (shouldVibrate) {
@@ -483,6 +725,7 @@ class AlarmService : Service() {
     antiOversleepTotal: Int,
     antiOversleepIntervalMinutes: Int,
     antiOversleepStage: String,
+    includeFullScreenIntent: Boolean = true,
   ): Notification {
     return try {
       buildAlarmNotification(
@@ -499,6 +742,7 @@ class AlarmService : Service() {
         antiOversleepTotal,
         antiOversleepIntervalMinutes,
         antiOversleepStage,
+        includeFullScreenIntent,
       )
     } catch (e: Throwable) {
       Log.w("AlarmService", "Primary alarm notification failed, using minimal fallback", e)
@@ -517,9 +761,15 @@ class AlarmService : Service() {
 
   private fun reclaimScreenFocus() {
     val expectedTriggerId = currentTriggerId
-    serviceScope.launch {
+    reclaimFocusJob?.cancel()
+    reclaimFocusJob = serviceScope.launch {
       delay(120) // Brief delay to let the interrupting launch settle before grabbing back
-      if (isAlarmActive && currentTriggerId == expectedTriggerId) {
+      if (
+        isAlarmActive &&
+        !isActivityForeground &&
+        !isDismissStopPending() &&
+        currentTriggerId == expectedTriggerId
+      ) {
         launchActiveAlarmActivity(isFocusReclaim = true)
       }
     }
@@ -527,11 +777,12 @@ class AlarmService : Service() {
 
   private fun startForegroundEnforcer() {
     foregroundEnforcerJob?.cancel()
+    val expectedTriggerId = currentTriggerId
     foregroundEnforcerJob = serviceScope.launch {
-      while (isActive && isAlarmActive) {
+      while (isActive && isAlarmActive && !isDismissStopPending() && currentTriggerId == expectedTriggerId) {
         delay(500)
-        // If the activity lost focus (e.g. camera launched via double-press power button)
-        if (!isActivityForeground && isAlarmActive) {
+        // If the activity lost foreground (e.g. camera launched via double-press power button)
+        if (!isActivityForeground && isAlarmActive && !isDismissStopPending() && currentTriggerId == expectedTriggerId) {
           launchActiveAlarmActivity(isFocusReclaim = true)
         }
       }
@@ -539,11 +790,13 @@ class AlarmService : Service() {
   }
 
   private fun launchActiveAlarmActivity(isFocusReclaim: Boolean) {
+    if (!isAlarmActive || isDismissStopPending()) return
     try {
       val intent = Intent(this@AlarmService, ActiveAlarmActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_NO_ANIMATION
         putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, currentTriggerId)
         putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, isFocusReclaim)
         putExtra(AlarmScheduler.EXTRA_ALARM_ID, currentAlarmId)
@@ -611,12 +864,14 @@ class AlarmService : Service() {
     antiOversleepStep: Int,
     antiOversleepTotal: Int,
     antiOversleepIntervalMinutes: Int,
-    antiOversleepStage: String
+    antiOversleepStage: String,
+    includeFullScreenIntent: Boolean = true,
   ): Notification {
     val fullScreenIntent = Intent(this, ActiveAlarmActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
               Intent.FLAG_ACTIVITY_NO_USER_ACTION or
-              Intent.FLAG_ACTIVITY_SINGLE_TOP
+              Intent.FLAG_ACTIVITY_SINGLE_TOP or
+              Intent.FLAG_ACTIVITY_NO_ANIMATION
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
       putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
@@ -698,16 +953,91 @@ class AlarmService : Service() {
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setOngoing(true)
       .setAutoCancel(false)
-      .setFullScreenIntent(pendingIntent, true)
       .setContentIntent(pendingIntent)
+
+    if (includeFullScreenIntent) {
+      builder.setFullScreenIntent(pendingIntent, true)
+    }
 
     return LiveUpdatesHelper.applyPromotedOngoing(
       builder = builder,
       shortCriticalText = chipText,
+      onlyAlertOnce = !includeFullScreenIntent,
     ).build()
   }
 
-  private fun startSoundPlayback() {
+  private fun isMediaPlayerPlaying(): Boolean {
+    return try {
+      mediaPlayer?.isPlaying == true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun ensureSoundPlaying(expectedTriggerId: Long) {
+    if (!isAlarmActive || isDismissStopPending() || currentTriggerId != expectedTriggerId) return
+    val existing = mediaPlayer
+    if (existing != null) {
+      try {
+        if (existing.isPlaying) return
+        existing.start()
+        if (existing.isPlaying) return
+      } catch (_: Exception) {
+      }
+    }
+    startSoundPlayback(restartIfPlaying = true)
+  }
+
+  private fun requestAlarmAudioFocus() {
+    val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val request = (audioFocusRequest as? AudioFocusRequest) ?: AudioFocusRequest.Builder(
+          AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+        )
+          .setAudioAttributes(
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_ALARM)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+              .build()
+          )
+          .setAcceptsDelayedFocusGain(false)
+          .setWillPauseWhenDucked(false)
+          .setOnAudioFocusChangeListener(audioFocusChangeListener)
+          .build()
+          .also { audioFocusRequest = it }
+        audioManager.requestAudioFocus(request)
+      } else {
+        @Suppress("DEPRECATION")
+        audioManager.requestAudioFocus(
+          audioFocusChangeListener,
+          AudioManager.STREAM_ALARM,
+          AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
+        )
+      }
+    } catch (e: Exception) {
+      Log.w("AlarmService", "Could not request alarm audio focus", e)
+    }
+  }
+
+  private fun abandonAlarmAudioFocus() {
+    val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        (audioFocusRequest as? AudioFocusRequest)?.let { request ->
+          audioManager.abandonAudioFocusRequest(request)
+        }
+        audioFocusRequest = null
+      } else {
+        @Suppress("DEPRECATION")
+        audioManager.abandonAudioFocus(audioFocusChangeListener)
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun startSoundPlayback(restartIfPlaying: Boolean = true) {
+    if (!restartIfPlaying && isMediaPlayerPlaying()) return
     val expectedTriggerId = currentTriggerId
     val candidateUris = listOfNotNull(
       RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
@@ -724,6 +1054,7 @@ class AlarmService : Service() {
     for (alarmUri in candidateUris) {
       val player = MediaPlayer()
       try {
+        player.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
         player.setDataSource(this@AlarmService, alarmUri)
         player.setAudioAttributes(
           AudioAttributes.Builder()
@@ -742,7 +1073,7 @@ class AlarmService : Service() {
         }
         player.setOnCompletionListener { mp ->
           // Some OEM ringtone codecs ignore isLooping; manually restart if still ringing.
-          if (isAlarmActive && currentTriggerId == expectedTriggerId && mediaPlayer === mp) {
+          if (isAlarmActive && !isDismissStopPending() && currentTriggerId == expectedTriggerId && mediaPlayer === mp) {
             try {
               mp.seekTo(0)
               mp.start()
@@ -769,9 +1100,9 @@ class AlarmService : Service() {
 
   private fun scheduleSoundRestart(expectedTriggerId: Long) {
     serviceScope.launch(Dispatchers.Main) {
-      delay(400L)
-      if (isAlarmActive && currentTriggerId == expectedTriggerId && mediaPlayer == null) {
-        startSoundPlayback()
+      delay(250L)
+      if (isAlarmActive && !isDismissStopPending() && currentTriggerId == expectedTriggerId && !isMediaPlayerPlaying()) {
+        startSoundPlayback(restartIfPlaying = true)
       }
     }
   }
@@ -896,26 +1227,17 @@ class AlarmService : Service() {
           }
 
           // Audio playback watchdog: if MediaPlayer unexpectedly paused or died (e.g. audio
-          // route change or OEM interruption) while the alarm is active, restart sound playback.
-          val playing = try {
-            mediaPlayer?.isPlaying == true
-          } catch (_: Exception) {
-            false
-          }
+          // route change, camera HAL interference, or OEM interruption) while the alarm is active,
+          // recover playback quickly without tearing down a healthy player.
+          val playing = isMediaPlayerPlaying()
           if (!playing) {
             silentTicks += 1
-            if (silentTicks >= 4) {
+            if (silentTicks >= 2) {
               silentTicks = 0
               launch(Dispatchers.Main) {
-                if (isAlarmActive && currentTriggerId == expectedTriggerId) {
-                  val stillSilent = try {
-                    mediaPlayer?.isPlaying != true
-                  } catch (_: Exception) {
-                    true
-                  }
-                  if (stillSilent) {
-                    startSoundPlayback()
-                  }
+                if (isAlarmActive && !isDismissStopPending() && currentTriggerId == expectedTriggerId) {
+                  requestAlarmAudioFocus()
+                  ensureSoundPlaying(expectedTriggerId)
                 }
               }
             }
@@ -965,7 +1287,13 @@ class AlarmService : Service() {
     currentAntiOversleepSessionId = 0L
     currentAntiOversleepStep = -1
     currentAntiOversleepStage = AntiOversleepStage.SECOND_SLEEP
+    currentAntiOversleepV2SessionId = 0L
+    currentAntiOversleepV2RetriggerCount = 0
+    currentIsTestAlarm = false
     isActivityForeground = false
+    dismissStopPendingForTriggerId = 0L
+    lastStartRequestedAtMillis = 0L
+    lastStartRequestedTriggerId = 0L
 
     // Remove the accessibility fallback again so payment apps stop warning while idle,
     // except while an anti-oversleep lock session still needs Settings/Uninstall blocking.
@@ -980,10 +1308,14 @@ class AlarmService : Service() {
     foregroundEnforcerJob?.cancel()
     foregroundEnforcerJob = null
 
+    reclaimFocusJob?.cancel()
+    reclaimFocusJob = null
+
     // Put the device's own alarm volume / ringer mode back after the forced override.
     restoreSystemAudioState()
 
     releaseMediaPlayer()
+    abandonAlarmAudioFocus()
 
     try {
       vibrator?.cancel()
@@ -1016,9 +1348,13 @@ class AlarmService : Service() {
   }
 
   override fun onDestroy() {
+    if (activeInstance === this) {
+      activeInstance = null
+    }
     if (isAlarmActive || mediaPlayer != null || systemAudioStateSaved) {
       stopAlarm(shouldStopSelf = false)
     }
+    abandonAlarmAudioFocus()
     releaseWakeLock()
     serviceScope.cancel()
     super.onDestroy()

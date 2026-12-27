@@ -269,6 +269,7 @@ class WakeCheckActivity : ComponentActivity() {
 
   private fun launchTestReAlarm(params: WakeCheckParams) {
     val triggerId = AlarmScheduler.nextTriggerId()
+    AlarmService.markStartRequested(triggerId)
     val serviceIntent = Intent(this, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)

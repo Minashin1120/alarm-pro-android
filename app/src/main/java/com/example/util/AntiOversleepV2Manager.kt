@@ -383,11 +383,11 @@ object AntiOversleepV2Manager {
 
           AntiOversleepV2Phase.RETRIGGER_RINGING -> {
             // Self-heal if AlarmService died or failed to start while in RETRIGGER_RINGING.
-            if (!AlarmService.isAlarmActive &&
+            if (!AlarmService.isStartingOrActive(nowMillis) &&
               nowMillis - lastRetriggerResumeAtMillis >= RETRIGGER_RESUME_COOLDOWN_MS
             ) {
               lastRetriggerResumeAtMillis = nowMillis
-              launchRetriggerAlarm(appContext, current)
+              launchRetriggerAlarm(appContext, current, bringToFrontIfAlreadyForeground = false)
             }
           }
         }
@@ -484,8 +484,8 @@ object AntiOversleepV2Manager {
       }
 
       AntiOversleepV2Phase.RETRIGGER_RINGING -> {
-        if (!AlarmService.isAlarmActive) {
-          launchRetriggerAlarm(appContext, current)
+        if (!AlarmService.isStartingOrActive()) {
+          launchRetriggerAlarm(appContext, current, bringToFrontIfAlreadyForeground = false)
         }
       }
 
@@ -542,7 +542,7 @@ object AntiOversleepV2Manager {
     val appContext = context.applicationContext
     val session = getActiveSession(appContext) ?: return
     if (session.isRinging) {
-      launchRetriggerAlarm(appContext, session)
+      launchRetriggerAlarm(appContext, session, bringToFrontIfAlreadyForeground = true)
     }
   }
 
@@ -970,6 +970,7 @@ object AntiOversleepV2Manager {
     val appContext = context.applicationContext
     val triggerId = AlarmScheduler.nextTriggerId()
     val alarmLabel = "${session.label} (${session.mode.alarmLabelSuffix})"
+    AlarmService.markStartRequested(triggerId)
     val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
@@ -1128,49 +1129,69 @@ object AntiOversleepV2Manager {
     }
   }
 
-  fun launchRetriggerAlarm(context: Context, session: AntiOversleepV2Session) {
+  fun launchRetriggerAlarm(
+    context: Context,
+    session: AntiOversleepV2Session,
+    bringToFrontIfAlreadyForeground: Boolean = true,
+  ) {
     val appContext = context.applicationContext
-    val triggerId = AlarmScheduler.nextTriggerId()
+    val serviceMatchesSession = AlarmService.isAlarmActive &&
+      AlarmService.currentAntiOversleepV2SessionId == session.sessionId &&
+      AlarmService.currentAntiOversleepV2RetriggerCount == session.retriggerCount &&
+      AlarmService.currentQrRequired == session.qrRequired
+    val triggerId = if (serviceMatchesSession && AlarmService.currentTriggerId > 0L) {
+      AlarmService.currentTriggerId
+    } else {
+      AlarmScheduler.nextTriggerId()
+    }
 
-    val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
-      action = AlarmService.ACTION_START_ALARM
-      putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
-      putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)
-      putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, session.label)
-      putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)
-      putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
-      putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
-      putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
-      putExtra(AlarmScheduler.EXTRA_VIBRATE, session.vibrate)
-      putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
-      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, true)
-      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, session.sessionId)
-      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, session.inactivityMinutes)
-      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, session.confirmSeconds)
-      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, session.monitorMinutes)
-      putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT, session.retriggerCount)
-      putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, session.mode.name)
-    }
-    var serviceStarted = false
-    try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        appContext.startForegroundService(serviceIntent)
-      } else {
-        appContext.startService(serviceIntent)
+    if (!serviceMatchesSession) {
+      AlarmService.markStartRequested(triggerId)
+      val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
+        action = AlarmService.ACTION_START_ALARM
+        putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
+        putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)
+        putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, session.label)
+        putExtra(AlarmScheduler.EXTRA_DIFFICULTY, session.difficulty)
+        putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
+        putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
+        putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
+        putExtra(AlarmScheduler.EXTRA_VIBRATE, session.vibrate)
+        putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, true)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, session.sessionId)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, session.inactivityMinutes)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, session.confirmSeconds)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, session.monitorMinutes)
+        putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT, session.retriggerCount)
+        putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, session.mode.name)
       }
-      serviceStarted = true
-    } catch (e: Exception) {
-      Log.w(TAG, "Failed to start AlarmService for v2 re-trigger", e)
+      var serviceStarted = false
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          appContext.startForegroundService(serviceIntent)
+        } else {
+          appContext.startService(serviceIntent)
+        }
+        serviceStarted = true
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to start AlarmService for v2 re-trigger", e)
+      }
+      if (!serviceStarted) {
+        // Fallback: schedule a 1s AlarmClock broadcast so AntiOversleepV2Receiver gets an OS FGS exemption.
+        scheduleConfirmTimeoutAlarm(appContext, System.currentTimeMillis() + 1_000L)
+      }
     }
-    if (!serviceStarted) {
-      // Fallback: schedule a 1s AlarmClock broadcast so AntiOversleepV2Receiver gets an OS FGS exemption.
-      scheduleConfirmTimeoutAlarm(appContext, System.currentTimeMillis() + 1_000L)
+
+    if (serviceMatchesSession && AlarmService.isActivityForeground && !bringToFrontIfAlreadyForeground) {
+      return
     }
 
     val activityIntent = Intent(appContext, ActiveAlarmActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
         Intent.FLAG_ACTIVITY_CLEAR_TOP or
-        Intent.FLAG_ACTIVITY_SINGLE_TOP
+        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+        if (serviceMatchesSession) Intent.FLAG_ACTIVITY_NO_ANIMATION else 0
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
       putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)

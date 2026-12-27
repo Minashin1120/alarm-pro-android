@@ -27,16 +27,40 @@ data class ActiveAlarmProgress(
  * - Regular/test alarms key on `triggerId` when present, falling back to stable alarm config.
  */
 object ActiveAlarmProgressKey {
-  fun build(params: ActiveAlarmParams): String {
+  fun build(params: ActiveAlarmParams): String = buildFromComponents(
+    alarmId = params.alarmId,
+    triggerId = params.triggerId,
+    qrRequired = params.qrRequired,
+    requiredCount = params.requiredCount,
+    baseDifficulty = params.baseDifficulty,
+    antiOversleepSessionId = params.antiOversleepSessionId,
+    antiOversleepStage = params.antiOversleepStage,
+    antiOversleepStep = params.antiOversleepStep,
+    antiOversleepV2SessionId = params.antiOversleepV2SessionId,
+    antiOversleepV2RetriggerCount = params.antiOversleepV2RetriggerCount,
+  )
+
+  fun buildFromComponents(
+    alarmId: Long,
+    triggerId: Long,
+    qrRequired: Boolean,
+    requiredCount: Int,
+    baseDifficulty: String,
+    antiOversleepSessionId: Long = 0L,
+    antiOversleepStage: com.example.util.AntiOversleepStage = com.example.util.AntiOversleepStage.SECOND_SLEEP,
+    antiOversleepStep: Int = -1,
+    antiOversleepV2SessionId: Long = 0L,
+    antiOversleepV2RetriggerCount: Int = 0,
+  ): String {
     return when {
-      params.antiOversleepSessionId > 0L ->
-        "v1:${params.antiOversleepSessionId}:${params.antiOversleepStage.name}:${params.antiOversleepStep}"
-      params.antiOversleepV2SessionId > 0L ->
-        "v2:${params.antiOversleepV2SessionId}:${params.antiOversleepV2RetriggerCount}"
-      params.triggerId > 0L ->
-        "trigger:${params.triggerId}"
+      antiOversleepSessionId > 0L ->
+        "v1:$antiOversleepSessionId:${antiOversleepStage.name}:$antiOversleepStep"
+      antiOversleepV2SessionId > 0L ->
+        "v2:$antiOversleepV2SessionId:$antiOversleepV2RetriggerCount"
+      triggerId > 0L ->
+        "trigger:$triggerId"
       else ->
-        "alarm:${params.alarmId}:${params.qrRequired}:${params.requiredCount}:${params.baseDifficulty}"
+        "alarm:$alarmId:$qrRequired:$requiredCount:$baseDifficulty"
     }
   }
 }
@@ -137,6 +161,14 @@ object ActiveAlarmProgressStore {
     if (oldKey.isBlank() || newKey.isBlank() || oldKey == newKey) return
     val existing = load(context, oldKey, nowMillis) ?: return
     save(context, existing.copy(progressKey = newKey, updatedAtMillis = nowMillis))
+  }
+
+  @Synchronized
+  fun clearIfDifferentKey(context: Context, expectedKey: String) {
+    val current = cached ?: readFromPrefs(context.applicationContext)
+    if (current != null && current.progressKey != expectedKey) {
+      clear(context)
+    }
   }
 
   @Synchronized

@@ -12,6 +12,7 @@ import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
+import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +54,7 @@ class AlarmReceiver : BroadcastReceiver() {
         }
 
         val activeSession = AntiOversleepManager.getActiveSession(appContext)
+        val activeV2Session = AntiOversleepV2Manager.getActiveSession(appContext)
         val pendingBootRecovery = if (isBootRecovery) {
           RebootRecoveryManager.getPendingRingingAlarm(appContext)
         } else {
@@ -63,6 +65,11 @@ class AlarmReceiver : BroadcastReceiver() {
         } else {
           false
         }
+        val isSameFollowupCurrentlyRinging = isExistingSessionTrigger &&
+          AlarmService.isAlarmActive &&
+          AlarmService.currentAntiOversleepSessionId == intentPayload.antiOversleepSessionId &&
+          AlarmService.currentAntiOversleepStage == intentPayload.antiOversleepStage &&
+          AlarmService.currentAntiOversleepStep == intentPayload.antiOversleepStep
 
         when (
           val decision = AlarmTriggerResolver.resolve(
@@ -76,6 +83,10 @@ class AlarmReceiver : BroadcastReceiver() {
             pendingBootRecovery = pendingBootRecovery,
             resumeAfterRebootEnabled = resumeAfterRebootEnabled,
             isQrAlarmCurrentlyRinging = AlarmService.isAlarmActive && AlarmService.currentQrRequired,
+            isSameFollowupCurrentlyRinging = isSameFollowupCurrentlyRinging,
+            activeV2Session = activeV2Session,
+            isAnyAlarmCurrentlyRinging = AlarmService.isAlarmActive,
+            currentlyRingingAlarmId = AlarmService.currentAlarmId,
           )
         ) {
           is AlarmTriggerDecision.IgnoreAndCancelAlarm -> {
@@ -93,8 +104,12 @@ class AlarmReceiver : BroadcastReceiver() {
 
           is AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging -> {
             executePostFireDbAction(appContext, db, decision.postFireAction)
-            if (!AlarmService.isAlarmActive) {
-              AntiOversleepManager.resumeRingingAlarm(appContext)
+            if (!AlarmService.isStartingOrActive()) {
+              if (activeSession?.isRinging == true) {
+                AntiOversleepManager.resumeRingingAlarm(appContext)
+              } else if (activeV2Session?.isRinging == true) {
+                AntiOversleepV2Manager.resumeRingingAlarm(appContext)
+              }
             }
           }
 
@@ -249,23 +264,32 @@ class AlarmReceiver : BroadcastReceiver() {
     }
 
     // Re-check for a concurrent anti-oversleep or QR-required alarm that started ringing while
-    // this broadcast was reading Room DB, so a secondary non-QR alarm can never overwrite it.
+    // this broadcast was reading Room DB, so a secondary alarm can never overwrite it.
     if (activeSessionId <= 0L) {
       val concurrentSession = AntiOversleepManager.getActiveSession(context)
       if (concurrentSession?.isRinging == true) {
         executePostFireDbAction(context, db, decision.postFireAction)
-        if (!AlarmService.isAlarmActive) {
+        if (!AlarmService.isStartingOrActive()) {
           AntiOversleepManager.resumeRingingAlarm(context)
         }
         return
       }
-      if (!payload.qrRequired && AlarmService.isAlarmActive && AlarmService.currentQrRequired) {
+      val concurrentV2 = AntiOversleepV2Manager.getActiveSession(context)
+      if (concurrentV2?.isRinging == true) {
+        executePostFireDbAction(context, db, decision.postFireAction)
+        if (!AlarmService.isStartingOrActive()) {
+          AntiOversleepV2Manager.resumeRingingAlarm(context)
+        }
+        return
+      }
+      if (AlarmService.isAlarmActive && AlarmService.currentQrRequired) {
         executePostFireDbAction(context, db, decision.postFireAction)
         return
       }
     }
 
     val triggerId = AlarmScheduler.nextTriggerId()
+    AlarmService.markStartRequested(triggerId)
 
     // 1. Start AlarmService (Foreground Service)
     val serviceIntent = Intent(context, AlarmService::class.java).apply {

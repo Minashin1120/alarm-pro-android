@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -84,6 +85,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -111,6 +113,7 @@ import com.example.alarm.AlarmScheduler
 import com.example.alarm.AlarmService
 import com.example.alarm.AlarmTriggerResolver
 import com.example.alarm.LockTaskController
+import com.example.alarm.MathAnswerTapGuard
 import com.example.math.MathProblem
 import com.example.math.MathProblemGenerator
 import com.example.ui.components.QrScannerView
@@ -156,6 +159,7 @@ class ActiveAlarmActivity : ComponentActivity() {
   private var statusBarBlockerView: View? = null
   private var focusWatchdogJob: Job? = null
   private var hasDismissed: Boolean = false
+  private var isActivityResumed: Boolean = false
   private var isRequestingCameraPermission: Boolean = false
   private var lastServiceEnsureAtMillis: Long = 0L
   private var alarmParams by mutableStateOf<ActiveAlarmParams?>(null)
@@ -240,6 +244,7 @@ class ActiveAlarmActivity : ComponentActivity() {
             onCameraPermissionRequestChanged = { requesting ->
               isRequestingCameraPermission = requesting
             },
+            isDismissed = { hasDismissed },
             onDismissAlarm = { isMathCompleted, isQrVerified ->
               dismissAlarmAndExit(
                 isMathCompleted = isMathCompleted,
@@ -256,9 +261,10 @@ class ActiveAlarmActivity : ComponentActivity() {
     super.onNewIntent(intent)
     val incoming = extractParams(intent)
     val isFocusReclaim = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
+    val current = alarmParams
     if (
       ActiveAlarmIntentDecider.shouldApplyIncoming(
-        current = alarmParams,
+        current = current,
         hasDismissed = hasDismissed,
         incoming = incoming,
         isFocusReclaim = isFocusReclaim,
@@ -267,6 +273,23 @@ class ActiveAlarmActivity : ComponentActivity() {
       setIntent(intent)
       hasDismissed = false
       applyIntentParams(incoming)
+    } else if (
+      current != null &&
+      ActiveAlarmIntentDecider.shouldSyncTriggerIdOnly(
+        current = current,
+        hasDismissed = hasDismissed,
+        incoming = incoming,
+        isFocusReclaim = isFocusReclaim,
+        activeServiceTriggerId = AlarmService.currentTriggerId,
+      )
+    ) {
+      // Keep launchNonce and all math/QR progress intact while aligning triggerId with AlarmService.
+      val oldKey = ActiveAlarmProgressKey.build(current)
+      val updated = current.copy(triggerId = incoming.triggerId)
+      val newKey = ActiveAlarmProgressKey.build(updated)
+      ActiveAlarmProgressStore.migrateKeyIfPresent(this, oldKey, newKey)
+      setIntent(intent)
+      applyIntentParams(updated)
     }
   }
 
@@ -340,7 +363,9 @@ class ActiveAlarmActivity : ComponentActivity() {
       ),
       launchNonce = nextLaunchNonce(),
     )
-    return rawParams.reconcileWithActiveSession(AntiOversleepManager.getActiveSession(this))
+    return rawParams
+      .reconcileWithActiveSession(AntiOversleepManager.getActiveSession(this))
+      .reconcileWithActiveV2Session(AntiOversleepV2Manager.getActiveSession(this))
   }
 
   private fun applyIntentParams(params: ActiveAlarmParams) {
@@ -350,22 +375,45 @@ class ActiveAlarmActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    isActivityResumed = true
     isRequestingCameraPermission = false
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     if (!hasDismissed) {
       val current = alarmParams
-      val reconciled = current?.reconcileWithActiveSession(
-        AntiOversleepManager.getActiveSession(this)
-      )
-      if (current != null && reconciled != null && !current.hasSameAlarmConfig(reconciled)) {
-        val oldKey = ActiveAlarmProgressKey.build(current)
-        val newKey = ActiveAlarmProgressKey.build(reconciled)
-        ActiveAlarmProgressStore.migrateKeyIfPresent(this, oldKey, newKey)
-        // Preserve launchNonce when reconciling in-place so completed math / QR stage is never wiped.
-        applyIntentParams(reconciled.copy(launchNonce = current.launchNonce))
+      val reconciled = current
+        ?.reconcileWithActiveSession(AntiOversleepManager.getActiveSession(this))
+        ?.reconcileWithActiveV2Session(AntiOversleepV2Manager.getActiveSession(this))
+      if (current != null && reconciled != null) {
+        val synced = if (
+          AlarmService.isAlarmActive &&
+          AlarmService.currentTriggerId > 0L &&
+          reconciled.triggerId != AlarmService.currentTriggerId &&
+          ActiveAlarmIntentDecider.isSameRingingAlarmInstance(
+            reconciled,
+            reconciled.copy(
+              alarmId = AlarmService.currentAlarmId,
+              antiOversleepSessionId = AlarmService.currentAntiOversleepSessionId,
+              antiOversleepStage = AlarmService.currentAntiOversleepStage,
+              antiOversleepStep = AlarmService.currentAntiOversleepStep,
+              antiOversleepV2SessionId = AlarmService.currentAntiOversleepV2SessionId,
+              antiOversleepV2RetriggerCount = AlarmService.currentAntiOversleepV2RetriggerCount,
+            ),
+          )
+        ) {
+          reconciled.copy(triggerId = AlarmService.currentTriggerId)
+        } else {
+          reconciled
+        }
+        if (!current.hasSameAlarmConfig(synced) || current.triggerId != synced.triggerId) {
+          val oldKey = ActiveAlarmProgressKey.build(current)
+          val newKey = ActiveAlarmProgressKey.build(synced)
+          ActiveAlarmProgressStore.migrateKeyIfPresent(this, oldKey, newKey)
+          // Preserve launchNonce when reconciling in-place so completed math / QR stage is never wiped.
+          applyIntentParams(synced.copy(launchNonce = current.launchNonce))
+        }
       }
-      // Since ActiveAlarmActivity is in the foreground, it is always eligible to start or recover
-      // AlarmService if background FGS startup failed or the service was killed mid-alarm.
+      // Recover AlarmService only if it is neither active nor already starting up; avoids sending
+      // a duplicate ACTION_START_ALARM right after AlarmReceiver starts the service asynchronously.
       ensureAlarmServiceRunningIfNeeded()
     }
     // Device Owner: enter fully-locked kiosk mode (blocks power menu, shade and keyguard).
@@ -379,11 +427,11 @@ class ActiveAlarmActivity : ComponentActivity() {
     focusWatchdogJob?.cancel()
     focusWatchdogJob = lifecycleScope.launch {
       while (isActive) {
-        kotlinx.coroutines.delay(200)
+        kotlinx.coroutines.delay(250)
         if (!hasWindowFocus()) {
           collapseStatusBar()
         }
-        if (!hasDismissed && !AlarmService.isAlarmActive) {
+        if (!hasDismissed && !AlarmService.isStartingOrActive()) {
           ensureAlarmServiceRunningIfNeeded()
         }
       }
@@ -391,13 +439,21 @@ class ActiveAlarmActivity : ComponentActivity() {
   }
 
   private fun ensureAlarmServiceRunningIfNeeded() {
-    if (hasDismissed || AlarmService.isAlarmActive) return
+    if (hasDismissed || AlarmService.isStartingOrActive()) return
     val params = alarmParams ?: return
     val now = System.currentTimeMillis()
     if (now - lastServiceEnsureAtMillis < 2_500L) return
     lastServiceEnsureAtMillis = now
 
     val triggerId = if (params.triggerId > 0L) params.triggerId else AlarmScheduler.nextTriggerId()
+    if (params.triggerId <= 0L) {
+      val oldKey = ActiveAlarmProgressKey.build(params)
+      val updated = params.copy(triggerId = triggerId)
+      val newKey = ActiveAlarmProgressKey.build(updated)
+      ActiveAlarmProgressStore.migrateKeyIfPresent(this, oldKey, newKey)
+      applyIntentParams(updated)
+    }
+    AlarmService.markStartRequested(triggerId, now)
     val serviceIntent = Intent(this, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
@@ -437,6 +493,7 @@ class ActiveAlarmActivity : ComponentActivity() {
   }
 
   override fun onPause() {
+    isActivityResumed = false
     super.onPause()
     focusWatchdogJob?.cancel()
     if (!hasDismissed && !isRequestingCameraPermission) {
@@ -597,14 +654,19 @@ class ActiveAlarmActivity : ComponentActivity() {
       }
       applyImmersiveSystemBars()
     } else if (!hasDismissed && !isRequestingCameraPermission) {
-      // Immediately collapse status bar / quick settings multiple times during pull down
+      // Immediately collapse status bar / quick settings multiple times during pull down.
       collapseStatusBar()
       window.decorView.postDelayed({ collapseStatusBar() }, 50)
       window.decorView.postDelayed({ collapseStatusBar() }, 150)
       window.decorView.postDelayed({ collapseStatusBar() }, 300)
       applyImmersiveSystemBars()
-      // If camera or another app stole focus, notify service to reclaim screen immediately
-      AlarmService.notifyActivityPaused(this)
+      // Only request an Activity relaunch when this Activity has actually been paused/covered by
+      // another app. Transient window-focus blips while still RESUMED (e.g. system bars, camera
+      // indicator pill, toast, or PreviewView surface changes) must NOT relaunch ActiveAlarmActivity
+      // with an open animation.
+      if (!isActivityResumed) {
+        AlarmService.notifyActivityPaused(this)
+      }
     }
   }
 
@@ -664,8 +726,11 @@ class ActiveAlarmActivity : ComponentActivity() {
     if (hasDismissed) return
 
     val activeSession = AntiOversleepManager.getActiveSession(this)
+    val activeV2Session = AntiOversleepV2Manager.getActiveSession(this)
     val currentParams = alarmParams
-    val reconciledParams = currentParams?.reconcileWithActiveSession(activeSession)
+    val reconciledParams = currentParams
+      ?.reconcileWithActiveSession(activeSession)
+      ?.reconcileWithActiveV2Session(activeV2Session)
     val hasIssuedQrToken = QrUnlockManager.getToken(this) != null
     val isServiceQrRequired = AlarmService.isAlarmActive && AlarmService.currentQrRequired
     if (
@@ -688,7 +753,11 @@ class ActiveAlarmActivity : ComponentActivity() {
         upgradedParams != null &&
         !currentParams.hasSameAlarmConfig(upgradedParams)
       ) {
-        applyIntentParams(upgradedParams.copy(launchNonce = nextLaunchNonce()))
+        val oldKey = ActiveAlarmProgressKey.build(currentParams)
+        val newKey = ActiveAlarmProgressKey.build(upgradedParams)
+        ActiveAlarmProgressStore.migrateKeyIfPresent(this, oldKey, newKey)
+        // Preserve launchNonce so completed math progress stays intact while entering QR stage.
+        applyIntentParams(upgradedParams.copy(launchNonce = currentParams.launchNonce))
       }
       return
     }
@@ -730,18 +799,45 @@ class ActiveAlarmActivity : ComponentActivity() {
 
     LockTaskController.exit(this)
 
-    val stopIntent = Intent(this, AlarmService::class.java).apply {
-      action = AlarmService.ACTION_STOP_ALARM
-      val activeTriggerId = params?.triggerId ?: 0L
-      if (activeTriggerId > 0L) {
-        putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, activeTriggerId)
+    val activeTriggerId = params?.triggerId ?: 0L
+    // Synchronously mark and execute dismissal stop BEFORE finishAndRemoveTask() so no in-flight
+    // focus-reclaim or foreground watchdog can relaunch ActiveAlarmActivity and force math again.
+    AlarmService.requestDismissStopSync(
+      context = this,
+      stopTriggerId = activeTriggerId,
+      stopAlarmId = params?.alarmId ?: -1L,
+      stopAntiOversleepSessionId = params?.antiOversleepSessionId ?: 0L,
+      stopAntiOversleepStage = params?.antiOversleepStage ?: AntiOversleepStage.SECOND_SLEEP,
+      stopAntiOversleepStep = params?.antiOversleepStep ?: -1,
+      stopAntiOversleepV2SessionId = params?.antiOversleepV2SessionId ?: 0L,
+      stopAntiOversleepV2RetriggerCount = params?.antiOversleepV2RetriggerCount ?: 0,
+    )
+
+    if (AlarmService.isAlarmActive) {
+      val stopIntent = Intent(this, AlarmService::class.java).apply {
+        action = AlarmService.ACTION_STOP_ALARM
+        if (activeTriggerId > 0L) {
+          putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, activeTriggerId)
+        }
+        if (params != null) {
+          putExtra(AlarmScheduler.EXTRA_ALARM_ID, params.alarmId)
+          putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, params.antiOversleepSessionId)
+          putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STAGE, params.antiOversleepStage.name)
+          putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, params.antiOversleepStep)
+          putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, params.antiOversleepV2SessionId)
+          putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_RETRIGGER_COUNT, params.antiOversleepV2RetriggerCount)
+        }
       }
-    }
-    try {
-      startService(stopIntent)
-    } catch (_: Exception) {
-      if (params?.triggerId == null || params.triggerId <= 0L || AlarmService.currentTriggerId == params.triggerId) {
-        stopService(Intent(this, AlarmService::class.java))
+      try {
+        startService(stopIntent)
+      } catch (_: Exception) {
+        if (
+          params == null ||
+          params.triggerId <= 0L ||
+          AlarmService.currentTriggerId == params.triggerId
+        ) {
+          stopService(Intent(this, AlarmService::class.java))
+        }
       }
     }
     finishAndRemoveTask()
@@ -774,6 +870,7 @@ fun ActiveAlarmScreen(
   monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   onRegisterBackAction: ((() -> Unit)?) -> Unit = {},
   onCameraPermissionRequestChanged: (Boolean) -> Unit = {},
+  isDismissed: () -> Boolean = { false },
   onDismissAlarm: (isMathCompleted: Boolean, isQrVerified: Boolean) -> Unit
 ) {
   val context = LocalContext.current
@@ -791,6 +888,8 @@ fun ActiveAlarmScreen(
     mutableIntStateOf((restoredProgress?.streak ?: 0).coerceIn(0, requiredCount))
   }
   var currentProblem by remember { mutableStateOf(MathProblemGenerator.generate(difficulty)) }
+  var problemToken by remember { mutableIntStateOf(0) }
+  var lastAnswerAcceptedAtMs by remember { mutableLongStateOf(0L) }
 
   // Two-stage dismissal: solve the math streak, then scan the printed QR sheet.
   // If no QR has ever been issued (no token on this device), no printable sheet can exist,
@@ -809,20 +908,28 @@ fun ActiveAlarmScreen(
   var qrFeedbackMessage by remember { mutableStateOf<String?>(null) }
   var isCameraDenied by remember { mutableStateOf(false) }
 
+  fun persistProgressNow(
+    nextStreak: Int = streak,
+    nextMathCompleted: Boolean = isMathCompleted,
+    nextQrVerified: Boolean = isQrVerified,
+    nextScannerOpen: Boolean = isScannerOpen,
+  ) {
+    if (isDismissed() || progressKey.isBlank()) return
+    ActiveAlarmProgressStore.save(
+      context = context,
+      progress = ActiveAlarmProgress(
+        progressKey = progressKey,
+        streak = nextStreak,
+        isMathCompleted = nextMathCompleted,
+        isQrVerified = nextQrVerified,
+        isScannerOpen = nextScannerOpen,
+        updatedAtMillis = System.currentTimeMillis(),
+      ),
+    )
+  }
+
   LaunchedEffect(progressKey, streak, isMathCompleted, isQrVerified, isScannerOpen) {
-    if (progressKey.isNotBlank()) {
-      ActiveAlarmProgressStore.save(
-        context = context,
-        progress = ActiveAlarmProgress(
-          progressKey = progressKey,
-          streak = streak,
-          isMathCompleted = isMathCompleted,
-          isQrVerified = isQrVerified,
-          isScannerOpen = isScannerOpen,
-          updatedAtMillis = System.currentTimeMillis(),
-        ),
-      )
-    }
+    persistProgressNow()
   }
 
   DisposableEffect(Unit) {
@@ -831,6 +938,7 @@ fun ActiveAlarmScreen(
       // without ever leaving the alarm screen or resetting completed math progress.
       if (isScannerOpen) {
         isScannerOpen = false
+        persistProgressNow(nextScannerOpen = false)
       }
     }
     onDispose {
@@ -873,6 +981,7 @@ fun ActiveAlarmScreen(
     if (granted) {
       isCameraDenied = false
       isScannerOpen = true
+      persistProgressNow(nextScannerOpen = true)
     } else {
       isCameraDenied = true
       qrFeedbackMessage = "カメラ権限が許可されていません"
@@ -886,6 +995,7 @@ fun ActiveAlarmScreen(
     ) == PackageManager.PERMISSION_GRANTED
     if (granted) {
       isScannerOpen = true
+      persistProgressNow(nextScannerOpen = true)
     } else {
       onCameraPermissionRequestChanged(true)
       cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
@@ -929,6 +1039,12 @@ fun ActiveAlarmScreen(
         @Suppress("DEPRECATION")
         vibrator?.vibrate(350)
       }
+      // One-shot error feedback overrides AlarmService's repeating vibration on Android;
+      // restore alarm vibration right after the brief error buzz finishes.
+      android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+        { AlarmService.ensureVibrationRunning() },
+        400L,
+      )
     } catch (_: Exception) {}
   }
 
@@ -1145,10 +1261,16 @@ fun ActiveAlarmScreen(
               QrScannerView(
                 modifier = Modifier.fillMaxSize(),
                 onQrDetected = { scanned ->
+                  if (isQrVerified || isDismissed()) return@QrScannerView
                   if (QrUnlockPayload.isValid(scanned, qrToken)) {
                     isQrVerified = true
                     isScannerOpen = false
                     qrFeedbackMessage = null
+                    persistProgressNow(
+                      nextMathCompleted = true,
+                      nextQrVerified = true,
+                      nextScannerOpen = false,
+                    )
                   } else {
                     qrFeedbackMessage = "このQRコードはMathWakeの起床QRではありません"
                   }
@@ -1171,7 +1293,10 @@ fun ActiveAlarmScreen(
             }
 
             OutlinedButton(
-              onClick = { isScannerOpen = false },
+              onClick = {
+                isScannerOpen = false
+                persistProgressNow(nextScannerOpen = false)
+              },
               modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp),
@@ -1464,11 +1589,13 @@ fun ActiveAlarmScreen(
           Spacer(modifier = Modifier.height(12.dp))
 
           // 4. Options Grid
+          val activeProblem = currentProblem
+          val activeProblemToken = problemToken
           Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
-            currentProblem.options.chunked(2).forEach { rowOptions ->
+            activeProblem.options.chunked(2).forEach { rowOptions ->
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1478,18 +1605,39 @@ fun ActiveAlarmScreen(
                     modifier = Modifier.weight(1f),
                     value = option,
                     onClick = {
-                      if (option == currentProblem.correctAnswer) {
-                        streak += 1
-                        if (streak >= requiredCount) {
+                      val nowMs = SystemClock.uptimeMillis()
+                      if (
+                        !MathAnswerTapGuard.shouldAcceptTap(
+                          isMathCompleted = isMathCompleted,
+                          tappedProblemToken = activeProblemToken,
+                          currentProblemToken = problemToken,
+                          lastAcceptedAtMillis = lastAnswerAcceptedAtMs,
+                          nowMillis = nowMs,
+                        )
+                      ) {
+                        return@QuizOptionCard
+                      }
+                      lastAnswerAcceptedAtMs = nowMs
+                      problemToken += 1
+                      if (option == activeProblem.correctAnswer) {
+                        val nextStreak = streak + 1
+                        streak = nextStreak
+                        if (nextStreak >= requiredCount) {
                           isMathCompleted = true
+                          persistProgressNow(
+                            nextStreak = nextStreak,
+                            nextMathCompleted = true,
+                          )
                         } else {
                           currentProblem = MathProblemGenerator.generate(difficulty)
+                          persistProgressNow(nextStreak = nextStreak)
                         }
                       } else {
                         // INCORRECT: reset streak while keeping the configured difficulty.
                         triggerHapticError()
                         streak = 0
                         currentProblem = MathProblemGenerator.generate(difficulty)
+                        persistProgressNow(nextStreak = 0)
                       }
                     }
                   )

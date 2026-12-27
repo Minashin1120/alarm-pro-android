@@ -164,8 +164,9 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testAlarm(context: Context, alarm: AlarmEntity) {
-    if (isAppLocked() || AlarmService.isAlarmActive) return
+    if (isAppLocked() || AlarmService.isStartingOrActive()) return
     val triggerId = AlarmScheduler.nextTriggerId()
+    AlarmService.markStartRequested(triggerId)
     // Immediate test: Start service and launch ActiveAlarmActivity
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM

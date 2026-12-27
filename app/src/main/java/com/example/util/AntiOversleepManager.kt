@@ -370,13 +370,13 @@ object AntiOversleepManager {
   @Synchronized
   fun ensureOverdueFollowupTriggered(context: Context) {
     val session = getActiveSession(context) ?: return
-    if (AlarmService.isAlarmActive) return
+    if (AlarmService.isStartingOrActive()) return
 
     val now = System.currentTimeMillis()
     if (session.isRinging) {
       if (now - lastAutoResumeAttemptAtMillis >= AUTO_RESUME_COOLDOWN_MS) {
         lastAutoResumeAttemptAtMillis = now
-        launchRingingAlarm(context, session)
+        launchRingingAlarm(context, session, bringToFrontIfAlreadyForeground = false)
       }
       return
     }
@@ -393,7 +393,7 @@ object AntiOversleepManager {
       if (now >= session.nextTriggerAtMillis + OVERDUE_GRACE_MS) {
         lastAutoResumeAttemptAtMillis = now
         val ringing = markFollowupRinging(context, session.sessionId, session.currentStep) ?: session
-        launchRingingAlarm(context, ringing)
+        launchRingingAlarm(context, ringing, bringToFrontIfAlreadyForeground = true)
       }
     }
   }
@@ -407,11 +407,15 @@ object AntiOversleepManager {
     val session = getActiveSession(context) ?: return
     if (session.isRinging) {
       lastAutoResumeAttemptAtMillis = System.currentTimeMillis()
-      launchRingingAlarm(context, session)
+      launchRingingAlarm(context, session, bringToFrontIfAlreadyForeground = true)
     }
   }
 
-  private fun launchRingingAlarm(context: Context, session: AntiOversleepSession) {
+  private fun launchRingingAlarm(
+    context: Context,
+    session: AntiOversleepSession,
+    bringToFrontIfAlreadyForeground: Boolean = true,
+  ) {
     val appContext = context.applicationContext
     val serviceMatchesSession = AlarmService.isAlarmActive &&
       AlarmService.currentAntiOversleepSessionId == session.sessionId &&
@@ -424,6 +428,7 @@ object AntiOversleepManager {
       AlarmScheduler.nextTriggerId()
     }
     if (!serviceMatchesSession) {
+      AlarmService.markStartRequested(triggerId)
       val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
         action = AlarmService.ACTION_START_ALARM
         putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
@@ -469,10 +474,15 @@ object AntiOversleepManager {
       }
     }
 
+    if (serviceMatchesSession && AlarmService.isActivityForeground && !bringToFrontIfAlreadyForeground) {
+      return
+    }
+
     val activityIntent = Intent(appContext, ActiveAlarmActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
         Intent.FLAG_ACTIVITY_CLEAR_TOP or
-        Intent.FLAG_ACTIVITY_SINGLE_TOP
+        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+        if (serviceMatchesSession) Intent.FLAG_ACTIVITY_NO_ANIMATION else 0
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
       putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
       putExtra(AlarmScheduler.EXTRA_ALARM_ID, session.sourceAlarmId)
