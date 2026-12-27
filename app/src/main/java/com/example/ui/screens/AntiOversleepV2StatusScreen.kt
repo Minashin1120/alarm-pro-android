@@ -109,10 +109,15 @@ fun AntiOversleepV2StatusScreen(
     }
   }
 
-  val hasRecentPhysical = session.hasRecentPhysicalActivity(nowMillis)
-  val hasRecentSoftware = session.hasRecentSoftwareActivity(nowMillis)
-  val physicalAgoSec = ((nowMillis - session.lastPhysicalActivityAtMillis).coerceAtLeast(0L) / 1000L)
-  val softwareAgoSec = ((nowMillis - session.lastSoftwareActivityAtMillis).coerceAtLeast(0L) / 1000L)
+  val displayNow = maxOf(
+    nowMillis,
+    session.lastPhysicalActivityAtMillis,
+    session.lastSoftwareActivityAtMillis,
+  )
+  val hasRecentPhysical = session.hasRecentPhysicalActivity(displayNow)
+  val hasRecentSoftware = session.hasRecentSoftwareActivity(displayNow)
+  val physicalAgoSec = ((displayNow - session.lastPhysicalActivityAtMillis).coerceAtLeast(0L) / 1000L)
+  val softwareAgoSec = ((displayNow - session.lastSoftwareActivityAtMillis).coerceAtLeast(0L) / 1000L)
 
   val inactivityRemainingMs = (session.nextWakeCheckAtMillis - nowMillis).coerceAtLeast(0L)
   val inactivityProgress = (
@@ -320,19 +325,25 @@ fun AntiOversleepV2StatusScreen(
               }
 
               AntiOversleepV2Phase.MONITORING -> {
+                val finishingWithoutWarning = session.willCompleteWithoutWakeCheck
+                val countdownWarn = !finishingWithoutWarning && inactivityRemainingMs <= 60_000L
                 Row(verticalAlignment = Alignment.CenterVertically) {
                   Icon(
-                    imageVector = Icons.Default.Vibration,
+                    imageVector = if (finishingWithoutWarning) Icons.Default.CheckCircle else Icons.Default.Vibration,
                     contentDescription = null,
-                    tint = accentColor,
+                    tint = if (finishingWithoutWarning) EmeraldSuccess else accentColor,
                     modifier = Modifier.size(18.dp),
                   )
                   Spacer(modifier = Modifier.width(6.dp))
                   Text(
-                    text = "このまま無操作が続くと警告まで",
+                    text = if (finishingWithoutWarning) {
+                      "このまま監視終了まで"
+                    } else {
+                      "このまま無操作が続くと警告まで"
+                    },
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
-                    color = accentColor,
+                    color = if (finishingWithoutWarning) EmeraldSuccess else accentColor,
                   )
                 }
 
@@ -343,7 +354,7 @@ fun AntiOversleepV2StatusScreen(
                   fontSize = 44.sp,
                   fontWeight = FontWeight.Black,
                   fontFamily = FontFamily.Monospace,
-                  color = if (inactivityRemainingMs <= 60_000L) AmberPrimary else Slate100,
+                  color = if (countdownWarn) AmberPrimary else Slate100,
                   modifier = Modifier.testTag("v2_inactivity_countdown"),
                 )
 
@@ -355,14 +366,22 @@ fun AntiOversleepV2StatusScreen(
                     .fillMaxWidth()
                     .height(8.dp)
                     .clip(RoundedCornerShape(4.dp)),
-                  color = if (inactivityRemainingMs <= 60_000L) AmberPrimary else accentColor,
+                  color = when {
+                    finishingWithoutWarning -> EmeraldSuccess
+                    countdownWarn -> AmberPrimary
+                    else -> accentColor
+                  },
                   trackColor = Slate800,
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                  text = "スマホの動き、または画面タップ操作を検知するとタイマーがリセットされます",
+                  text = if (finishingWithoutWarning) {
+                    "このまま時間になると操作監視が自動で完了します"
+                  } else {
+                    "スマホの動き、または画面タップ操作を検知するとタイマーがリセットされます"
+                  },
                   fontSize = 11.sp,
                   color = Slate400,
                   textAlign = TextAlign.Center,

@@ -1,5 +1,6 @@
 package com.example.alarm
 
+import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.admin.DevicePolicyManager
@@ -26,6 +27,14 @@ object LockTaskController {
 
   private const val TAG = "LockTaskController"
 
+  private val PERMISSION_PROMPT_PACKAGES = arrayOf(
+    "com.google.android.permissioncontroller",
+    "com.android.permissioncontroller",
+    "com.google.android.packageinstaller",
+    "com.android.packageinstaller",
+    "com.lbe.security.miui",
+  )
+
   fun admin(context: Context): ComponentName =
     ComponentName(context, MathWakeDeviceAdminReceiver::class.java)
 
@@ -35,10 +44,69 @@ object LockTaskController {
     return dpm.isDeviceOwnerApp(context.packageName)
   }
 
+  /** True when the task is in any lock task state (either full Device Owner lock or screen pinning). */
   fun isLockTaskActive(context: Context): Boolean {
     val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
       ?: return false
     return am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+  }
+
+  /** True only when full Device Owner kiosk mode (`LOCK_TASK_MODE_LOCKED`) is active. */
+  fun isLockTaskLocked(context: Context): Boolean {
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+      ?: return false
+    return am.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_LOCKED
+  }
+
+  /**
+   * Attempts to grant `CAMERA` directly via Device Owner policy so a QR-required alarm cannot
+   * become undismissable if camera permission was auto-revoked while locked in kiosk mode.
+   */
+  fun tryGrantCameraPermissionViaDeviceOwner(context: Context): Boolean {
+    val appContext = context.applicationContext
+    val dpm = appContext.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+      ?: return false
+    if (!dpm.isDeviceOwnerApp(appContext.packageName)) return false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      val canGrantSensors = try {
+        dpm.canAdminGrantSensorsPermissions()
+      } catch (_: Exception) {
+        false
+      }
+      if (!canGrantSensors) return false
+    }
+    return try {
+      dpm.setPermissionGrantState(
+        admin(appContext),
+        appContext.packageName,
+        Manifest.permission.CAMERA,
+        DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED,
+      )
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not grant CAMERA permission via Device Owner", e)
+      false
+    }
+  }
+
+  /**
+   * Temporarily allowlists system runtime permission dialog packages in Lock Task Mode while
+   * requesting `CAMERA` permission for QR unlock, then restricts back to MathWake alone.
+   */
+  fun setPermissionPromptAllowlisted(context: Context, allow: Boolean) {
+    val appContext = context.applicationContext
+    val dpm = appContext.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+      ?: return
+    if (!dpm.isDeviceOwnerApp(appContext.packageName)) return
+    val packages = if (allow) {
+      arrayOf(appContext.packageName, *PERMISSION_PROMPT_PACKAGES)
+    } else {
+      arrayOf(appContext.packageName)
+    }
+    try {
+      dpm.setLockTaskPackages(admin(appContext), packages)
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not update lock task packages (allowPrompt=$allow)", e)
+    }
   }
 
   /**
@@ -58,7 +126,7 @@ object LockTaskController {
       return false
     }
 
-    if (isLockTaskActive(context)) {
+    if (isLockTaskLocked(context)) {
       return true
     }
 

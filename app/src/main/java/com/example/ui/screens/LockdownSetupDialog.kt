@@ -61,6 +61,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.EmeraldSuccess
@@ -86,6 +89,7 @@ fun LockdownSetupDialog(
   onRequestDeviceAdmin: () -> Unit
 ) {
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   var status by remember { mutableStateOf(PermissionManager.checkStatus(context)) }
   var resumeAfterReboot by remember {
     mutableStateOf(RebootRecoveryManager.isResumeAfterRebootEnabled(context))
@@ -95,14 +99,16 @@ fun LockdownSetupDialog(
     mutableStateOf(LiveUpdatesHelper.canPostPromotedNotifications(context))
   }
 
-  // Real-time automatic polling: updates instantly the moment user returns from Settings
-  LaunchedEffect(Unit) {
-    while (isActive) {
-      status = PermissionManager.checkStatus(context)
-      if (liveUpdatesSupported) {
-        liveUpdatesAllowed = LiveUpdatesHelper.canPostPromotedNotifications(context)
+  // Real-time automatic polling while dialog is visible; pauses cleanly while in system Settings.
+  LaunchedEffect(lifecycleOwner) {
+    lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+      while (isActive) {
+        status = PermissionManager.checkStatus(context)
+        if (liveUpdatesSupported) {
+          liveUpdatesAllowed = LiveUpdatesHelper.canPostPromotedNotifications(context)
+        }
+        delay(300)
       }
-      delay(300)
     }
   }
 
@@ -264,13 +270,15 @@ fun LockdownSetupDialog(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 5. Device Administrator Permission
+        // 5. Device Administrator Permission (recommended extra layer; required for Device Owner)
         PermissionItemCard(
-          title = "端末管理者権限（Device Admin）",
+          title = "端末管理者権限（Device Admin・推奨）",
           description = "【OSレベルの保護】ロック画面カメラ起動の無効化や、アラーム鳴動中にアプリがアンインストールされて脱出されるのを防止します。",
           isGranted = status.isDeviceAdminActive,
           icon = Icons.Default.Security,
           buttonText = "管理者権限を有効化",
+          isOptional = true,
+          optionalStatusLabel = "推奨（未設定）",
           onClick = {
             onRequestDeviceAdmin()
           }
@@ -333,6 +341,7 @@ fun LockdownSetupDialog(
             Toast.makeText(context, "ADBコマンドをコピーしました", Toast.LENGTH_SHORT).show()
           },
           isOptional = true,
+          warningStatusLabel = if (status.isAccessibilityAlwaysOn) "常時オン（要変更）" else null,
           actionTextWhenGranted = "ユーザー補助の設定を開く",
           onActionWhenGranted = openAccessibilitySettings,
           secondaryButtonText = if (status.isAccessibilityAlwaysOn) {
@@ -530,6 +539,8 @@ fun PermissionItemCard(
   buttonText: String,
   onClick: () -> Unit,
   isOptional: Boolean = false,
+  optionalStatusLabel: String = "未使用（任意）",
+  warningStatusLabel: String? = null,
   actionTextWhenGranted: String? = null,
   onActionWhenGranted: (() -> Unit)? = null,
   secondaryButtonText: String? = null,
@@ -537,6 +548,7 @@ fun PermissionItemCard(
 ) {
   val grantedActionLabel = actionTextWhenGranted
   val grantedAction = onActionWhenGranted
+  val hasWarning = !isGranted && warningStatusLabel != null
 
   Card(
     modifier = Modifier.fillMaxWidth(),
@@ -546,6 +558,7 @@ fun PermissionItemCard(
       1.dp,
       when {
         isGranted -> EmeraldSuccess.copy(alpha = 0.4f)
+        hasWarning -> AmberPrimary.copy(alpha = 0.7f)
         isOptional -> Slate700
         else -> CrimsonAlarm.copy(alpha = 0.4f)
       }
@@ -582,6 +595,7 @@ fun PermissionItemCard(
             contentDescription = null,
             tint = when {
               isGranted -> EmeraldSuccess
+              hasWarning -> AmberPrimary
               isOptional -> Slate400
               else -> CrimsonAlarm
             },
@@ -591,13 +605,15 @@ fun PermissionItemCard(
           Text(
             text = when {
               isGranted -> "許可済み"
-              isOptional -> "未使用（任意）"
+              warningStatusLabel != null -> warningStatusLabel
+              isOptional -> optionalStatusLabel
               else -> "未設定"
             },
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             color = when {
               isGranted -> EmeraldSuccess
+              hasWarning -> AmberPrimary
               isOptional -> Slate400
               else -> CrimsonAlarm
             }

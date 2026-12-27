@@ -18,107 +18,123 @@ import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class AlarmReceiver : BroadcastReceiver() {
+
+  companion object {
+    private val dispatchMutex = Mutex()
+    private const val REPEAT_RESCHEDULE_GUARD_MS = 65_000L
+  }
 
   override fun onReceive(context: Context, intent: Intent) {
     val pendingResult = goAsync()
     val appContext = context.applicationContext
     val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-    val wakeLock = powerManager?.newWakeLock(
-      PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-      "MathWake:AlarmReceiverWakeLock"
-    )
-    wakeLock?.acquire(60_000L) // 1 minute timeout safeguard
+    val wakeLock = try {
+      powerManager?.newWakeLock(
+        PowerManager.PARTIAL_WAKE_LOCK,
+        "MathWake:AlarmReceiverWakeLock"
+      )?.apply {
+        acquire(60_000L) // 1 minute timeout safeguard
+      }
+    } catch (_: Exception) {
+      null
+    }
 
     val intentPayload = extractIntentPayload(intent)
     val isBootRecovery = intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_BOOT_RECOVERY, false)
     val isExistingSessionTrigger =
       intentPayload.antiOversleepSessionId > 0L && intentPayload.antiOversleepStep >= 0
     val isLockScreenTest = intentPayload.alarmId == AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID ||
+      intentPayload.alarmId == AlarmScheduler.IMMEDIATE_TEST_ALARM_ID ||
       intent.getBooleanExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, false)
 
     CoroutineScope(Dispatchers.IO).launch {
       try {
-        val db = AppDatabase.getDatabase(appContext)
+        dispatchMutex.withLock {
+          val db = AppDatabase.getDatabase(appContext)
 
-        var dbAlarm: AlarmEntity? = null
-        var dbLookupSucceeded = false
-        if (!isBootRecovery && !isExistingSessionTrigger && !isLockScreenTest && intentPayload.alarmId > 0L) {
-          try {
-            dbAlarm = db.alarmDao().getAlarmById(intentPayload.alarmId)
-            dbLookupSucceeded = true
-          } catch (_: Exception) {
-            dbLookupSucceeded = false
-          }
-        }
-
-        val activeSession = AntiOversleepManager.getActiveSession(appContext)
-        val activeV2Session = AntiOversleepV2Manager.getActiveSession(appContext)
-        val pendingBootRecovery = if (isBootRecovery) {
-          RebootRecoveryManager.getPendingRingingAlarm(appContext)
-        } else {
-          null
-        }
-        val resumeAfterRebootEnabled = if (isBootRecovery) {
-          RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
-        } else {
-          false
-        }
-        val isSameFollowupCurrentlyRinging = isExistingSessionTrigger &&
-          AlarmService.isAlarmActive &&
-          AlarmService.currentAntiOversleepSessionId == intentPayload.antiOversleepSessionId &&
-          AlarmService.currentAntiOversleepStage == intentPayload.antiOversleepStage &&
-          AlarmService.currentAntiOversleepStep == intentPayload.antiOversleepStep
-
-        when (
-          val decision = AlarmTriggerResolver.resolve(
-            intentPayload = intentPayload,
-            isLockScreenTest = isLockScreenTest,
-            isExistingSessionTrigger = isExistingSessionTrigger,
-            dbAlarm = dbAlarm,
-            dbLookupSucceeded = dbLookupSucceeded,
-            activeSession = activeSession,
-            isBootRecovery = isBootRecovery,
-            pendingBootRecovery = pendingBootRecovery,
-            resumeAfterRebootEnabled = resumeAfterRebootEnabled,
-            isQrAlarmCurrentlyRinging = AlarmService.isAlarmActive && AlarmService.currentQrRequired,
-            isSameFollowupCurrentlyRinging = isSameFollowupCurrentlyRinging,
-            activeV2Session = activeV2Session,
-            isAnyAlarmCurrentlyRinging = AlarmService.isAlarmActive,
-            currentlyRingingAlarmId = AlarmService.currentAlarmId,
-          )
-        ) {
-          is AlarmTriggerDecision.IgnoreAndCancelAlarm -> {
-            AlarmScheduler.cancelAlarmById(appContext, decision.alarmId)
-          }
-
-          AlarmTriggerDecision.IgnoreAndCancelFollowup -> {
-            AlarmScheduler.cancelAntiOversleepFollowup(appContext)
-          }
-
-          AlarmTriggerDecision.IgnoreAndCancelBootRecovery -> {
-            AlarmScheduler.cancelBootRecoveryAlarm(appContext)
-            RebootRecoveryManager.clearRingingAlarm(appContext)
-          }
-
-          is AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging -> {
-            executePostFireDbAction(appContext, db, decision.postFireAction)
-            if (!AlarmService.isStartingOrActive()) {
-              if (activeSession?.isRinging == true) {
-                AntiOversleepManager.resumeRingingAlarm(appContext)
-              } else if (activeV2Session?.isRinging == true) {
-                AntiOversleepV2Manager.resumeRingingAlarm(appContext)
-              }
+          var dbAlarm: AlarmEntity? = null
+          var dbLookupSucceeded = false
+          if (!isBootRecovery && !isExistingSessionTrigger && !isLockScreenTest && intentPayload.alarmId > 0L) {
+            try {
+              dbAlarm = db.alarmDao().getAlarmById(intentPayload.alarmId)
+              dbLookupSucceeded = true
+            } catch (_: Exception) {
+              dbLookupSucceeded = false
             }
           }
 
-          is AlarmTriggerDecision.IgnoreWhileQrAlarmRinging -> {
-            executePostFireDbAction(appContext, db, decision.postFireAction)
+          val activeSession = AntiOversleepManager.getActiveSession(appContext)
+          val activeV2Session = AntiOversleepV2Manager.getActiveSession(appContext)
+          val pendingBootRecovery = if (isBootRecovery) {
+            RebootRecoveryManager.getPendingRingingAlarm(appContext)
+          } else {
+            null
           }
+          val resumeAfterRebootEnabled = if (isBootRecovery) {
+            RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
+          } else {
+            false
+          }
+          val isSameFollowupCurrentlyRinging = isExistingSessionTrigger &&
+            AlarmService.isAlarmActive &&
+            AlarmService.currentAntiOversleepSessionId == intentPayload.antiOversleepSessionId &&
+            AlarmService.currentAntiOversleepStage == intentPayload.antiOversleepStage &&
+            AlarmService.currentAntiOversleepStep == intentPayload.antiOversleepStep
 
-          is AlarmTriggerDecision.Fire -> {
-            fireAlarm(appContext, db, decision, isTestAlarm = isLockScreenTest)
+          when (
+            val decision = AlarmTriggerResolver.resolve(
+              intentPayload = intentPayload,
+              isLockScreenTest = isLockScreenTest,
+              isExistingSessionTrigger = isExistingSessionTrigger,
+              dbAlarm = dbAlarm,
+              dbLookupSucceeded = dbLookupSucceeded,
+              activeSession = activeSession,
+              isBootRecovery = isBootRecovery,
+              pendingBootRecovery = pendingBootRecovery,
+              resumeAfterRebootEnabled = resumeAfterRebootEnabled,
+              isQrAlarmCurrentlyRinging = AlarmService.isQrStartingOrRinging(),
+              isSameFollowupCurrentlyRinging = isSameFollowupCurrentlyRinging,
+              activeV2Session = activeV2Session,
+              isAnyAlarmCurrentlyRinging = AlarmService.isStartingOrActive(),
+              currentlyRingingAlarmId = AlarmService.activeOrPendingAlarmId(),
+              isCurrentAlarmTest = AlarmService.isActiveOrPendingTestAlarm(),
+            )
+          ) {
+            is AlarmTriggerDecision.IgnoreAndCancelAlarm -> {
+              AlarmScheduler.cancelAlarmById(appContext, decision.alarmId)
+            }
+
+            AlarmTriggerDecision.IgnoreAndCancelFollowup -> {
+              AlarmScheduler.cancelAntiOversleepFollowup(appContext)
+            }
+
+            AlarmTriggerDecision.IgnoreAndCancelBootRecovery -> {
+              AlarmScheduler.cancelBootRecoveryAlarm(appContext)
+              RebootRecoveryManager.clearRingingAlarm(appContext)
+            }
+
+            is AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging -> {
+              executePostFireDbAction(appContext, db, decision.postFireAction)
+              if (!AlarmService.isStartingOrActive()) {
+                if (activeSession?.isRinging == true) {
+                  AntiOversleepManager.resumeRingingAlarm(appContext)
+                } else if (activeV2Session?.isRinging == true) {
+                  AntiOversleepV2Manager.resumeRingingAlarm(appContext)
+                }
+              }
+            }
+
+            is AlarmTriggerDecision.IgnoreWhileQrAlarmRinging -> {
+              executePostFireDbAction(appContext, db, decision.postFireAction)
+            }
+
+            is AlarmTriggerDecision.Fire -> {
+              fireAlarm(appContext, db, decision, isTestAlarm = isLockScreenTest)
+            }
           }
         }
       } catch (_: Exception) {
@@ -263,6 +279,11 @@ class AlarmReceiver : BroadcastReceiver() {
       }
     }
 
+    if (activeSessionId > 0L) {
+      // Clear any leftover waiting notification (including step-0 boot recovery).
+      AntiOversleepManager.cancelWaitingNotification(context)
+    }
+
     // Re-check for a concurrent anti-oversleep or QR-required alarm that started ringing while
     // this broadcast was reading Room DB, so a secondary alarm can never overwrite it.
     if (activeSessionId <= 0L) {
@@ -282,14 +303,19 @@ class AlarmReceiver : BroadcastReceiver() {
         }
         return
       }
-      if (AlarmService.isAlarmActive && AlarmService.currentQrRequired) {
+      if (AlarmService.isQrStartingOrRinging() && !AlarmService.isActiveOrPendingTestAlarm()) {
         executePostFireDbAction(context, db, decision.postFireAction)
         return
       }
     }
 
     val triggerId = AlarmScheduler.nextTriggerId()
-    AlarmService.markStartRequested(triggerId)
+    AlarmService.markStartRequested(
+      triggerId = triggerId,
+      alarmId = payload.alarmId,
+      qrRequired = payload.qrRequired,
+      isTestAlarm = isTestAlarm,
+    )
 
     // 1. Start AlarmService (Foreground Service)
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
@@ -335,7 +361,8 @@ class AlarmReceiver : BroadcastReceiver() {
         context.startService(serviceIntent)
       }
     } catch (_: Exception) {
-      // Still proceed to launch ActiveAlarmActivity; its onResume() will start AlarmService from foreground.
+      // Clear pending start grace so ActiveAlarmActivity.onResume() recovers AlarmService immediately.
+      AlarmService.clearStartRequested(triggerId)
     }
 
     // 2. Launch ActiveAlarmActivity directly over lock screen
@@ -395,7 +422,11 @@ class AlarmReceiver : BroadcastReceiver() {
     try {
       when (action) {
         is AlarmPostFireAction.RescheduleRepeating -> {
-          AlarmScheduler.scheduleAlarm(context, action.alarm)
+          AlarmScheduler.scheduleAlarm(
+            context = context,
+            alarm = action.alarm,
+            minTriggerAtMillis = System.currentTimeMillis() + REPEAT_RESCHEDULE_GUARD_MS,
+          )
         }
         is AlarmPostFireAction.DisableOneTime -> {
           db.alarmDao().updateAlarm(action.alarm.copy(isEnabled = false))

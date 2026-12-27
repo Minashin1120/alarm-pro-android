@@ -38,9 +38,17 @@ object AccessibilityController {
   private const val PREFS_NAME = "mathwake_accessibility"
   private const val KEY_MASTER_WAS_ENABLED = "master_was_enabled"
   private const val FORCE_REBIND_MIN_INTERVAL_MS = 3_000L
+  private const val FORCE_REBIND_GAP_MS = 200L
+
+  private val mainHandler = Handler(Looper.getMainLooper())
 
   @Volatile
   private var lastForceRebindAtMs: Long = 0L
+
+  @Volatile
+  private var toggleGeneration: Long = 0L
+
+  private var pendingRebindRunnable: Runnable? = null
 
   fun componentName(context: Context): ComponentName =
     ComponentName(context, PowerMenuBlockerAccessibilityService::class.java)
@@ -129,24 +137,29 @@ object AccessibilityController {
     context: Context,
     forceRebindIfDisconnected: Boolean = false,
   ): Boolean {
-    if (isDeviceOwner(context)) return false
-    if (!hasSecureSettingsPermission(context)) return false
+    val appContext = context.applicationContext
+    if (isDeviceOwner(appContext)) return false
+    if (!hasSecureSettingsPermission(appContext)) return false
 
-    val alreadyListed = isServiceEnabled(context)
+    val now = SystemClock.uptimeMillis()
+    val alreadyListed = isServiceEnabled(appContext)
     if (alreadyListed) {
-      if (!forceRebindIfDisconnected || isServiceRunning(context)) {
+      if (!forceRebindIfDisconnected || isServiceRunning(appContext)) {
         return true
       }
-      val now = SystemClock.uptimeMillis()
       if (now - lastForceRebindAtMs < FORCE_REBIND_MIN_INTERVAL_MS) {
         return true
       }
-      lastForceRebindAtMs = now
     }
 
+    lastForceRebindAtMs = now
+    pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+    pendingRebindRunnable = null
+    val generation = ++toggleGeneration
+
     return try {
-      val resolver = context.contentResolver
-      val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val resolver = appContext.contentResolver
+      val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       if (!prefs.contains(KEY_MASTER_WAS_ENABLED)) {
         val masterWasEnabled = Settings.Secure.getInt(
           resolver,
@@ -156,41 +169,69 @@ object AccessibilityController {
         prefs.edit().putBoolean(KEY_MASTER_WAS_ENABLED, masterWasEnabled).commit()
       }
 
-      val target = componentName(context).flattenToString()
+      val target = componentName(appContext).flattenToString()
       val currentList = Settings.Secure.getString(
         resolver,
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
       )
       if (alreadyListed) {
-        // Briefly remove our entry while keeping other services intact so AccessibilityManagerService
-        // observes a settings transition and rebinds our disconnected service.
+        // Remove our entry first and re-add after a brief asynchronous gap so
+        // AccessibilityManagerService's ContentObserver observes a real transition instead of
+        // coalescing back-to-back writes.
         val withoutOurs = AccessibilityServiceList.remove(currentList, target)
         Settings.Secure.putString(
           resolver,
           Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
           withoutOurs
         )
+        val runnable = Runnable {
+          finishDelayedRebind(appContext, generation, target)
+        }
+        pendingRebindRunnable = runnable
+        mainHandler.postDelayed(runnable, FORCE_REBIND_GAP_MS)
+        return true
       }
-      val listWritten = Settings.Secure.putString(
-        resolver,
-        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-        AccessibilityServiceList.add(
-          Settings.Secure.getString(
-            resolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-          ),
-          target
-        )
-      )
-      val masterWritten = Settings.Secure.putInt(
-        resolver,
-        Settings.Secure.ACCESSIBILITY_ENABLED,
-        1
-      )
-      listWritten && masterWritten
+      writeEnabledService(resolver, target)
     } catch (_: Exception) {
       false
     }
+  }
+
+  private fun finishDelayedRebind(appContext: Context, expectedGeneration: Long, target: String) {
+    val shouldStillEnable = com.example.alarm.AlarmService.isStartingOrActive() ||
+      AntiOversleepManager.isLockedFast(appContext) ||
+      AntiOversleepV2Manager.isActiveFast(appContext)
+    synchronized(this) {
+      if (toggleGeneration != expectedGeneration) return
+      pendingRebindRunnable = null
+      if (!shouldStillEnable || isDeviceOwner(appContext) || !hasSecureSettingsPermission(appContext)) {
+        return
+      }
+      try {
+        writeEnabledService(appContext.contentResolver, target)
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  private fun writeEnabledService(resolver: android.content.ContentResolver, target: String): Boolean {
+    val listWritten = Settings.Secure.putString(
+      resolver,
+      Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+      AccessibilityServiceList.add(
+        Settings.Secure.getString(
+          resolver,
+          Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ),
+        target
+      )
+    )
+    val masterWritten = Settings.Secure.putInt(
+      resolver,
+      Settings.Secure.ACCESSIBILITY_ENABLED,
+      1
+    )
+    return listWritten && masterWritten
   }
 
   /**
@@ -200,6 +241,9 @@ object AccessibilityController {
   @Synchronized
   fun disable(context: Context): Boolean {
     if (!hasSecureSettingsPermission(context)) return false
+    toggleGeneration++
+    pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+    pendingRebindRunnable = null
 
     return try {
       val resolver = context.contentResolver

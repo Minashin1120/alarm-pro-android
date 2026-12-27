@@ -14,7 +14,30 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -23,15 +46,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.data.model.AlarmEntity
+import com.example.alarm.AlarmService
 import com.example.ui.screens.AddEditAlarmDialog
 import com.example.ui.screens.AlarmListScreen
 import com.example.ui.screens.AntiOversleepLockScreen
@@ -39,7 +72,11 @@ import com.example.ui.screens.AntiOversleepV2StatusScreen
 import com.example.ui.screens.LockdownSetupDialog
 import com.example.ui.screens.MathPracticeScreen
 import com.example.ui.screens.QrCodeSetupScreen
+import com.example.ui.theme.CrimsonAlarm
 import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.theme.Slate100
+import com.example.ui.theme.Slate400
+import com.example.ui.theme.Slate950
 import com.example.ui.viewmodel.AlarmViewModel
 import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
@@ -62,7 +99,10 @@ class MainActivity : ComponentActivity() {
 
     setContent {
       MyApplicationTheme {
-        MathWakeApp(settingsBlockedNoticeNonce = settingsBlockedNoticeNonce)
+        MathWakeApp(
+          settingsBlockedNoticeNonce = settingsBlockedNoticeNonce,
+          onResetSettingsBlockedNotice = { settingsBlockedNoticeNonce = 0L },
+        )
       }
     }
   }
@@ -103,16 +143,24 @@ enum class CurrentScreen {
 fun MathWakeApp(
   viewModel: AlarmViewModel = viewModel(),
   settingsBlockedNoticeNonce: Long = 0L,
+  onResetSettingsBlockedNotice: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
 
   val alarms by viewModel.alarms.collectAsState()
-  var currentScreen by remember { mutableStateOf(CurrentScreen.ALARM_LIST) }
-  var isAddEditDialogOpen by remember { mutableStateOf(false) }
-  var editingAlarm by remember { mutableStateOf<AlarmEntity?>(null) }
-  var isEditingAntiDoze by remember { mutableStateOf(false) }
-  var isLockdownSetupDialogOpen by remember { mutableStateOf(false) }
+  var currentScreen by rememberSaveable { mutableStateOf(CurrentScreen.ALARM_LIST) }
+  var isAddEditDialogOpen by rememberSaveable { mutableStateOf(false) }
+  var editingAlarmId by rememberSaveable { mutableStateOf<Long?>(null) }
+  var isEditingAntiDoze by rememberSaveable { mutableStateOf(false) }
+  var isLockdownSetupDialogOpen by rememberSaveable { mutableStateOf(false) }
+  var hasAutoPromptedLaunch by rememberSaveable { mutableStateOf(false) }
+  var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+  var awaitingManualNotificationRequest by remember { mutableStateOf(false) }
+
+  val editingAlarm = remember(editingAlarmId, alarms) {
+    editingAlarmId?.let { id -> alarms.firstOrNull { it.id == id } }
+  }
 
   var permissionStatus by remember { mutableStateOf(PermissionManager.checkStatus(context)) }
   var activeAntiOversleepSession by remember {
@@ -121,13 +169,23 @@ fun MathWakeApp(
   var activeV2Session by remember {
     mutableStateOf(AntiOversleepV2Manager.getActiveSession(context))
   }
+  var isRegularAlarmRinging by remember {
+    mutableStateOf(AlarmService.isStartingOrActive())
+  }
 
   // Block screenshots / screen recording while the wake-up QR is on screen, otherwise the
   // user could keep a screenshot in the bed and bypass the physical unlock.
   val hostActivity = context as? Activity
-  DisposableEffect(currentScreen, activeAntiOversleepSession, activeV2Session, hostActivity) {
+  DisposableEffect(
+    currentScreen,
+    activeAntiOversleepSession,
+    activeV2Session,
+    isRegularAlarmRinging,
+    hostActivity,
+  ) {
     if (activeAntiOversleepSession == null &&
       activeV2Session == null &&
+      !isRegularAlarmRinging &&
       currentScreen == CurrentScreen.QR_SETUP
     ) {
       hostActivity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -136,6 +194,13 @@ fun MathWakeApp(
     }
     onDispose {
       hostActivity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+  }
+
+  // Clear stale settings-blocked banner once no anti-oversleep lock session is active.
+  LaunchedEffect(activeAntiOversleepSession == null && activeV2Session == null) {
+    if (activeAntiOversleepSession == null && activeV2Session == null && settingsBlockedNoticeNonce > 0L) {
+      onResetSettingsBlockedNotice()
     }
   }
 
@@ -148,6 +213,7 @@ fun MathWakeApp(
         permissionStatus = PermissionManager.checkStatus(context)
         activeAntiOversleepSession = AntiOversleepManager.getActiveSession(context)
         activeV2Session = AntiOversleepV2Manager.getActiveSession(context)
+        isRegularAlarmRinging = AlarmService.isStartingOrActive()
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -166,56 +232,72 @@ fun MathWakeApp(
   // Notification permission request for Android 13+
   val permissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission()
-  ) { _ ->
-    permissionStatus = PermissionManager.checkStatus(context)
+  ) { granted ->
+    val wasManual = awaitingManualNotificationRequest
+    awaitingManualNotificationRequest = false
+    hasRequestedNotificationPermission = true
+    val latest = PermissionManager.checkStatus(context)
+    permissionStatus = latest
+    if (wasManual && !granted && !latest.isNotificationGranted) {
+      // System dialog was denied or permanently suppressed; guide directly to app notification settings.
+      PermissionManager.openAppNotificationSettings(context)
+    }
   }
 
-  // Active status poll to guarantee instant UI update on returning from Settings
+  // One-time startup permission check (persisted across config changes via rememberSaveable)
   LaunchedEffect(Unit) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      AntiOversleepManager.getActiveSession(context) == null &&
-      AntiOversleepV2Manager.getActiveSession(context) == null &&
-      ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.POST_NOTIFICATIONS
-      ) != PackageManager.PERMISSION_GRANTED
-    ) {
-      permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    if (!hasAutoPromptedLaunch) {
+      hasAutoPromptedLaunch = true
+      val isLockedOrRinging = AntiOversleepManager.getActiveSession(context) != null ||
+        AntiOversleepV2Manager.getActiveSession(context) != null ||
+        AlarmService.isStartingOrActive()
+      if (!isLockedOrRinging) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+          ) != PackageManager.PERMISSION_GRANTED
+        ) {
+          hasRequestedNotificationPermission = true
+          permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        // Prompt lockdown setup if any critical permission is missing (matching allCriticalGranted / missingCount).
+        val current = PermissionManager.checkStatus(context)
+        if (!current.allCriticalGranted) {
+          isLockdownSetupDialogOpen = true
+        }
+      }
     }
-    // Prompt lockdown setup if a required permission is missing.
-    // Device Owner is a manual ADB step, so it is shown in the dialog but not auto-prompted.
-    // The accessibility service is optional; it is only enabled while an alarm rings, so never
-    // force the user to keep it on for banking/payment apps to keep working.
-    val current = PermissionManager.checkStatus(context)
-    if (AntiOversleepManager.getActiveSession(context) == null &&
-      AntiOversleepV2Manager.getActiveSession(context) == null &&
-      (!current.isOverlayGranted ||
-        !current.isExactAlarmGranted ||
-        !current.isDeviceAdminActive)
-    ) {
-      isLockdownSetupDialogOpen = true
-    }
+  }
 
-    while (true) {
-      kotlinx.coroutines.delay(400)
-      val latestSession = AntiOversleepManager.getActiveSession(context)
-      val latestV2 = AntiOversleepV2Manager.getActiveSession(context)
-      val sessionChanged = latestSession != activeAntiOversleepSession || latestV2 != activeV2Session
-      if (sessionChanged) {
-        activeAntiOversleepSession = latestSession
-        activeV2Session = latestV2
-        AntiOversleepLockdownController.syncWithSession(context)
-      }
-      val latest = PermissionManager.checkStatus(context)
-      if ((latestSession != null || latestV2 != null) &&
-        !latest.isDeviceOwner &&
-        latest.isAccessibilityControlGranted &&
-        (!latest.isAccessibilityEnabled || !latest.isAccessibilityServiceRunning)
-      ) {
-        AntiOversleepLockdownController.syncWithSession(context)
-      }
-      if (latest != permissionStatus) {
-        permissionStatus = latest
+  // Lifecycle-scoped status poll: pauses automatically when MainActivity stops/backgrounds.
+  LaunchedEffect(lifecycleOwner) {
+    lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+      while (true) {
+        kotlinx.coroutines.delay(400)
+        val latestSession = AntiOversleepManager.getActiveSession(context)
+        val latestV2 = AntiOversleepV2Manager.getActiveSession(context)
+        val latestRinging = AlarmService.isStartingOrActive()
+        val sessionChanged = latestSession != activeAntiOversleepSession || latestV2 != activeV2Session
+        if (sessionChanged) {
+          activeAntiOversleepSession = latestSession
+          activeV2Session = latestV2
+          AntiOversleepLockdownController.syncWithSession(context)
+        }
+        if (latestRinging != isRegularAlarmRinging) {
+          isRegularAlarmRinging = latestRinging
+        }
+        val latest = PermissionManager.checkStatus(context)
+        if ((latestSession != null || latestV2 != null) &&
+          !latest.isDeviceOwner &&
+          latest.isAccessibilityControlGranted &&
+          (!latest.isAccessibilityEnabled || !latest.isAccessibilityServiceRunning)
+        ) {
+          AntiOversleepLockdownController.syncWithSession(context)
+        }
+        if (latest != permissionStatus) {
+          permissionStatus = latest
+        }
       }
     }
   }
@@ -227,7 +309,7 @@ fun MathWakeApp(
     if (isAddEditDialogOpen || isLockdownSetupDialogOpen || currentScreen != CurrentScreen.ALARM_LIST) {
       LaunchedEffect(lockedSession.sessionId) {
         isAddEditDialogOpen = false
-        editingAlarm = null
+        editingAlarmId = null
         isLockdownSetupDialogOpen = false
         currentScreen = CurrentScreen.ALARM_LIST
       }
@@ -250,7 +332,7 @@ fun MathWakeApp(
     if (isAddEditDialogOpen || isLockdownSetupDialogOpen || currentScreen != CurrentScreen.ALARM_LIST) {
       LaunchedEffect(lockedV2Session.sessionId) {
         isAddEditDialogOpen = false
-        editingAlarm = null
+        editingAlarmId = null
         isLockdownSetupDialogOpen = false
         currentScreen = CurrentScreen.ALARM_LIST
       }
@@ -264,6 +346,22 @@ fun MathWakeApp(
       onResumeRingingAlarm = {
         AntiOversleepV2Manager.resumeRingingAlarm(context)
       },
+    )
+    return
+  }
+
+  // While a regular/test alarm is actively ringing, never expose AlarmListScreen or QrCodeSetupScreen
+  // (which would allow viewing/sharing/regenerating the wake-up QR code or modifying alarms).
+  if (isRegularAlarmRinging) {
+    LaunchedEffect(Unit) {
+      isAddEditDialogOpen = false
+      editingAlarmId = null
+      isLockdownSetupDialogOpen = false
+      currentScreen = CurrentScreen.ALARM_LIST
+      AlarmService.bringAlarmToFront(context)
+    }
+    ActiveRingingLockScreen(
+      onReturnToAlarm = { AlarmService.bringAlarmToFront(context) }
     )
     return
   }
@@ -283,21 +381,21 @@ fun MathWakeApp(
         onOpenLockdownSetup = { isLockdownSetupDialogOpen = true },
         onOpenQrSetup = {
           isAddEditDialogOpen = false
-          editingAlarm = null
+          editingAlarmId = null
           currentScreen = CurrentScreen.QR_SETUP
         },
         onAddAlarmClick = {
-          editingAlarm = null
+          editingAlarmId = null
           isEditingAntiDoze = false
           isAddEditDialogOpen = true
         },
         onAddAntiDozeClick = {
-          editingAlarm = null
+          editingAlarmId = null
           isEditingAntiDoze = true
           isAddEditDialogOpen = true
         },
         onEditAlarmClick = { alarm ->
-          editingAlarm = alarm
+          editingAlarmId = alarm.id
           isEditingAntiDoze = alarm.isAntiDoze
           isAddEditDialogOpen = true
         },
@@ -341,19 +439,19 @@ fun MathWakeApp(
     }
   }
 
-  if (isAddEditDialogOpen) {
+  if (isAddEditDialogOpen && (editingAlarmId == null || editingAlarm != null)) {
     AddEditAlarmDialog(
       initialAlarm = editingAlarm,
       isAntiDozeMode = isEditingAntiDoze,
       onDismiss = {
         isAddEditDialogOpen = false
-        editingAlarm = null
+        editingAlarmId = null
         isEditingAntiDoze = false
       },
       onSave = { alarm ->
         viewModel.saveAlarm(alarm)
         isAddEditDialogOpen = false
-        editingAlarm = null
+        editingAlarmId = null
         isEditingAntiDoze = false
       }
     )
@@ -367,7 +465,22 @@ fun MathWakeApp(
       },
       onRequestNotificationPermission = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-          permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+          val runtimeGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+          ) == PackageManager.PERMISSION_GRANTED
+          val showRationale = hostActivity?.let {
+            ActivityCompat.shouldShowRequestPermissionRationale(
+              it,
+              Manifest.permission.POST_NOTIFICATIONS
+            )
+          } ?: false
+          if (runtimeGranted || (hasRequestedNotificationPermission && !showRationale)) {
+            PermissionManager.openAppNotificationSettings(context)
+          } else {
+            awaitingManualNotificationRequest = true
+            permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+          }
         } else {
           PermissionManager.openAppNotificationSettings(context)
         }
@@ -381,5 +494,80 @@ fun MathWakeApp(
         }
       }
     )
+  }
+}
+
+@Composable
+private fun ActiveRingingLockScreen(onReturnToAlarm: () -> Unit) {
+  Surface(
+    modifier = Modifier
+      .fillMaxSize()
+      .testTag("active_ringing_lock_screen"),
+    color = Slate950,
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .systemBarsPadding()
+        .padding(24.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 440.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+      ) {
+        Box(
+          modifier = Modifier
+            .size(84.dp)
+            .clip(CircleShape)
+            .background(CrimsonAlarm.copy(alpha = 0.2f))
+            .border(2.dp, CrimsonAlarm, CircleShape),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Default.Alarm,
+            contentDescription = "アラーム鳴動中",
+            tint = CrimsonAlarm,
+            modifier = Modifier.size(44.dp),
+          )
+        }
+        Spacer(modifier = Modifier.height(20.dp))
+        Text(
+          text = "アラーム鳴動中",
+          style = MaterialTheme.typography.headlineMedium,
+          fontWeight = FontWeight.Black,
+          color = Slate100,
+          textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+          text = "アラームを停止するまで、設定変更やQRコードの表示はロックされています。",
+          fontSize = 13.sp,
+          color = Slate400,
+          textAlign = TextAlign.Center,
+          lineHeight = 19.sp,
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+        Button(
+          onClick = onReturnToAlarm,
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .testTag("return_to_active_alarm_button"),
+          shape = RoundedCornerShape(16.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = CrimsonAlarm,
+            contentColor = Slate100,
+          ),
+        ) {
+          Icon(Icons.Default.Alarm, contentDescription = null, modifier = Modifier.size(20.dp))
+          Spacer(modifier = Modifier.width(8.dp))
+          Text("アラーム画面に戻る", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        }
+      }
+    }
   }
 }

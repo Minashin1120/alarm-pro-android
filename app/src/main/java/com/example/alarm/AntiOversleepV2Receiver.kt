@@ -23,11 +23,16 @@ class AntiOversleepV2Receiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val appContext = context.applicationContext
     val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-    val wakeLock = powerManager?.newWakeLock(
-      PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-      "MathWake:AntiOversleepV2WakeLock"
-    )
-    wakeLock?.acquire(30_000L)
+    val wakeLock = try {
+      powerManager?.newWakeLock(
+        PowerManager.PARTIAL_WAKE_LOCK,
+        "MathWake:AntiOversleepV2WakeLock"
+      )?.apply {
+        acquire(30_000L)
+      }
+    } catch (_: Exception) {
+      null
+    }
 
     try {
       when (intent.action) {
@@ -36,7 +41,7 @@ class AntiOversleepV2Receiver : BroadcastReceiver() {
         }
 
         ACTION_V2_CONFIRM_TIMEOUT -> {
-          AntiOversleepV2Manager.evaluateAndAdvance(appContext)
+          AntiOversleepV2Manager.onConfirmTimeoutAlarmFired(appContext)
         }
 
         ACTION_V2_TEST_WAKE_CHECK -> {

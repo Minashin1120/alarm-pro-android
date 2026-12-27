@@ -1,5 +1,6 @@
 package com.example.util
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -9,6 +10,7 @@ import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -20,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Floating overlay card shown by Anti-Oversleep v2 when the device is unlocked and interactive
@@ -79,18 +82,18 @@ object WakeCheckOverlayController {
       return showOnMain(appContext, session, isTest)
     }
 
-    var success = false
+    val success = AtomicBoolean(false)
     val latch = java.util.concurrent.CountDownLatch(1)
     mainHandler.post {
       try {
-        success = showOnMain(appContext, session, isTest)
+        success.set(showOnMain(appContext, session, isTest))
       } finally {
         latch.countDown()
       }
     }
     return try {
       latch.await(500L, java.util.concurrent.TimeUnit.MILLISECONDS)
-      success
+      success.get()
     } catch (_: InterruptedException) {
       false
     }
@@ -110,6 +113,14 @@ object WakeCheckOverlayController {
     isTest: Boolean,
   ): Boolean {
     dismissOnMain(appContext)
+
+    // Re-verify the device did not lock / turn off before this runnable executed on Main;
+    // TYPE_APPLICATION_OVERLAY is hidden behind the lock screen on Android 8+.
+    val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    if ((pm != null && !pm.isInteractive) || km?.isKeyguardLocked == true) {
+      return false
+    }
 
     val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
       ?: return false
@@ -240,13 +251,15 @@ object WakeCheckOverlayController {
           AntiOversleepV2Manager.cancelWakeCheckNotification(appContext)
           Toast.makeText(appContext, mode.testCompleteToast, Toast.LENGTH_SHORT).show()
         } else {
-          val remaining = AntiOversleepV2Manager.confirmAwake(appContext, session.sessionId)
-          val msg = if (remaining == null) {
-            mode.completedToast
-          } else {
-            mode.confirmedToast
+          when (AntiOversleepV2Manager.confirmAwakeDetailed(appContext, session.sessionId)) {
+            is AntiOversleepV2Manager.WakeCheckConfirmResult.Confirmed -> {
+              Toast.makeText(appContext, mode.confirmedToast, Toast.LENGTH_SHORT).show()
+            }
+            AntiOversleepV2Manager.WakeCheckConfirmResult.Completed -> {
+              Toast.makeText(appContext, mode.completedToast, Toast.LENGTH_SHORT).show()
+            }
+            AntiOversleepV2Manager.WakeCheckConfirmResult.AlreadyExpiredOrInactive -> Unit
           }
-          Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
         }
       }
     }

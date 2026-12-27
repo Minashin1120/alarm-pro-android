@@ -96,11 +96,24 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   @Volatile
   private var activePowerMenuBlock: Boolean = false
 
+  @Volatile
+  private var reenableScheduledForDisconnect: Boolean = false
+
   override fun onServiceConnected() {
     super.onServiceConnected()
     isConnected = true
+    reenableScheduledForDisconnect = false
     ownPackageNameLower = packageName.lowercase()
     cachedWindowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+
+    // Device Owner mode already enforces OS-level Lock Task and DPM restrictions; never keep
+    // the accessibility service enabled on Device Owner installs.
+    if (AccessibilityController.isDeviceOwner(this)) {
+      if (!AccessibilityController.disable(this)) {
+        disableSelf()
+      }
+      return
+    }
 
     // Subscribe to window changes only. No content retrieval / key filtering is requested here.
     // Keep notificationTimeout at 0 so window events are delivered without artificial delay.
@@ -178,6 +191,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         ownPackageName = ownPkg,
         isRinging = isRinging,
         isAntiOversleepLocked = isAntiOversleepLocked,
+        isRequestingCameraPermission = AlarmService.isRequestingCameraPermission,
       )
     ) {
       activeBlockedWindow = true
@@ -245,9 +259,12 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   }
 
   private fun reenableIfStillLocked() {
+    if (reenableScheduledForDisconnect) return
+    if (AccessibilityController.isDeviceOwner(this)) return
     if (isLockdownActiveFast()) {
+      reenableScheduledForDisconnect = true
       AccessibilityController.scheduleReenableIfNeeded(this) {
-        AlarmService.isAlarmActive ||
+        AlarmService.isStartingOrActive() ||
           AntiOversleepManager.isLocked(applicationContext) ||
           AntiOversleepV2Manager.isActive(applicationContext)
       }
@@ -259,6 +276,15 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     monitorJob = serviceScope.launch {
       var consecutiveIdlePolls = 0
       while (isActive) {
+        if (AccessibilityController.isDeviceOwner(this@PowerMenuBlockerAccessibilityService)) {
+          removeTopShield()
+          removeShieldOverlay()
+          if (!AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)) {
+            disableSelf()
+          }
+          return@launch
+        }
+
         val isRinging = isEffectivelyRingingFast()
         val isAntiOversleepLocked =
           AntiOversleepManager.isLocked(this@PowerMenuBlockerAccessibilityService) ||
@@ -307,9 +333,15 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
           if (AccessibilityController.canDisableWhileIdle(this@PowerMenuBlockerAccessibilityService)) {
             consecutiveIdlePolls += 1
             if (consecutiveIdlePolls >= IDLE_DISABLE_CONFIRM_POLLS) {
-              AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)
-              disableSelf()
-              return@launch
+              if (!isEffectivelyRingingFast() && !isLockdownActiveFast()) {
+                val disabledViaSecureSettings =
+                  AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)
+                if (!disabledViaSecureSettings) {
+                  disableSelf()
+                }
+                return@launch
+              }
+              consecutiveIdlePolls = 0
             }
           }
           delay(IDLE_POLL_INTERVAL_MS)
@@ -615,19 +647,19 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   }
 
   private fun isEffectivelyRingingFast(): Boolean =
-    AlarmService.isAlarmActive ||
+    AlarmService.isStartingOrActive() ||
       AntiOversleepManager.isRingingFast(this) ||
       AntiOversleepV2Manager.isRingingFast(this)
 
   private fun shouldSendHomeNow(): Boolean =
     AntiOversleepSettingsBlocker.shouldSendHomeOnSettingsBlock(
-      isServiceRinging = AlarmService.isAlarmActive,
+      isServiceRinging = AlarmService.isStartingOrActive(),
       isV1Ringing = AntiOversleepManager.isRingingFast(this),
       isV2Ringing = AntiOversleepV2Manager.isRingingFast(this),
     )
 
   private fun isLockdownActiveFast(): Boolean =
-    AlarmService.isAlarmActive ||
+    AlarmService.isStartingOrActive() ||
       AntiOversleepManager.isLockedFast(this) ||
       AntiOversleepV2Manager.isActiveFast(this)
 

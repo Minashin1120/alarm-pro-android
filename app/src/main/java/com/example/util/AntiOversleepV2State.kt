@@ -137,6 +137,10 @@ data class AntiOversleepV2Session(
   val nextWakeCheckAtMillis: Long
     get() = (lastVerifiedActivityAtMillis + inactivityMillis).coerceAtMost(monitorEndsAtMillis)
 
+  /** True when remaining monitoring time is shorter than [inactivityMinutes], so monitoring will finish without another wake check. */
+  val willCompleteWithoutWakeCheck: Boolean
+    get() = lastVerifiedActivityAtMillis + inactivityMillis > monitorEndsAtMillis
+
   val isRinging: Boolean
     get() = phase == AntiOversleepV2Phase.RETRIGGER_RINGING
 
@@ -294,6 +298,12 @@ class PhysicalMotionFilter(
   }
 
   private fun registerImpulse(nowMillis: Long): Boolean {
+    if (lastImpulseAtMs > 0L && nowMillis < lastImpulseAtMs) {
+      // Defensive reset if a non-monotonic clock ever jumped backward.
+      burstStartAtMs = 0L
+      lastImpulseAtMs = 0L
+      impulseCount = 0
+    }
     if (lastImpulseAtMs > 0L && nowMillis - lastImpulseAtMs < minImpulseGapMs) {
       return false
     }
@@ -511,7 +521,7 @@ object AntiOversleepV2StateMachine {
       }
 
       AntiOversleepV2Phase.WAKE_CHECK_PENDING -> {
-        if (current.confirmDeadlineAtMillis in 1L..nowMillis) {
+        if (current.confirmDeadlineAtMillis <= 0L || current.confirmDeadlineAtMillis <= nowMillis) {
           val ringing = current.copy(
             phase = AntiOversleepV2Phase.RETRIGGER_RINGING,
             confirmDeadlineAtMillis = 0L,
@@ -593,7 +603,7 @@ object AntiOversleepV2StateMachine {
         AntiOversleepV2BootAction.TriggerReAlarmImmediately(current)
 
       AntiOversleepV2Phase.WAKE_CHECK_PENDING -> {
-        if (current.confirmDeadlineAtMillis in 1L..nowMillis) {
+        if (current.confirmDeadlineAtMillis <= 0L || current.confirmDeadlineAtMillis <= nowMillis) {
           AntiOversleepV2BootAction.TriggerReAlarmImmediately(
             current.copy(
               phase = AntiOversleepV2Phase.RETRIGGER_RINGING,

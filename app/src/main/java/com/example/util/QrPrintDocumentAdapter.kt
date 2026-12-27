@@ -26,11 +26,12 @@ import java.io.FileOutputStream
  * the bed, so "share the image to a printer" is not enough on its own.
  */
 class QrPrintDocumentAdapter(
-  private val context: Context,
+  context: Context,
   private val bitmap: Bitmap,
   private val title: String,
 ) : PrintDocumentAdapter() {
 
+  private val appContext = context.applicationContext
   private var lastAttributes: PrintAttributes? = null
 
   override fun onLayout(
@@ -58,19 +59,39 @@ class QrPrintDocumentAdapter(
     cancellationSignal: CancellationSignal,
     callback: WriteResultCallback,
   ) {
-    val attributes = lastAttributes ?: PrintAttributes.Builder().build()
-    val document = PrintedPdfDocument(context, attributes)
+    if (cancellationSignal.isCanceled) {
+      callback.onWriteCancelled()
+      return
+    }
+    val attributes = lastAttributes ?: PrintAttributes.Builder()
+      .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+      .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+      .build()
+    val document = PrintedPdfDocument(appContext, attributes)
     try {
       val page = document.startPage(0)
       drawPage(page.canvas, page.info.contentRect)
       document.finishPage(page)
 
+      if (cancellationSignal.isCanceled) {
+        callback.onWriteCancelled()
+        return
+      }
+
       FileOutputStream(destination.fileDescriptor).use { output ->
         document.writeTo(output)
       }
-      callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+      if (cancellationSignal.isCanceled) {
+        callback.onWriteCancelled()
+      } else {
+        callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+      }
     } catch (e: Exception) {
-      callback.onWriteFailed(e.message)
+      if (cancellationSignal.isCanceled) {
+        callback.onWriteCancelled()
+      } else {
+        callback.onWriteFailed(e.message)
+      }
     } finally {
       document.close()
     }
@@ -81,9 +102,11 @@ class QrPrintDocumentAdapter(
 
     val pageWidth = contentRect.width().toFloat()
     val pageHeight = contentRect.height().toFloat()
-    val qrSize = minOf(pageWidth, pageHeight) * 0.6f
+    val minSide = minOf(pageWidth, pageHeight)
+    val maxTextWidth = pageWidth * 0.92f
+    val qrSize = minSide * 0.58f
     val left = (pageWidth - qrSize) / 2f
-    val top = (pageHeight - qrSize) / 2f - qrSize * 0.09f
+    val top = ((pageHeight - qrSize) / 2f - qrSize * 0.12f).coerceAtLeast(minSide * 0.05f)
 
     val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     canvas.drawBitmap(bitmap, null, RectF(left, top, left + qrSize, top + qrSize), bitmapPaint)
@@ -91,28 +114,35 @@ class QrPrintDocumentAdapter(
     val captionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.BLACK
       textAlign = Paint.Align.CENTER
-      textSize = pageWidth * 0.05f
+      textSize = minSide * 0.045f
       isFakeBoldText = true
     }
-    val captionBaseline = top + qrSize + captionPaint.textSize * 1.7f
+    fitTextSize(captionPaint, title, maxTextWidth)
+    val captionBaseline = top + qrSize + captionPaint.textSize * 1.6f
     canvas.drawText(title, pageWidth / 2f, captionBaseline, captionPaint)
 
+    val line1 = "How to use / ベッドから離れた場所（洗面所など）に貼ってください"
+    val line2 = "アラーム解除時にこのQRコードをスキャンします。他人に見せないでください。"
     val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.DKGRAY
       textAlign = Paint.Align.CENTER
-      textSize = pageWidth * 0.034f
+      textSize = minSide * 0.028f
     }
-    canvas.drawText(
-      "How to use / ベッドから離れた場所（洗面所など）に貼ってください",
-      pageWidth / 2f,
-      captionBaseline + notePaint.textSize * 2f,
-      notePaint,
-    )
-    canvas.drawText(
-      "アラーム解除時にこのQRコードをスキャンします。他人に見せないでください。",
-      pageWidth / 2f,
-      captionBaseline + notePaint.textSize * 3.6f,
-      notePaint,
-    )
+    fitTextSize(notePaint, line1, maxTextWidth)
+    fitTextSize(notePaint, line2, maxTextWidth)
+
+    val lineGap = notePaint.textSize * 1.65f
+    val line1Baseline = captionBaseline + notePaint.textSize * 2.0f
+    val line2Baseline = (line1Baseline + lineGap).coerceAtMost(pageHeight - notePaint.textSize * 0.6f)
+    canvas.drawText(line1, pageWidth / 2f, line1Baseline, notePaint)
+    canvas.drawText(line2, pageWidth / 2f, line2Baseline, notePaint)
+  }
+
+  private fun fitTextSize(paint: Paint, text: String, maxWidth: Float) {
+    if (maxWidth <= 0f || text.isEmpty()) return
+    val measured = paint.measureText(text)
+    if (measured > maxWidth) {
+      paint.textSize = (paint.textSize * (maxWidth / measured)).coerceAtLeast(8f)
+    }
   }
 }

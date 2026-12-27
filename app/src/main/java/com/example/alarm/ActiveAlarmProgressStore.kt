@@ -70,6 +70,7 @@ object ActiveAlarmProgressKey {
  */
 object ActiveAlarmProgressResolver {
   const val DEFAULT_MAX_AGE_MILLIS: Long = 3L * 60L * 60L * 1000L
+  const val MAX_BACKWARD_CLOCK_SKEW_MILLIS: Long = 60_000L
 
   fun resolveInitialProgress(
     saved: ActiveAlarmProgress?,
@@ -80,7 +81,7 @@ object ActiveAlarmProgressResolver {
     if (saved == null || currentKey.isBlank()) return null
     if (saved.progressKey != currentKey) return null
     val age = nowMillis - saved.updatedAtMillis
-    if (age < 0L || age > maxAgeMillis) return null
+    if (age < -MAX_BACKWARD_CLOCK_SKEW_MILLIS || age > maxAgeMillis) return null
     return saved
   }
 }
@@ -117,7 +118,7 @@ object ActiveAlarmProgressStore {
         .putBoolean(KEY_QR_VERIFIED, progress.isQrVerified)
         .putBoolean(KEY_SCANNER_OPEN, progress.isScannerOpen)
         .putLong(KEY_UPDATED_AT, progress.updatedAtMillis)
-        .apply()
+        .commit()
     } catch (_: Exception) {
     }
   }
@@ -179,7 +180,7 @@ object ActiveAlarmProgressStore {
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .clear()
-        .apply()
+        .commit()
     } catch (_: Exception) {
     }
   }

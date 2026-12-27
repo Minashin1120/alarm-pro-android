@@ -71,13 +71,16 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
 
   private fun isAppLocked(): Boolean {
     val app = getApplication<Application>()
-    return AntiOversleepManager.isLocked(app) || AntiOversleepV2Manager.isActive(app)
+    return AlarmService.isStartingOrActive() ||
+      AntiOversleepManager.isLocked(app) ||
+      AntiOversleepV2Manager.isActive(app)
   }
 
   fun saveAlarm(alarm: AlarmEntity) {
     if (isAppLocked()) return
     val app = getApplication<Application>()
     viewModelScope.launch {
+      if (isAppLocked()) return@launch
       if (alarm.isAntiDoze) {
         // Anti-doze rules are never scheduled ahead of time; adding a new rule starts it now.
         if (alarm.id == 0L) {
@@ -85,7 +88,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
           val newId = repository.insert(toInsert)
           val saved = toInsert.copy(id = newId)
           AlarmScheduler.cancelAlarm(app, saved)
-          if (!AlarmService.isAlarmActive) {
+          if (!isAppLocked()) {
             AntiOversleepV2Manager.startFromAntiDozeTrigger(app, saved)
           }
         } else {
@@ -117,11 +120,12 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
     if (isAppLocked()) return
     val app = getApplication<Application>()
     viewModelScope.launch {
+      if (isAppLocked()) return@launch
       if (alarm.isAntiDoze) {
         val updated = alarm.copy(isEnabled = enabled, daysOfWeek = 0)
         repository.update(updated)
         AlarmScheduler.cancelAlarm(app, updated)
-        if (enabled && !AlarmService.isAlarmActive) {
+        if (enabled && !isAppLocked()) {
           AntiOversleepV2Manager.startFromAntiDozeTrigger(app, updated)
         }
         return@launch
@@ -139,6 +143,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   fun deleteAlarm(alarm: AlarmEntity) {
     if (isAppLocked()) return
     viewModelScope.launch {
+      if (isAppLocked()) return@launch
       AlarmScheduler.cancelAlarm(getApplication(), alarm)
       repository.delete(alarm)
     }
@@ -148,6 +153,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
     if (isAppLocked()) return
     val app = getApplication<Application>()
     viewModelScope.launch {
+      if (isAppLocked()) return@launch
       if (alarm.isAntiDoze) {
         // Restore without immediately locking the user into monitoring or scheduling a future time.
         val restored = alarm.copy(isEnabled = false, daysOfWeek = 0)
@@ -164,14 +170,21 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun testAlarm(context: Context, alarm: AlarmEntity) {
-    if (isAppLocked() || AlarmService.isStartingOrActive()) return
+    if (isAppLocked()) return
     val triggerId = AlarmScheduler.nextTriggerId()
-    AlarmService.markStartRequested(triggerId)
-    // Immediate test: Start service and launch ActiveAlarmActivity
+    val testAlarmId = AlarmScheduler.IMMEDIATE_TEST_ALARM_ID
+    AlarmService.markStartRequested(
+      triggerId = triggerId,
+      alarmId = testAlarmId,
+      qrRequired = alarm.qrRequired,
+      isTestAlarm = true,
+    )
+    // Immediate test: Start service and launch ActiveAlarmActivity with a dedicated test ID so it
+    // never collides with or swallows a real scheduled alarm sharing alarm.id.
     val serviceIntent = Intent(context, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
-      putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarm.id)
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, testAlarmId)
       putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${alarm.label} (テスト鳴動)")
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, alarm.difficulty)
       putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, alarm.requiredCorrectCount)
@@ -184,10 +197,14 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      context.startForegroundService(serviceIntent)
-    } else {
-      context.startService(serviceIntent)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        context.startForegroundService(serviceIntent)
+      } else {
+        context.startService(serviceIntent)
+      }
+    } catch (_: Exception) {
+      AlarmService.clearStartRequested(triggerId)
     }
 
     val activityIntent = Intent(context, ActiveAlarmActivity::class.java).apply {
@@ -196,32 +213,36 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
               Intent.FLAG_ACTIVITY_SINGLE_TOP
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
       putExtra(AlarmScheduler.EXTRA_IS_FOCUS_RECLAIM, false)
-      putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarm.id)
+      putExtra(AlarmScheduler.EXTRA_ALARM_ID, testAlarmId)
       putExtra(AlarmScheduler.EXTRA_ALARM_LABEL, "${alarm.label} (テスト鳴動)")
       putExtra(AlarmScheduler.EXTRA_DIFFICULTY, alarm.difficulty)
       putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, alarm.requiredCorrectCount)
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, alarm.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, alarm.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, alarm.vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, alarm.qrRequired)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_SESSION_ID, 0L)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_STEP, -1)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
-    context.startActivity(activityIntent)
+    try {
+      context.startActivity(activityIntent)
+    } catch (_: Exception) {
+    }
   }
 
   fun testLockScreenAlarm(context: Context, alarm: AlarmEntity) {
-    if (isAppLocked() || AlarmService.isAlarmActive) return
+    if (isAppLocked()) return
     AlarmScheduler.scheduleLockScreenTest(context, alarm, 5)
   }
 
   fun testAntiOversleepV2WakeCheck(context: Context, alarm: AlarmEntity) {
-    if (isAppLocked() || AlarmService.isAlarmActive) return
+    if (isAppLocked()) return
     AntiOversleepV2Manager.scheduleTestWakeCheck(context, alarm, 5)
   }
 
   fun startAntiDozeNow(context: Context, alarm: AlarmEntity) {
-    if (isAppLocked() || AlarmService.isAlarmActive) return
+    if (isAppLocked()) return
     AntiOversleepV2Manager.startFromAntiDozeTrigger(context, alarm)
   }
 }

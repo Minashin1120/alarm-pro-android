@@ -14,6 +14,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -52,9 +53,17 @@ object AntiOversleepV2Manager {
   private const val HEADPHONE_ALERT_SAMPLE_RATE = 44_100
   private const val HEADPHONE_ALERT_PEAK_AMPLITUDE = 0.25f
 
+  private val stateLock = Any()
+  private val alertTrackLock = Any()
   private val alertSoundGeneration = AtomicInteger(0)
   @Volatile
   private var activeAlertTrack: AudioTrack? = null
+
+  sealed class WakeCheckConfirmResult {
+    data class Confirmed(val session: AntiOversleepV2Session) : WakeCheckConfirmResult()
+    data object Completed : WakeCheckConfirmResult()
+    data object AlreadyExpiredOrInactive : WakeCheckConfirmResult()
+  }
 
   private const val EVALUATE_TICK_REQUEST_CODE = 889101
   private const val CONFIRM_TIMEOUT_REQUEST_CODE = 889102
@@ -105,29 +114,42 @@ object AntiOversleepV2Manager {
   private var cachedRingingFlag: Boolean? = null
 
   @Volatile
-  private var lastMonitorRestartAtMillis: Long = 0L
+  private var lastMonitorRestartAtElapsedMs: Long = 0L
 
   @Volatile
-  private var lastRetriggerResumeAtMillis: Long = 0L
+  private var lastRetriggerResumeAtElapsedMs: Long = 0L
 
-  @Synchronized
   fun getActiveSession(context: Context): AntiOversleepV2Session? {
     val appContext = context.applicationContext
-    val session = readStoredSession(appContext)
-    if (session == null) {
-      cachedActiveFlag = false
-      cachedRingingFlag = false
+    var staleClearKeyguard: Boolean? = null
+    val active = synchronized(stateLock) {
+      val session = readStoredSession(appContext)
+      if (session == null) {
+        cachedActiveFlag = false
+        cachedRingingFlag = false
+        return@synchronized null
+      }
+      val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
+      val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
+      if (AntiOversleepV2StateMachine.shouldDiscardStaleSession(session, currentBoot, resumeEnabled)) {
+        clearStoredSessionLocked(appContext)
+        staleClearKeyguard = session.isRinging
+        return@synchronized null
+      }
+      cachedActiveFlag = true
+      cachedRingingFlag = session.isRinging
+      session
+    }
+    val clearKeyguard = staleClearKeyguard
+    if (clearKeyguard != null) {
+      cleanupAfterFinish(appContext)
+      RebootRecoveryManager.cleanupInterruptedAlarmArtifacts(
+        context = appContext,
+        clearKeyguardLock = clearKeyguard,
+      )
       return null
     }
-    val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
-    val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
-    if (AntiOversleepV2StateMachine.shouldDiscardStaleSession(session, currentBoot, resumeEnabled)) {
-      abortSessionAfterReboot(appContext, clearKeyguardLock = session.isRinging)
-      return null
-    }
-    cachedActiveFlag = true
-    cachedRingingFlag = session.isRinging
-    return session
+    return active
   }
 
   /**
@@ -154,7 +176,6 @@ object AntiOversleepV2Manager {
 
   fun isRinging(context: Context): Boolean = getActiveSession(context)?.isRinging == true
 
-  @Synchronized
   fun startFromAlarmDismissal(
     context: Context,
     sourceAlarmId: Long,
@@ -168,7 +189,7 @@ object AntiOversleepV2Manager {
     inactivityMinutes: Int,
     confirmSeconds: Int,
     monitorMinutes: Int,
-  ): AntiOversleepV2Session {
+  ): AntiOversleepV2Session? {
     return startSessionInternal(
       context = context,
       sourceAlarmId = sourceAlarmId,
@@ -191,11 +212,10 @@ object AntiOversleepV2Manager {
    * Reuses the exact same monitoring service, wake-check warning, and alarm trigger pipeline
    * as Anti-Oversleep v2.
    */
-  @Synchronized
   fun startFromAntiDozeTrigger(
     context: Context,
     alarm: AlarmEntity,
-  ): AntiOversleepV2Session {
+  ): AntiOversleepV2Session? {
     return startSessionInternal(
       context = context,
       sourceAlarmId = alarm.id,
@@ -213,7 +233,6 @@ object AntiOversleepV2Manager {
     )
   }
 
-  @Synchronized
   fun startFromAntiDozeTrigger(
     context: Context,
     sourceAlarmId: Long,
@@ -227,7 +246,7 @@ object AntiOversleepV2Manager {
     inactivityMinutes: Int,
     confirmSeconds: Int,
     monitorMinutes: Int,
-  ): AntiOversleepV2Session {
+  ): AntiOversleepV2Session? {
     return startSessionInternal(
       context = context,
       sourceAlarmId = sourceAlarmId,
@@ -259,27 +278,42 @@ object AntiOversleepV2Manager {
     confirmSeconds: Int,
     monitorMinutes: Int,
     mode: ActivityMonitorMode,
-  ): AntiOversleepV2Session {
+  ): AntiOversleepV2Session? {
     val appContext = context.applicationContext
-    val now = System.currentTimeMillis()
-    val session = AntiOversleepV2StateMachine.startSession(
-      sessionId = now.coerceAtLeast(1L),
-      sourceAlarmId = sourceAlarmId,
-      label = label,
-      difficulty = difficulty,
-      requiredCorrectCount = requiredCorrectCount,
-      useDeviceVolume = useDeviceVolume,
-      volumePercent = volumePercent,
-      vibrate = vibrate,
-      qrRequired = qrRequired,
-      inactivityMinutes = inactivityMinutes,
-      confirmSeconds = confirmSeconds,
-      monitorMinutes = monitorMinutes,
-      nowMillis = now,
-      bootCount = RebootRecoveryManager.currentBootCount(appContext),
-      mode = mode,
-    )
-    persistSession(appContext, session)
+    // Never start a concurrent v2 session while an anti-oversleep v1 session is locked.
+    if (AntiOversleepManager.isLocked(appContext)) return null
+
+    var createdNew = false
+    val session = synchronized(stateLock) {
+      val existing = readActiveCurrentBootSessionLocked(appContext)
+      if (existing != null) {
+        return@synchronized existing
+      }
+      val now = System.currentTimeMillis()
+      val fresh = AntiOversleepV2StateMachine.startSession(
+        sessionId = now.coerceAtLeast(1L),
+        sourceAlarmId = sourceAlarmId,
+        label = label,
+        difficulty = difficulty,
+        requiredCorrectCount = requiredCorrectCount,
+        useDeviceVolume = useDeviceVolume,
+        volumePercent = volumePercent,
+        vibrate = vibrate,
+        qrRequired = qrRequired,
+        inactivityMinutes = inactivityMinutes,
+        confirmSeconds = confirmSeconds,
+        monitorMinutes = monitorMinutes,
+        nowMillis = now,
+        bootCount = RebootRecoveryManager.currentBootCount(appContext),
+        mode = mode,
+      )
+      persistSessionLocked(appContext, fresh)
+      createdNew = true
+      fresh
+    }
+    if (!createdNew) return session
+
+    cancelTestWakeCheckAlarm(appContext)
     cancelWakeCheckNotification(appContext)
     cancelConfirmTimeoutAlarm(appContext)
     scheduleEvaluateTickAlarm(appContext, session.nextWakeCheckAtMillis, force = true)
@@ -288,52 +322,58 @@ object AntiOversleepV2Manager {
     return session
   }
 
-  @Synchronized
   fun recordPhysicalActivity(
     context: Context,
     isSoftwareCurrentlyInteractiveUnlocked: Boolean,
     nowMillis: Long = System.currentTimeMillis(),
   ): AntiOversleepV2Session? {
     val appContext = context.applicationContext
-    val current = getActiveSession(appContext) ?: return null
-    if (current.phase != AntiOversleepV2Phase.MONITORING) return current
-
-    val updated = AntiOversleepV2StateMachine.recordPhysicalActivity(
-      current = current,
-      nowMillis = nowMillis,
-      isSoftwareCurrentlyInteractiveUnlocked = isSoftwareCurrentlyInteractiveUnlocked,
-    ) ?: return null
-
-    if (updated != current) {
-      persistSession(appContext, updated)
-      if (updated.lastVerifiedActivityAtMillis != current.lastVerifiedActivityAtMillis) {
-        scheduleEvaluateTickAlarm(appContext, updated.nextWakeCheckAtMillis, force = false)
-        AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = false)
+    var verifiedChanged = false
+    val updated = synchronized(stateLock) {
+      val current = readActiveCurrentBootSessionLocked(appContext) ?: return@synchronized null
+      if (current.phase != AntiOversleepV2Phase.MONITORING) return@synchronized current
+      val next = AntiOversleepV2StateMachine.recordPhysicalActivity(
+        current = current,
+        nowMillis = nowMillis,
+        isSoftwareCurrentlyInteractiveUnlocked = isSoftwareCurrentlyInteractiveUnlocked,
+      ) ?: return@synchronized null
+      if (next != current) {
+        persistSessionLocked(appContext, next)
+        verifiedChanged = next.lastVerifiedActivityAtMillis != current.lastVerifiedActivityAtMillis
       }
+      next
+    } ?: return null
+
+    if (verifiedChanged) {
+      scheduleEvaluateTickAlarm(appContext, updated.nextWakeCheckAtMillis, force = false)
+      AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = false)
     }
     return updated
   }
 
-  @Synchronized
   fun recordSoftwareActivity(
     context: Context,
     nowMillis: Long = System.currentTimeMillis(),
   ): AntiOversleepV2Session? {
     val appContext = context.applicationContext
-    val current = getActiveSession(appContext) ?: return null
-    if (current.phase != AntiOversleepV2Phase.MONITORING) return current
-
-    val updated = AntiOversleepV2StateMachine.recordSoftwareActivity(
-      current = current,
-      nowMillis = nowMillis,
-    ) ?: return null
-
-    if (updated != current) {
-      persistSession(appContext, updated)
-      if (updated.lastVerifiedActivityAtMillis != current.lastVerifiedActivityAtMillis) {
-        scheduleEvaluateTickAlarm(appContext, updated.nextWakeCheckAtMillis, force = false)
-        AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = false)
+    var verifiedChanged = false
+    val updated = synchronized(stateLock) {
+      val current = readActiveCurrentBootSessionLocked(appContext) ?: return@synchronized null
+      if (current.phase != AntiOversleepV2Phase.MONITORING) return@synchronized current
+      val next = AntiOversleepV2StateMachine.recordSoftwareActivity(
+        current = current,
+        nowMillis = nowMillis,
+      ) ?: return@synchronized null
+      if (next != current) {
+        persistSessionLocked(appContext, next)
+        verifiedChanged = next.lastVerifiedActivityAtMillis != current.lastVerifiedActivityAtMillis
       }
+      next
+    } ?: return null
+
+    if (verifiedChanged) {
+      scheduleEvaluateTickAlarm(appContext, updated.nextWakeCheckAtMillis, force = false)
+      AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = false)
     }
     return updated
   }
@@ -343,50 +383,115 @@ object AntiOversleepV2Manager {
    * Clears [lastScheduledEvaluateAtMillis] first because the OS alarm has just been consumed,
    * guaranteeing that [evaluateAndAdvance] will reschedule the next tick if still monitoring.
    */
-  @Synchronized
   fun onEvaluateTickAlarmFired(
     context: Context,
     nowMillis: Long = System.currentTimeMillis(),
   ): AntiOversleepV2TickResult {
     lastScheduledEvaluateAtMillis = 0L
-    return evaluateAndAdvance(context, nowMillis)
+    return evaluateAndAdvance(context, nowMillis, bypassRetriggerCooldown = false)
+  }
+
+  /**
+   * Called by [AntiOversleepV2Receiver] when `ACTION_V2_CONFIRM_TIMEOUT` fires with an OS
+   * `setAlarmClock` FGS exemption. Bypasses the re-trigger resume cooldown when AlarmService is
+   * not yet ringing so a 1-second FGS fallback alarm is never wasted.
+   */
+  fun onConfirmTimeoutAlarmFired(
+    context: Context,
+    nowMillis: Long = System.currentTimeMillis(),
+  ): AntiOversleepV2TickResult {
+    return evaluateAndAdvance(context, nowMillis, bypassRetriggerCooldown = true)
   }
 
   /**
    * Evaluates the current v2 session against wall-clock time and performs any state transition
    * (wake check warning, re-alarm trigger, or clean completion).
+   *
+   * All UI/service/lockdown side effects run outside [stateLock] to prevent AB-BA deadlocks with
+   * the main thread (`WakeCheckOverlayController.show()`) and [AntiOversleepLockdownController].
    */
-  @Synchronized
   fun evaluateAndAdvance(
     context: Context,
     nowMillis: Long = System.currentTimeMillis(),
+    bypassRetriggerCooldown: Boolean = false,
   ): AntiOversleepV2TickResult {
     val appContext = context.applicationContext
-    val current = getActiveSession(appContext)
-    if (current == null) {
-      stopMonitorService(appContext)
+    val nowElapsed = SystemClock.elapsedRealtime()
+    var staleClearKeyguard: Boolean? = null
+    var shouldLaunchRetrigger = false
+
+    val result: AntiOversleepV2TickResult = synchronized(stateLock) {
+      val stored = readStoredSession(appContext)
+      if (stored == null) {
+        cachedActiveFlag = false
+        cachedRingingFlag = false
+        return@synchronized AntiOversleepV2TickResult.Completed
+      }
+      val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
+      val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
+      if (AntiOversleepV2StateMachine.shouldDiscardStaleSession(stored, currentBoot, resumeEnabled)) {
+        clearStoredSessionLocked(appContext)
+        staleClearKeyguard = stored.isRinging
+        return@synchronized AntiOversleepV2TickResult.Completed
+      }
+
+      val eval = AntiOversleepV2StateMachine.evaluateTick(stored, nowMillis)
+      when (eval) {
+        is AntiOversleepV2TickResult.Continue -> {
+          if (stored.phase == AntiOversleepV2Phase.RETRIGGER_RINGING) {
+            val canAttempt = if (bypassRetriggerCooldown) {
+              !AlarmService.isAlarmActive
+            } else {
+              !AlarmService.isStartingOrActive(nowMillis) &&
+                (nowElapsed - lastRetriggerResumeAtElapsedMs >= RETRIGGER_RESUME_COOLDOWN_MS ||
+                  lastRetriggerResumeAtElapsedMs == 0L)
+            }
+            if (canAttempt) {
+              lastRetriggerResumeAtElapsedMs = nowElapsed
+              shouldLaunchRetrigger = true
+            }
+          }
+        }
+        is AntiOversleepV2TickResult.TriggerWakeCheck -> {
+          persistSessionLocked(appContext, eval.session)
+        }
+        is AntiOversleepV2TickResult.TriggerReAlarm -> {
+          persistSessionLocked(appContext, eval.session)
+          lastRetriggerResumeAtElapsedMs = nowElapsed
+          shouldLaunchRetrigger = true
+        }
+        AntiOversleepV2TickResult.Completed -> {
+          clearStoredSessionLocked(appContext)
+        }
+      }
+      eval
+    }
+
+    val clearKeyguard = staleClearKeyguard
+    if (clearKeyguard != null) {
+      cleanupAfterFinish(appContext)
+      RebootRecoveryManager.cleanupInterruptedAlarmArtifacts(
+        context = appContext,
+        clearKeyguardLock = clearKeyguard,
+      )
       return AntiOversleepV2TickResult.Completed
     }
 
-    val result = AntiOversleepV2StateMachine.evaluateTick(current, nowMillis)
     when (result) {
       is AntiOversleepV2TickResult.Continue -> {
+        val current = result.session
         when (current.phase) {
           AntiOversleepV2Phase.MONITORING -> {
             scheduleEvaluateTickAlarm(appContext, current.nextWakeCheckAtMillis, force = false)
-            ensureMonitorServiceAlive(appContext, nowMillis)
+            ensureMonitorServiceAlive(appContext, nowElapsed)
           }
 
           AntiOversleepV2Phase.WAKE_CHECK_PENDING -> {
-            ensureMonitorServiceAlive(appContext, nowMillis)
+            ensureMonitorServiceAlive(appContext, nowElapsed)
           }
 
           AntiOversleepV2Phase.RETRIGGER_RINGING -> {
-            // Self-heal if AlarmService died or failed to start while in RETRIGGER_RINGING.
-            if (!AlarmService.isStartingOrActive(nowMillis) &&
-              nowMillis - lastRetriggerResumeAtMillis >= RETRIGGER_RESUME_COOLDOWN_MS
-            ) {
-              lastRetriggerResumeAtMillis = nowMillis
+            if (shouldLaunchRetrigger) {
               launchRetriggerAlarm(appContext, current, bringToFrontIfAlreadyForeground = false)
             }
           }
@@ -394,102 +499,150 @@ object AntiOversleepV2Manager {
       }
 
       is AntiOversleepV2TickResult.TriggerWakeCheck -> {
-        persistSession(appContext, result.session)
         cancelEvaluateTickAlarm(appContext)
         scheduleConfirmTimeoutAlarm(appContext, result.session.confirmDeadlineAtMillis)
-        ensureMonitorServiceAlive(appContext, nowMillis)
+        ensureMonitorServiceAlive(appContext, nowElapsed)
         AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = true)
         dispatchWakeCheckWarning(appContext, result.session, isTest = false)
       }
 
       is AntiOversleepV2TickResult.TriggerReAlarm -> {
-        persistSession(appContext, result.session)
         cancelEvaluateTickAlarm(appContext)
         cancelConfirmTimeoutAlarm(appContext)
         cancelWakeCheckNotification(appContext)
         AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = true)
-        lastRetriggerResumeAtMillis = nowMillis
         launchRetriggerAlarm(appContext, result.session)
       }
 
       AntiOversleepV2TickResult.Completed -> {
-        finishAndClearSession(appContext)
+        cleanupAfterFinish(appContext)
       }
     }
     return result
   }
 
-  private fun ensureMonitorServiceAlive(appContext: Context, nowMillis: Long) {
+  private fun ensureMonitorServiceAlive(appContext: Context, nowElapsedMs: Long) {
     if (AntiOversleepV2MonitorService.isRunning) return
-    if (nowMillis - lastMonitorRestartAtMillis < MONITOR_RESTART_COOLDOWN_MS) return
-    lastMonitorRestartAtMillis = nowMillis
+    if (lastMonitorRestartAtElapsedMs > 0L &&
+      nowElapsedMs - lastMonitorRestartAtElapsedMs < MONITOR_RESTART_COOLDOWN_MS
+    ) {
+      return
+    }
+    lastMonitorRestartAtElapsedMs = nowElapsedMs
     startMonitorService(appContext)
+  }
+
+  /**
+   * Called when the user taps the confirmation button on [WakeCheckActivity] or
+   * [WakeCheckOverlayController] in time. Never mutates state or cancels alarms if the session
+   * has already expired into `RETRIGGER_RINGING` or ended.
+   */
+  fun confirmAwakeDetailed(
+    context: Context,
+    sessionId: Long? = null,
+    nowMillis: Long = System.currentTimeMillis(),
+  ): WakeCheckConfirmResult {
+    val appContext = context.applicationContext
+    val outcome = synchronized(stateLock) {
+      val current = readActiveCurrentBootSessionLocked(appContext)
+        ?: return@synchronized WakeCheckConfirmResult.AlreadyExpiredOrInactive
+      if (sessionId != null && sessionId > 0L && current.sessionId != sessionId) {
+        return@synchronized WakeCheckConfirmResult.AlreadyExpiredOrInactive
+      }
+      if (current.phase != AntiOversleepV2Phase.WAKE_CHECK_PENDING) {
+        return@synchronized WakeCheckConfirmResult.AlreadyExpiredOrInactive
+      }
+
+      val next = AntiOversleepV2StateMachine.onWakeCheckConfirmed(current, nowMillis)
+      if (next == null) {
+        clearStoredSessionLocked(appContext)
+        WakeCheckConfirmResult.Completed
+      } else {
+        persistSessionLocked(appContext, next)
+        WakeCheckConfirmResult.Confirmed(next)
+      }
+    }
+
+    when (outcome) {
+      WakeCheckConfirmResult.AlreadyExpiredOrInactive -> Unit
+      WakeCheckConfirmResult.Completed -> {
+        cleanupAfterFinish(appContext)
+      }
+      is WakeCheckConfirmResult.Confirmed -> {
+        cancelConfirmTimeoutAlarm(appContext)
+        cancelWakeCheckNotification(appContext)
+        scheduleEvaluateTickAlarm(appContext, outcome.session.nextWakeCheckAtMillis, force = true)
+        AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = true)
+        startMonitorService(appContext)
+      }
+    }
+    return outcome
   }
 
   /**
    * Called when the user taps the confirmation button on [WakeCheckActivity] in time.
    */
-  @Synchronized
   fun confirmAwake(
     context: Context,
     sessionId: Long? = null,
     nowMillis: Long = System.currentTimeMillis(),
   ): AntiOversleepV2Session? {
-    val appContext = context.applicationContext
-    val current = getActiveSession(appContext) ?: return null
-    if (sessionId != null && sessionId > 0L && current.sessionId != sessionId) return current
-
-    val next = AntiOversleepV2StateMachine.onWakeCheckConfirmed(current, nowMillis)
-    cancelConfirmTimeoutAlarm(appContext)
-    cancelWakeCheckNotification(appContext)
-
-    if (next == null) {
-      finishAndClearSession(appContext)
-      return null
+    return when (val result = confirmAwakeDetailed(context, sessionId, nowMillis)) {
+      is WakeCheckConfirmResult.Confirmed -> result.session
+      WakeCheckConfirmResult.Completed -> null
+      WakeCheckConfirmResult.AlreadyExpiredOrInactive -> getActiveSession(context)
     }
-
-    persistSession(appContext, next)
-    scheduleEvaluateTickAlarm(appContext, next.nextWakeCheckAtMillis, force = true)
-    AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = true)
-    startMonitorService(appContext)
-    return next
   }
 
   /**
    * Called when the confirmation deadline expires without a tap (either from [WakeCheckActivity],
    * [AntiOversleepV2MonitorService], or [AntiOversleepV2Receiver]).
    */
-  @Synchronized
   fun triggerReAlarmNow(
     context: Context,
     sessionId: Long? = null,
   ) {
     val appContext = context.applicationContext
-    val current = getActiveSession(appContext) ?: return
-    if (sessionId != null && sessionId > 0L && current.sessionId != sessionId) return
+    var sessionToLaunch: AntiOversleepV2Session? = null
+    var transitionedFromPending = false
 
-    when (current.phase) {
-      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> {
-        val ringing = current.copy(
-          phase = AntiOversleepV2Phase.RETRIGGER_RINGING,
-          confirmDeadlineAtMillis = 0L,
-          retriggerCount = current.retriggerCount + 1,
-        )
-        persistSession(appContext, ringing)
-        cancelEvaluateTickAlarm(appContext)
-        cancelConfirmTimeoutAlarm(appContext)
-        cancelWakeCheckNotification(appContext)
-        AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = true)
-        launchRetriggerAlarm(appContext, ringing)
-      }
+    synchronized(stateLock) {
+      val current = readActiveCurrentBootSessionLocked(appContext) ?: return
+      if (sessionId != null && sessionId > 0L && current.sessionId != sessionId) return
 
-      AntiOversleepV2Phase.RETRIGGER_RINGING -> {
-        if (!AlarmService.isStartingOrActive()) {
-          launchRetriggerAlarm(appContext, current, bringToFrontIfAlreadyForeground = false)
+      when (current.phase) {
+        AntiOversleepV2Phase.WAKE_CHECK_PENDING -> {
+          val ringing = current.copy(
+            phase = AntiOversleepV2Phase.RETRIGGER_RINGING,
+            confirmDeadlineAtMillis = 0L,
+            retriggerCount = current.retriggerCount + 1,
+          )
+          persistSessionLocked(appContext, ringing)
+          lastRetriggerResumeAtElapsedMs = SystemClock.elapsedRealtime()
+          sessionToLaunch = ringing
+          transitionedFromPending = true
         }
-      }
 
-      AntiOversleepV2Phase.MONITORING -> Unit
+        AntiOversleepV2Phase.RETRIGGER_RINGING -> {
+          if (!AlarmService.isStartingOrActive()) {
+            lastRetriggerResumeAtElapsedMs = SystemClock.elapsedRealtime()
+            sessionToLaunch = current
+          }
+        }
+
+        AntiOversleepV2Phase.MONITORING -> Unit
+      }
+    }
+
+    val target = sessionToLaunch ?: return
+    if (transitionedFromPending) {
+      cancelEvaluateTickAlarm(appContext)
+      cancelConfirmTimeoutAlarm(appContext)
+      cancelWakeCheckNotification(appContext)
+      AntiOversleepV2MonitorService.requestNotificationRefresh(immediate = true)
+      launchRetriggerAlarm(appContext, target)
+    } else {
+      launchRetriggerAlarm(appContext, target, bringToFrontIfAlreadyForeground = false)
     }
   }
 
@@ -497,47 +650,76 @@ object AntiOversleepV2Manager {
    * Called from [ActiveAlarmActivity] when the user completes math (+ QR) and dismisses a
    * v2 re-triggered alarm. Resumes active physical + software monitoring.
    */
-  @Synchronized
   fun handleRetriggerAlarmDismissed(
     context: Context,
     sessionId: Long,
     nowMillis: Long = System.currentTimeMillis(),
   ): AntiOversleepV2Session? {
     val appContext = context.applicationContext
-    val current = getActiveSession(appContext) ?: return null
-    val resumed = AntiOversleepV2StateMachine.onRetriggerAlarmDismissed(
-      current = current,
-      dismissedSessionId = sessionId,
-      nowMillis = nowMillis,
-    )
-    if (resumed == null) {
-      finishAndClearSession(appContext)
+    var completed = false
+    val resumed = synchronized(stateLock) {
+      val current = readActiveCurrentBootSessionLocked(appContext) ?: return@synchronized null
+      val next = AntiOversleepV2StateMachine.onRetriggerAlarmDismissed(
+        current = current,
+        dismissedSessionId = sessionId,
+        nowMillis = nowMillis,
+      )
+      if (next == null) {
+        clearStoredSessionLocked(appContext)
+        completed = true
+        null
+      } else {
+        persistSessionLocked(appContext, next)
+        next
+      }
+    }
+
+    if (completed) {
+      cleanupAfterFinish(appContext)
       return null
     }
-    persistSession(appContext, resumed)
+    val next = resumed ?: return null
     cancelConfirmTimeoutAlarm(appContext)
     cancelWakeCheckNotification(appContext)
-    scheduleEvaluateTickAlarm(appContext, resumed.nextWakeCheckAtMillis, force = true)
+    scheduleEvaluateTickAlarm(appContext, next.nextWakeCheckAtMillis, force = true)
     AntiOversleepLockdownController.syncWithSession(appContext)
     startMonitorService(appContext)
-    return resumed
+    return next
   }
 
-  @Synchronized
   fun resumePendingWakeCheck(context: Context) {
     val appContext = context.applicationContext
     val session = getActiveSession(appContext) ?: return
     if (session.phase == AntiOversleepV2Phase.WAKE_CHECK_PENDING) {
       val now = System.currentTimeMillis()
-      if (session.confirmDeadlineAtMillis in 1L..now) {
+      if (session.confirmDeadlineAtMillis <= 0L || session.confirmDeadlineAtMillis <= now) {
         triggerReAlarmNow(appContext, session.sessionId)
       } else {
+        WakeCheckOverlayController.dismiss(appContext)
         launchWakeCheckActivity(appContext, session, isTest = false, triggerVibration = false)
       }
     }
   }
 
-  @Synchronized
+  /**
+   * Promotes a floating wake-check overlay (which is hidden behind the lock screen on Android 8+)
+   * to full-screen [WakeCheckActivity] + full-screen intent notification when the screen turns off.
+   */
+  fun promoteOverlayToFullScreenWakeCheckIfNeeded(context: Context) {
+    val appContext = context.applicationContext
+    if (!WakeCheckOverlayController.isShowing) return
+    val session = getActiveSession(appContext) ?: return
+    if (session.phase != AntiOversleepV2Phase.WAKE_CHECK_PENDING) return
+    WakeCheckOverlayController.dismiss(appContext)
+    showWakeCheckFullScreenNotification(
+      appContext,
+      session,
+      isTest = false,
+      useFullScreenIntent = true,
+    )
+    launchWakeCheckActivity(appContext, session, isTest = false, triggerVibration = false)
+  }
+
   fun resumeRingingAlarm(context: Context) {
     val appContext = context.applicationContext
     val session = getActiveSession(appContext) ?: return
@@ -546,28 +728,65 @@ object AntiOversleepV2Manager {
     }
   }
 
-  @Synchronized
   fun recoverAfterBoot(context: Context) {
     val appContext = context.applicationContext
-    val session = readStoredSession(appContext)
-    if (session == null) {
+    val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
+    var actionToExecute: AntiOversleepV2BootAction? = null
+    var clearKeyguardOnDiscard = false
+    var currentBootSession: AntiOversleepV2Session? = null
+
+    synchronized(stateLock) {
+      val session = readStoredSession(appContext)
+      if (session == null) {
+        cachedActiveFlag = false
+        cachedRingingFlag = false
+        return@synchronized
+      }
+      // Delayed ACTION_BOOT_COMPLETED can arrive after a new session already started on this boot.
+      if (session.bootCount >= 0 && currentBoot >= 0 && session.bootCount == currentBoot) {
+        cachedActiveFlag = true
+        cachedRingingFlag = session.isRinging
+        currentBootSession = session
+        return@synchronized
+      }
+      val now = System.currentTimeMillis()
+      val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
+      val action = AntiOversleepV2StateMachine.resolveBootAction(session, now, resumeEnabled)
+      actionToExecute = action
+      clearKeyguardOnDiscard = session.isRinging
+      when (action) {
+        AntiOversleepV2BootAction.None -> Unit
+        AntiOversleepV2BootAction.ClearSession -> clearStoredSessionLocked(appContext)
+        is AntiOversleepV2BootAction.ResumeMonitoring -> {
+          persistSessionLocked(appContext, action.session.copy(bootCount = currentBoot))
+        }
+        is AntiOversleepV2BootAction.TriggerReAlarmImmediately -> {
+          persistSessionLocked(appContext, action.session.copy(bootCount = currentBoot))
+        }
+      }
+    }
+
+    currentBootSession?.let { active ->
       AntiOversleepLockdownController.syncWithSession(appContext)
+      rearmAlarmsForSession(appContext, active)
       return
     }
-    val now = System.currentTimeMillis()
-    val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
-    when (val action = AntiOversleepV2StateMachine.resolveBootAction(session, now, resumeEnabled)) {
-      AntiOversleepV2BootAction.None -> {
+
+    when (val action = actionToExecute) {
+      null, AntiOversleepV2BootAction.None -> {
         AntiOversleepLockdownController.syncWithSession(appContext)
       }
 
       AntiOversleepV2BootAction.ClearSession -> {
-        abortSessionAfterReboot(appContext, clearKeyguardLock = session.isRinging)
+        cleanupAfterFinish(appContext)
+        RebootRecoveryManager.cleanupInterruptedAlarmArtifacts(
+          context = appContext,
+          clearKeyguardLock = clearKeyguardOnDiscard,
+        )
       }
 
       is AntiOversleepV2BootAction.ResumeMonitoring -> {
-        val refreshed = action.session.copy(bootCount = RebootRecoveryManager.currentBootCount(appContext))
-        persistSession(appContext, refreshed)
+        val refreshed = action.session.copy(bootCount = currentBoot)
         AntiOversleepLockdownController.syncWithSession(appContext)
         if (refreshed.phase == AntiOversleepV2Phase.WAKE_CHECK_PENDING) {
           scheduleConfirmTimeoutAlarm(appContext, refreshed.confirmDeadlineAtMillis)
@@ -579,12 +798,62 @@ object AntiOversleepV2Manager {
       }
 
       is AntiOversleepV2BootAction.TriggerReAlarmImmediately -> {
-        val refreshed = action.session.copy(bootCount = RebootRecoveryManager.currentBootCount(appContext))
-        persistSession(appContext, refreshed)
         AntiOversleepLockdownController.syncWithSession(appContext)
-        scheduleConfirmTimeoutAlarm(appContext, now + BOOT_RETRIGGER_DELAY_MS)
+        scheduleConfirmTimeoutAlarm(appContext, System.currentTimeMillis() + BOOT_RETRIGGER_DELAY_MS)
       }
     }
+  }
+
+  /**
+   * Re-arms AlarmManager triggers and monitor service for an active v2/anti-doze session after
+   * an app update, clock/timezone adjustment, or exact-alarm permission grant.
+   */
+  fun rescheduleActiveAlarmsIfNeeded(context: Context) {
+    val appContext = context.applicationContext
+    val session = getActiveSession(appContext) ?: return
+    rearmAlarmsForSession(appContext, session)
+  }
+
+  private fun rearmAlarmsForSession(appContext: Context, session: AntiOversleepV2Session) {
+    when (session.phase) {
+      AntiOversleepV2Phase.MONITORING -> {
+        scheduleEvaluateTickAlarm(appContext, session.nextWakeCheckAtMillis, force = true)
+        startMonitorService(appContext)
+      }
+      AntiOversleepV2Phase.WAKE_CHECK_PENDING -> {
+        val deadline = if (session.confirmDeadlineAtMillis > 0L) {
+          session.confirmDeadlineAtMillis
+        } else {
+          System.currentTimeMillis() + 1_000L
+        }
+        scheduleConfirmTimeoutAlarm(appContext, deadline)
+        startMonitorService(appContext)
+      }
+      AntiOversleepV2Phase.RETRIGGER_RINGING -> {
+        if (!AlarmService.isStartingOrActive()) {
+          scheduleConfirmTimeoutAlarm(appContext, System.currentTimeMillis() + 1_000L)
+        }
+      }
+    }
+  }
+
+  private fun readActiveCurrentBootSessionLocked(appContext: Context): AntiOversleepV2Session? {
+    val session = readStoredSession(appContext) ?: return null
+    val currentBoot = RebootRecoveryManager.currentBootCount(appContext)
+    val resumeEnabled = RebootRecoveryManager.isResumeAfterRebootEnabled(appContext)
+    if (AntiOversleepV2StateMachine.shouldDiscardStaleSession(session, currentBoot, resumeEnabled)) {
+      clearStoredSessionLocked(appContext)
+      return null
+    }
+    return session
+  }
+
+  fun cancelTestWakeCheckAlarm(context: Context) {
+    cancelPendingV2Broadcast(
+      context.applicationContext,
+      TEST_WAKE_CHECK_REQUEST_CODE,
+      AntiOversleepV2Receiver.ACTION_V2_TEST_WAKE_CHECK,
+    )
   }
 
   /**
@@ -649,6 +918,14 @@ object AntiOversleepV2Manager {
     mode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   ) {
     val appContext = context.applicationContext
+    // Never interrupt an active real alarm or real v1/v2 anti-oversleep session with a delayed test.
+    if (
+      AlarmService.isStartingOrActive() ||
+      AntiOversleepManager.isLocked(appContext) ||
+      isActive(appContext)
+    ) {
+      return
+    }
     val now = System.currentTimeMillis()
     val safeConfirm = AntiOversleepV2StateMachine.clampConfirmSeconds(confirmSeconds)
     val suffix = if (mode == ActivityMonitorMode.ANTI_DOZE) "寝落ち確認テスト" else "v2確認テスト"
@@ -683,7 +960,7 @@ object AntiOversleepV2Manager {
    */
   fun triggerSingleBuzzVibration(context: Context) {
     val appContext = context.applicationContext
-    lastVibrationAtMillis = System.currentTimeMillis()
+    lastVibrationAtMillis = SystemClock.elapsedRealtime()
     try {
       val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val manager = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
@@ -743,10 +1020,13 @@ object AntiOversleepV2Manager {
       AudioDeviceInfo.TYPE_WIRED_HEADSET,
       AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
       AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-      AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-      AudioDeviceInfo.TYPE_USB_HEADSET -> true
+      AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
       else -> {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+          type == AudioDeviceInfo.TYPE_USB_HEADSET
+        ) {
+          true
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
           type == AudioDeviceInfo.TYPE_HEARING_AID
         ) {
           true
@@ -774,6 +1054,8 @@ object AntiOversleepV2Manager {
 
     Thread({
       var track: AudioTrack? = null
+      var trackRegistered = false
+      var trackAlreadyReleased = false
       try {
         val pcm = buildGentleChimePcm()
         if (alertSoundGeneration.get() != gen) return@Thread
@@ -804,38 +1086,56 @@ object AntiOversleepV2Manager {
 
         if (track.state != AudioTrack.STATE_INITIALIZED) {
           track.release()
+          trackAlreadyReleased = true
           return@Thread
         }
-        if (alertSoundGeneration.get() != gen) {
-          track.release()
-          return@Thread
+        val startedPlaying = synchronized(alertTrackLock) {
+          if (alertSoundGeneration.get() != gen) {
+            try {
+              track.release()
+            } catch (_: Exception) {
+            }
+            trackAlreadyReleased = true
+            return@synchronized false
+          }
+          track.write(pcm, 0, pcm.size)
+          track.setVolume(1.0f)
+          activeAlertTrack = track
+          trackRegistered = true
+          track.play()
+          true
         }
-
-        track.write(pcm, 0, pcm.size)
-        track.setVolume(1.0f)
-        activeAlertTrack = track
-        track.play()
+        if (!startedPlaying) return@Thread
 
         val durationMs = (pcm.size * 1_000L) / HEADPHONE_ALERT_SAMPLE_RATE + 150L
-        val started = System.currentTimeMillis()
+        val started = SystemClock.elapsedRealtime()
         while (alertSoundGeneration.get() == gen &&
-          System.currentTimeMillis() - started < durationMs
+          SystemClock.elapsedRealtime() - started < durationMs
         ) {
           Thread.sleep(50L)
         }
       } catch (e: Exception) {
         Log.w(TAG, "Could not play gentle headphone alert sound", e)
       } finally {
-        if (activeAlertTrack === track) {
-          activeAlertTrack = null
+        val toRelease = synchronized(alertTrackLock) {
+          when {
+            activeAlertTrack === track -> {
+              activeAlertTrack = null
+              track
+            }
+            !trackRegistered && !trackAlreadyReleased -> track
+            else -> null
+          }
         }
-        try {
-          track?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-          track?.release()
-        } catch (_: Exception) {
+        if (toRelease != null) {
+          try {
+            toRelease.stop()
+          } catch (_: Exception) {
+          }
+          try {
+            toRelease.release()
+          } catch (_: Exception) {
+          }
         }
       }
     }, "MathWake-GentleAlert").start()
@@ -845,9 +1145,12 @@ object AntiOversleepV2Manager {
    * Stops any currently playing gentle headphone alert chime immediately.
    */
   fun stopHeadphoneAlertSound() {
-    alertSoundGeneration.incrementAndGet()
-    val track = activeAlertTrack
-    activeAlertTrack = null
+    val track = synchronized(alertTrackLock) {
+      alertSoundGeneration.incrementAndGet()
+      val existing = activeAlertTrack
+      activeAlertTrack = null
+      existing
+    }
     if (track != null) {
       try {
         track.stop()
@@ -904,24 +1207,21 @@ object AntiOversleepV2Manager {
     }
   }
 
-  @Synchronized
   fun finishAndClearSession(context: Context) {
     val appContext = context.applicationContext
-    clearStoredSession(appContext)
+    synchronized(stateLock) {
+      clearStoredSessionLocked(appContext)
+    }
+    cleanupAfterFinish(appContext)
+  }
+
+  private fun cleanupAfterFinish(appContext: Context) {
     lastScheduledEvaluateAtMillis = 0L
     cancelEvaluateTickAlarm(appContext)
     cancelConfirmTimeoutAlarm(appContext)
     cancelWakeCheckNotification(appContext)
     stopMonitorService(appContext)
     AntiOversleepLockdownController.syncWithSession(appContext)
-  }
-
-  private fun abortSessionAfterReboot(context: Context, clearKeyguardLock: Boolean) {
-    finishAndClearSession(context)
-    RebootRecoveryManager.cleanupInterruptedAlarmArtifacts(
-      context = context,
-      clearKeyguardLock = clearKeyguardLock,
-    )
   }
 
   private fun isOnLockScreenOrScreenOff(context: Context): Boolean {
@@ -968,9 +1268,21 @@ object AntiOversleepV2Manager {
 
   fun launchTestReAlarmFromSession(context: Context, session: AntiOversleepV2Session) {
     val appContext = context.applicationContext
+    if (
+      AlarmService.isStartingOrActive() ||
+      AntiOversleepManager.isLocked(appContext) ||
+      isActive(appContext)
+    ) {
+      return
+    }
     val triggerId = AlarmScheduler.nextTriggerId()
     val alarmLabel = "${session.label} (${session.mode.alarmLabelSuffix})"
-    AlarmService.markStartRequested(triggerId)
+    AlarmService.markStartRequested(
+      triggerId = triggerId,
+      alarmId = AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID,
+      qrRequired = session.qrRequired,
+      isTestAlarm = true,
+    )
     val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
@@ -992,6 +1304,7 @@ object AntiOversleepV2Manager {
         appContext.startService(serviceIntent)
       }
     } catch (_: Exception) {
+      AlarmService.clearStartRequested(triggerId)
     }
 
     val activityIntent = Intent(appContext, ActiveAlarmActivity::class.java).apply {
@@ -1006,6 +1319,7 @@ object AntiOversleepV2Manager {
       putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, session.vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
       putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, session.mode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
@@ -1101,19 +1415,21 @@ object AntiOversleepV2Manager {
       )
       .setCategory(NotificationCompat.CATEGORY_ALARM)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-      .setOngoing(true)
-      .setAutoCancel(false)
+      .setOngoing(!isTest)
+      .setAutoCancel(isTest)
       .setContentIntent(pendingIntent)
 
     val nowMillis = System.currentTimeMillis()
     val targetWhenMillis = session.confirmDeadlineAtMillis.takeIf { it > nowMillis }
-    LiveUpdatesHelper.applyPromotedOngoing(
-      builder = builder,
-      shortCriticalText = "確認待ち",
-      targetWhenMillis = targetWhenMillis,
-      useCountdownChronometer = targetWhenMillis != null,
-      nowMillis = nowMillis,
-    )
+    if (!isTest) {
+      LiveUpdatesHelper.applyPromotedOngoing(
+        builder = builder,
+        shortCriticalText = "確認待ち",
+        targetWhenMillis = targetWhenMillis,
+        useCountdownChronometer = targetWhenMillis != null,
+        nowMillis = nowMillis,
+      )
+    }
 
     if (useFullScreenIntent) {
       builder.setFullScreenIntent(pendingIntent, true)
@@ -1146,7 +1462,12 @@ object AntiOversleepV2Manager {
     }
 
     if (!serviceMatchesSession) {
-      AlarmService.markStartRequested(triggerId)
+      AlarmService.markStartRequested(
+        triggerId = triggerId,
+        alarmId = session.sourceAlarmId,
+        qrRequired = session.qrRequired,
+        isTestAlarm = false,
+      )
       val serviceIntent = Intent(appContext, AlarmService::class.java).apply {
         action = AlarmService.ACTION_START_ALARM
         putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
@@ -1178,6 +1499,8 @@ object AntiOversleepV2Manager {
         Log.w(TAG, "Failed to start AlarmService for v2 re-trigger", e)
       }
       if (!serviceStarted) {
+        AlarmService.clearStartRequested(triggerId)
+        lastRetriggerResumeAtElapsedMs = 0L
         // Fallback: schedule a 1s AlarmClock broadcast so AntiOversleepV2Receiver gets an OS FGS exemption.
         scheduleConfirmTimeoutAlarm(appContext, System.currentTimeMillis() + 1_000L)
       }
@@ -1200,6 +1523,7 @@ object AntiOversleepV2Manager {
       putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, session.requiredCorrectCount)
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, session.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, session.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, session.vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, session.qrRequired)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_ENABLED, true)
       putExtra(AlarmScheduler.EXTRA_ANTI_OVERSLEEP_V2_SESSION_ID, session.sessionId)
@@ -1402,7 +1726,7 @@ object AntiOversleepV2Manager {
     )
   }
 
-  private fun persistSession(context: Context, session: AntiOversleepV2Session) {
+  private fun persistSessionLocked(context: Context, session: AntiOversleepV2Session) {
     context.applicationContext
       .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
@@ -1436,7 +1760,7 @@ object AntiOversleepV2Manager {
     cachedRingingFlag = session.isRinging
   }
 
-  private fun clearStoredSession(context: Context) {
+  private fun clearStoredSessionLocked(context: Context) {
     context.applicationContext
       .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
@@ -1444,7 +1768,7 @@ object AntiOversleepV2Manager {
       .commit()
     cachedActiveFlag = false
     cachedRingingFlag = false
-    lastMonitorRestartAtMillis = 0L
-    lastRetriggerResumeAtMillis = 0L
+    lastMonitorRestartAtElapsedMs = 0L
+    lastRetriggerResumeAtElapsedMs = 0L
   }
 }

@@ -1,6 +1,7 @@
 package com.example.util
 
 import android.content.Context
+import com.example.alarm.AlarmService
 
 /**
  * Stores the single device-wide "wake-up QR" token.
@@ -13,6 +14,13 @@ object QrUnlockManager {
 
   private const val PREFS_NAME = "mathwake_qr_unlock"
   private const val KEY_TOKEN = "qr_token"
+
+  private fun isTokenMutationLocked(context: Context): Boolean {
+    val appContext = context.applicationContext
+    return AlarmService.isStartingOrActive() ||
+      AntiOversleepManager.isLocked(appContext) ||
+      AntiOversleepV2Manager.isActive(appContext)
+  }
 
   fun getToken(context: Context): String? {
     val prefs = context.applicationContext
@@ -31,6 +39,9 @@ object QrUnlockManager {
     QrUnlockPayload.encode(getOrCreateToken(context))
 
   fun regenerate(context: Context): String {
+    if (isTokenMutationLocked(context)) {
+      getToken(context)?.let { return it }
+    }
     val token = QrUnlockPayload.generateToken()
     saveToken(context, token)
     return token
@@ -38,9 +49,10 @@ object QrUnlockManager {
 
   /**
    * Replaces the stored token with an already-validated [token].
-   * Returns the saved token, or null if [token] is malformed.
+   * Returns the saved token, or null if [token] is malformed or token changes are locked.
    */
   fun importToken(context: Context, token: String): String? {
+    if (isTokenMutationLocked(context)) return null
     if (!QrUnlockPayload.isTokenWellFormed(token)) return null
     saveToken(context, token)
     return token

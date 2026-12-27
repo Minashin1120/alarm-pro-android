@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,25 +112,25 @@ fun AddEditAlarmDialog(
   val isAntiDoze = isAntiDozeMode || (initialAlarm?.isAntiDoze == true)
   val headerAccent = if (isAntiDoze) IndigoDoze else AmberPrimary
   val alarmKey = initialAlarm?.id
-  var hour by remember(alarmKey, isAntiDoze) {
+  var hour by rememberSaveable(alarmKey, isAntiDoze) {
     mutableIntStateOf(initialAlarm?.hour ?: if (isAntiDoze) 23 else 7)
   }
-  var minute by remember(alarmKey, isAntiDoze) { mutableIntStateOf(initialAlarm?.minute ?: 0) }
+  var minute by rememberSaveable(alarmKey, isAntiDoze) { mutableIntStateOf(initialAlarm?.minute ?: 0) }
   var showTimePicker by remember(alarmKey) { mutableStateOf(false) }
-  var label by remember(alarmKey, isAntiDoze) {
+  var label by rememberSaveable(alarmKey, isAntiDoze) {
     mutableStateOf(initialAlarm?.label ?: if (isAntiDoze) "寝落ち対策" else "朝の起床")
   }
-  var daysOfWeek by remember(alarmKey) { mutableIntStateOf(initialAlarm?.daysOfWeek ?: 127) }
-  var difficulty by remember(alarmKey) { mutableStateOf(initialAlarm?.difficulty ?: "MEDIUM") }
-  var requiredCount by remember(alarmKey) { mutableIntStateOf(initialAlarm?.requiredCorrectCount ?: 3) }
-  var useDeviceVolume by remember(alarmKey) { mutableStateOf(initialAlarm?.useDeviceVolume ?: false) }
-  var volumePercent by remember(alarmKey) { mutableFloatStateOf(initialAlarm?.volumePercent?.toFloat() ?: 85f) }
-  var vibrate by remember(alarmKey) { mutableStateOf(initialAlarm?.vibrate ?: true) }
-  var qrRequired by remember(alarmKey) { mutableStateOf(initialAlarm?.qrRequired ?: false) }
-  var antiOversleepEnabled by remember(alarmKey) {
+  var daysOfWeek by rememberSaveable(alarmKey) { mutableIntStateOf(initialAlarm?.daysOfWeek ?: 127) }
+  var difficulty by rememberSaveable(alarmKey) { mutableStateOf(initialAlarm?.difficulty ?: "MEDIUM") }
+  var requiredCount by rememberSaveable(alarmKey) { mutableIntStateOf(initialAlarm?.requiredCorrectCount ?: 3) }
+  var useDeviceVolume by rememberSaveable(alarmKey) { mutableStateOf(initialAlarm?.useDeviceVolume ?: false) }
+  var volumePercent by rememberSaveable(alarmKey) { mutableFloatStateOf(initialAlarm?.volumePercent?.toFloat() ?: 85f) }
+  var vibrate by rememberSaveable(alarmKey) { mutableStateOf(initialAlarm?.vibrate ?: true) }
+  var qrRequired by rememberSaveable(alarmKey) { mutableStateOf(initialAlarm?.qrRequired ?: false) }
+  var antiOversleepEnabled by rememberSaveable(alarmKey) {
     mutableStateOf(initialAlarm?.antiOversleepEnabled ?: false)
   }
-  var antiOversleepIntervalMinutes by remember(alarmKey) {
+  var antiOversleepIntervalMinutes by rememberSaveable(alarmKey) {
     mutableIntStateOf(
       AntiOversleepStateMachine.clampIntervalMinutes(
         initialAlarm?.antiOversleepIntervalMinutes
@@ -137,7 +138,7 @@ fun AddEditAlarmDialog(
       )
     )
   }
-  var antiOversleepRepeatCount by remember(alarmKey) {
+  var antiOversleepRepeatCount by rememberSaveable(alarmKey) {
     mutableIntStateOf(
       AntiOversleepStateMachine.clampRepeatCount(
         initialAlarm?.antiOversleepRepeatCount
@@ -145,10 +146,10 @@ fun AddEditAlarmDialog(
       )
     )
   }
-  var thirdSleepEnabled by remember(alarmKey) {
+  var thirdSleepEnabled by rememberSaveable(alarmKey) {
     mutableStateOf(initialAlarm?.thirdSleepEnabled ?: false)
   }
-  var thirdSleepIntervalMinutes by remember(alarmKey) {
+  var thirdSleepIntervalMinutes by rememberSaveable(alarmKey) {
     mutableIntStateOf(
       AntiOversleepStateMachine.clampIntervalMinutes(
         initialAlarm?.thirdSleepIntervalMinutes
@@ -156,7 +157,7 @@ fun AddEditAlarmDialog(
       )
     )
   }
-  var thirdSleepRepeatCount by remember(alarmKey) {
+  var thirdSleepRepeatCount by rememberSaveable(alarmKey) {
     mutableIntStateOf(
       AntiOversleepStateMachine.clampRepeatCount(
         initialAlarm?.thirdSleepRepeatCount
@@ -164,10 +165,10 @@ fun AddEditAlarmDialog(
       )
     )
   }
-  var antiOversleepV2Enabled by remember(alarmKey) {
+  var antiOversleepV2Enabled by rememberSaveable(alarmKey) {
     mutableStateOf(initialAlarm?.antiOversleepV2Enabled ?: false)
   }
-  var antiOversleepV2InactivityMinutes by remember(alarmKey) {
+  var antiOversleepV2InactivityMinutes by rememberSaveable(alarmKey) {
     mutableIntStateOf(
       AntiOversleepV2StateMachine.clampInactivityMinutes(
         initialAlarm?.antiOversleepV2InactivityMinutes
@@ -175,7 +176,7 @@ fun AddEditAlarmDialog(
       )
     )
   }
-  var antiOversleepV2ConfirmSeconds by remember(alarmKey) {
+  var antiOversleepV2ConfirmSeconds by rememberSaveable(alarmKey) {
     mutableIntStateOf(
       AntiOversleepV2StateMachine.clampConfirmSeconds(
         initialAlarm?.antiOversleepV2ConfirmSeconds
@@ -183,7 +184,7 @@ fun AddEditAlarmDialog(
       )
     )
   }
-  var antiOversleepV2MonitorMinutes by remember(alarmKey) {
+  var antiOversleepV2MonitorMinutes by rememberSaveable(alarmKey) {
     mutableIntStateOf(
       AntiOversleepV2StateMachine.clampMonitorMinutes(
         initialAlarm?.antiOversleepV2MonitorMinutes

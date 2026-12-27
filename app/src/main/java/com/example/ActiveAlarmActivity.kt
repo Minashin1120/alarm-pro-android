@@ -5,9 +5,11 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -111,6 +113,7 @@ import com.example.alarm.ActiveAlarmProgressKey
 import com.example.alarm.ActiveAlarmProgressStore
 import com.example.alarm.AlarmScheduler
 import com.example.alarm.AlarmService
+import com.example.alarm.AlarmServiceStopGuard
 import com.example.alarm.AlarmTriggerResolver
 import com.example.alarm.LockTaskController
 import com.example.alarm.MathAnswerTapGuard
@@ -141,6 +144,7 @@ import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
 import com.example.util.QrUnlockManager
 import com.example.util.QrUnlockPayload
+import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -243,6 +247,8 @@ class ActiveAlarmActivity : ComponentActivity() {
             },
             onCameraPermissionRequestChanged = { requesting ->
               isRequestingCameraPermission = requesting
+              AlarmService.isRequestingCameraPermission = requesting
+              LockTaskController.setPermissionPromptAllowlisted(this, requesting)
             },
             isDismissed = { hasDismissed },
             onDismissAlarm = { isMathCompleted, isQrVerified ->
@@ -268,6 +274,7 @@ class ActiveAlarmActivity : ComponentActivity() {
         hasDismissed = hasDismissed,
         incoming = incoming,
         isFocusReclaim = isFocusReclaim,
+        activeServiceState = AlarmService.currentRingingState(),
       )
     ) {
       setIntent(intent)
@@ -377,6 +384,8 @@ class ActiveAlarmActivity : ComponentActivity() {
     super.onResume()
     isActivityResumed = true
     isRequestingCameraPermission = false
+    AlarmService.isRequestingCameraPermission = false
+    LockTaskController.setPermissionPromptAllowlisted(this, allow = false)
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     if (!hasDismissed) {
       val current = alarmParams
@@ -384,13 +393,21 @@ class ActiveAlarmActivity : ComponentActivity() {
         ?.reconcileWithActiveSession(AntiOversleepManager.getActiveSession(this))
         ?.reconcileWithActiveV2Session(AntiOversleepV2Manager.getActiveSession(this))
       if (current != null && reconciled != null) {
+        val serviceQrApplies = AlarmService.isAlarmActive &&
+          AlarmService.currentQrRequired &&
+          (!AlarmService.currentIsTestAlarm || reconciled.isTestAlarm)
+        val qrSynced = if (serviceQrApplies && !reconciled.qrRequired) {
+          reconciled.copy(qrRequired = true)
+        } else {
+          reconciled
+        }
         val synced = if (
           AlarmService.isAlarmActive &&
           AlarmService.currentTriggerId > 0L &&
-          reconciled.triggerId != AlarmService.currentTriggerId &&
+          qrSynced.triggerId != AlarmService.currentTriggerId &&
           ActiveAlarmIntentDecider.isSameRingingAlarmInstance(
-            reconciled,
-            reconciled.copy(
+            qrSynced,
+            qrSynced.copy(
               alarmId = AlarmService.currentAlarmId,
               antiOversleepSessionId = AlarmService.currentAntiOversleepSessionId,
               antiOversleepStage = AlarmService.currentAntiOversleepStage,
@@ -400,9 +417,9 @@ class ActiveAlarmActivity : ComponentActivity() {
             ),
           )
         ) {
-          reconciled.copy(triggerId = AlarmService.currentTriggerId)
+          qrSynced.copy(triggerId = AlarmService.currentTriggerId)
         } else {
-          reconciled
+          qrSynced
         }
         if (!current.hasSameAlarmConfig(synced) || current.triggerId != synced.triggerId) {
           val oldKey = ActiveAlarmProgressKey.build(current)
@@ -453,7 +470,13 @@ class ActiveAlarmActivity : ComponentActivity() {
       ActiveAlarmProgressStore.migrateKeyIfPresent(this, oldKey, newKey)
       applyIntentParams(updated)
     }
-    AlarmService.markStartRequested(triggerId, now)
+    AlarmService.markStartRequested(
+      triggerId = triggerId,
+      nowMillis = now,
+      alarmId = params.alarmId,
+      qrRequired = params.qrRequired,
+      isTestAlarm = params.isTestAlarm,
+    )
     val serviceIntent = Intent(this, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
@@ -489,6 +512,7 @@ class ActiveAlarmActivity : ComponentActivity() {
         startService(serviceIntent)
       }
     } catch (_: Exception) {
+      AlarmService.clearStartRequested(triggerId)
     }
   }
 
@@ -497,6 +521,19 @@ class ActiveAlarmActivity : ComponentActivity() {
     super.onPause()
     focusWatchdogJob?.cancel()
     if (!hasDismissed && !isRequestingCameraPermission) {
+      AlarmService.notifyActivityPaused(this)
+    }
+  }
+
+  override fun onStop() {
+    super.onStop()
+    // Pressing Home or switching apps while the translucent runtime camera permission dialog is
+    // visible moves ActiveAlarmActivity to STOPPED without invoking onPause() again; re-arm focus
+    // enforcement immediately so the alarm cannot be bypassed via the permission prompt.
+    if (!hasDismissed && !isChangingConfigurations) {
+      isRequestingCameraPermission = false
+      AlarmService.isRequestingCameraPermission = false
+      LockTaskController.setPermissionPromptAllowlisted(this, allow = false)
       AlarmService.notifyActivityPaused(this)
     }
   }
@@ -512,11 +549,17 @@ class ActiveAlarmActivity : ComponentActivity() {
       backInvokedCallback = null
     }
     onBackGestureAttempt = null
+    isRequestingCameraPermission = false
+    AlarmService.isRequestingCameraPermission = false
+    LockTaskController.setPermissionPromptAllowlisted(this, allow = false)
     super.onDestroy()
     focusWatchdogJob?.cancel()
     removeStatusBarBlocker()
     if (isFinishing || hasDismissed || !AlarmService.isAlarmActive) {
       LockTaskController.exit(this)
+      if (!AlarmService.isAlarmActive) {
+        RebootRecoveryManager.clearDeviceAdminKeyguardLock(this)
+      }
     }
   }
 
@@ -732,7 +775,9 @@ class ActiveAlarmActivity : ComponentActivity() {
       ?.reconcileWithActiveSession(activeSession)
       ?.reconcileWithActiveV2Session(activeV2Session)
     val hasIssuedQrToken = QrUnlockManager.getToken(this) != null
-    val isServiceQrRequired = AlarmService.isAlarmActive && AlarmService.currentQrRequired
+    val isServiceQrRequired = AlarmService.isAlarmActive &&
+      AlarmService.currentQrRequired &&
+      (!AlarmService.currentIsTestAlarm || reconciledParams?.isTestAlarm == true)
     if (
       !ActiveAlarmDismissGuard.canDismiss(
         params = reconciledParams,
@@ -762,10 +807,29 @@ class ActiveAlarmActivity : ComponentActivity() {
       return
     }
 
+    val params = reconciledParams ?: currentParams
+    val activeTriggerId = params?.triggerId ?: 0L
+    if (
+      AlarmService.isAlarmActive &&
+      !AlarmServiceStopGuard.shouldStopForDismiss(
+        current = AlarmService.currentRingingState(),
+        stopTriggerId = activeTriggerId,
+        stopAlarmId = params?.alarmId ?: -1L,
+        stopAntiOversleepSessionId = params?.antiOversleepSessionId ?: 0L,
+        stopAntiOversleepStage = params?.antiOversleepStage ?: AntiOversleepStage.SECOND_SLEEP,
+        stopAntiOversleepStep = params?.antiOversleepStep ?: -1,
+        stopAntiOversleepV2SessionId = params?.antiOversleepV2SessionId ?: 0L,
+        stopAntiOversleepV2RetriggerCount = params?.antiOversleepV2RetriggerCount ?: 0,
+      )
+    ) {
+      // AlarmService is already ringing a genuinely different alarm; do not clear progress or
+      // finish while the newer alarm is still active.
+      return
+    }
+
     hasDismissed = true
     ActiveAlarmProgressStore.clear(this)
 
-    val params = reconciledParams ?: currentParams
     if (params != null && params.antiOversleepV2SessionId > 0L) {
       AntiOversleepV2Manager.handleRetriggerAlarmDismissed(
         context = this,
@@ -777,7 +841,13 @@ class ActiveAlarmActivity : ComponentActivity() {
         sessionId = params.antiOversleepSessionId,
         dismissedStep = params.antiOversleepStep,
       )
-    } else if (params != null && !params.isTestAlarm && params.antiOversleepV2Enabled) {
+    } else if (
+      params != null &&
+      !params.isTestAlarm &&
+      params.antiOversleepV2Enabled &&
+      !AntiOversleepManager.isLocked(this) &&
+      !AntiOversleepV2Manager.isActive(this)
+    ) {
       AntiOversleepV2Manager.startFromAlarmDismissal(
         context = this,
         sourceAlarmId = params.alarmId,
@@ -799,7 +869,6 @@ class ActiveAlarmActivity : ComponentActivity() {
 
     LockTaskController.exit(this)
 
-    val activeTriggerId = params?.triggerId ?: 0L
     // Synchronously mark and execute dismissal stop BEFORE finishAndRemoveTask() so no in-flight
     // focus-reclaim or foreground watchdog can relaunch ActiveAlarmActivity and force math again.
     AlarmService.requestDismissStopSync(
@@ -932,7 +1001,7 @@ fun ActiveAlarmScreen(
     persistProgressNow()
   }
 
-  DisposableEffect(Unit) {
+  DisposableEffect(progressKey) {
     onRegisterBackAction {
       // Back gesture inside the QR camera scanner closes only the scanner back to the QR prompt
       // without ever leaving the alarm screen or resetting completed math progress.
@@ -989,11 +1058,18 @@ fun ActiveAlarmScreen(
   }
 
   fun startQrScan() {
-    val granted = ContextCompat.checkSelfPermission(
+    var granted = ContextCompat.checkSelfPermission(
       context,
       Manifest.permission.CAMERA
     ) == PackageManager.PERMISSION_GRANTED
+    if (!granted && LockTaskController.tryGrantCameraPermissionViaDeviceOwner(context)) {
+      granted = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.CAMERA
+      ) == PackageManager.PERMISSION_GRANTED
+    }
     if (granted) {
+      isCameraDenied = false
       isScannerOpen = true
       persistProgressNow(nextScannerOpen = true)
     } else {
@@ -1033,8 +1109,20 @@ fun ActiveAlarmScreen(
         @Suppress("DEPRECATION")
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
       }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        vibrator?.vibrate(VibrationEffect.createOneShot(350, VibrationEffect.DEFAULT_AMPLITUDE))
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val effect = VibrationEffect.createOneShot(350, VibrationEffect.DEFAULT_AMPLITUDE)
+        val attrs = VibrationAttributes.Builder()
+          .setUsage(VibrationAttributes.USAGE_ALARM)
+          .build()
+        vibrator?.vibrate(effect, attrs)
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val effect = VibrationEffect.createOneShot(350, VibrationEffect.DEFAULT_AMPLITUDE)
+        val audioAttrs = AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_ALARM)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+          .build()
+        @Suppress("DEPRECATION")
+        vibrator?.vibrate(effect, audioAttrs)
       } else {
         @Suppress("DEPRECATION")
         vibrator?.vibrate(350)

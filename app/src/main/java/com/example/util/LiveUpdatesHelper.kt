@@ -18,7 +18,6 @@ object LiveUpdatesHelper {
   const val ANDROID_16_API_LEVEL = 36
   private const val PROGRESS_MAX = 100
   private const val COLOR_COMPLETED = 0xFFF59E0B.toInt() // AmberPrimary
-  private const val COLOR_REMAINING = 0xFF334155.toInt() // Slate700
   private const val COLOR_ALERT = 0xFFEF4444.toInt() // CrimsonAlarm
 
   /** True when running on Android 16 (API 36) or later. */
@@ -235,9 +234,7 @@ object LiveUpdatesHelper {
     try {
       val segments = List(safeSegments) { index ->
         val length = baseLength + if (index == safeSegments - 1) remainder else 0
-        NotificationCompat.ProgressStyle.Segment(length).setColor(
-          if (isAlertState) activeColor else COLOR_REMAINING
-        )
+        NotificationCompat.ProgressStyle.Segment(length).setColor(activeColor)
       }
 
       val style = NotificationCompat.ProgressStyle()

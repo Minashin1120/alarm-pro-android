@@ -23,8 +23,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Alarm
@@ -77,6 +79,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,6 +94,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -142,7 +146,7 @@ fun AlarmListScreen(
   val coroutineScope = rememberCoroutineScope()
   val fullyLocked = permissionStatus.isFullLockdownGranted
   val fallbackReady = permissionStatus.allCriticalGranted
-  var selectedTab by remember { mutableStateOf(0) } // 0 = Alarms, 1 = Anti-Doze
+  var selectedTab by rememberSaveable { mutableStateOf(0) } // 0 = Alarms, 1 = Anti-Doze
   val isAntiDozeTab = selectedTab == 1
   val regularAlarms = remember(alarms) { alarms.filter { !it.isAntiDoze } }
   val antiDozeAlarms = remember(alarms) { alarms.filter { it.isAntiDoze } }
@@ -606,7 +610,9 @@ fun AlarmListScreen(
         modifier = Modifier.fillMaxWidth().padding(16.dp)
       ) {
         Column(
-          modifier = Modifier.padding(20.dp),
+          modifier = Modifier
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
           horizontalAlignment = Alignment.CenterHorizontally
         ) {
           Icon(
@@ -930,7 +936,11 @@ fun AlarmCard(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          Column {
+          Column(
+            modifier = Modifier
+              .weight(1f)
+              .padding(end = 8.dp)
+          ) {
             Row(verticalAlignment = Alignment.Bottom) {
               Text(
                 text = alarm.formattedTime,
@@ -945,7 +955,11 @@ fun AlarmCard(
                 fontSize = 12.sp,
                 color = if (alarm.isEnabled) accentColor else Slate600,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(bottom = 6.dp)
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                  .weight(1f, fill = false)
+                  .padding(bottom = 6.dp)
               )
             }
 
@@ -953,7 +967,9 @@ fun AlarmCard(
               text = alarm.label.ifBlank { "アラーム" },
               fontSize = 14.sp,
               fontWeight = FontWeight.Medium,
-              color = if (alarm.isEnabled) Slate200 else Slate600
+              color = if (alarm.isEnabled) Slate200 else Slate600,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
             )
           }
 

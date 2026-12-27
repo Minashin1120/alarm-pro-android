@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.alarm.MathWakeDeviceAdminReceiver
 
@@ -60,7 +61,6 @@ data class LockdownPermissionStatus(
       if (!isExactAlarmGranted) count++
       if (!isNotificationGranted) count++
       if (!isBatteryOptimizationIgnored) count++
-      if (!isDeviceAdminActive) count++
       return count
     }
 }
@@ -83,14 +83,20 @@ object PermissionManager {
       true
     }
 
-    // 3. Notification
-    val isNotificationGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.POST_NOTIFICATIONS
-      ) == PackageManager.PERMISSION_GRANTED
-    } else {
+    // 3. Notification (check both runtime permission on Android 13+ and system-level toggle on all APIs)
+    val notificationsEnabled = try {
+      NotificationManagerCompat.from(context).areNotificationsEnabled()
+    } catch (_: Exception) {
       true
+    }
+    val isNotificationGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      notificationsEnabled &&
+        ContextCompat.checkSelfPermission(
+          context,
+          Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+      notificationsEnabled
     }
 
     // 4. Battery Optimization

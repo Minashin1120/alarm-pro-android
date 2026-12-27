@@ -47,6 +47,7 @@ object AlarmScheduler {
   const val EXTRA_IS_BOOT_RECOVERY = "extra_is_boot_recovery"
 
   const val LOCK_SCREEN_TEST_ALARM_ID = 999999L
+  const val IMMEDIATE_TEST_ALARM_ID = 999998L
   private const val FOLLOWUP_REQUEST_CODE = 888888
   private const val BOOT_RECOVERY_REQUEST_CODE = 888889
   private const val ALARM_CLOCK_SHOW_REQUEST_CODE = 888890
@@ -59,7 +60,11 @@ object AlarmScheduler {
     }
   }
 
-  fun scheduleAlarm(context: Context, alarm: AlarmEntity) {
+  fun scheduleAlarm(
+    context: Context,
+    alarm: AlarmEntity,
+    minTriggerAtMillis: Long? = null,
+  ) {
     // Anti-doze rules are activated immediately on add/start and never scheduled in advance.
     if (!alarm.isEnabled || alarm.isAntiDoze) {
       cancelAlarmById(context, alarm.id)
@@ -102,7 +107,12 @@ object AlarmScheduler {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    val triggerAtMillis = calculateNextTriggerTime(alarm)
+    val now = Calendar.getInstance()
+    val triggerAtMillis = calculateNextTriggerTime(
+      alarm = alarm,
+      now = now,
+      minTriggerAtMillis = minTriggerAtMillis ?: now.timeInMillis,
+    )
     scheduleExactOrFallback(context, alarmManager, triggerAtMillis, pendingIntent)
   }
 
@@ -175,6 +185,10 @@ object AlarmScheduler {
       putExtra(EXTRA_VIBRATE, snapshot.vibrate)
       putExtra(EXTRA_QR_REQUIRED, snapshot.qrRequired)
       putExtra(EXTRA_ANTI_OVERSLEEP_ENABLED, false)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_ENABLED, snapshot.antiOversleepV2Enabled)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_INACTIVITY_MINUTES, snapshot.antiOversleepV2InactivityMinutes)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_CONFIRM_SECONDS, snapshot.antiOversleepV2ConfirmSeconds)
+      putExtra(EXTRA_ANTI_OVERSLEEP_V2_MONITOR_MINUTES, snapshot.antiOversleepV2MonitorMinutes)
       putExtra(EXTRA_IS_BOOT_RECOVERY, true)
     }
 
@@ -263,33 +277,40 @@ object AlarmScheduler {
     pendingIntent.cancel()
   }
 
-  fun calculateNextTriggerTime(alarm: AlarmEntity): Long {
-    val now = Calendar.getInstance()
-    val target = Calendar.getInstance().apply {
-      set(Calendar.HOUR_OF_DAY, alarm.hour)
-      set(Calendar.MINUTE, alarm.minute)
-      set(Calendar.SECOND, 0)
-      set(Calendar.MILLISECOND, 0)
+  fun calculateNextTriggerTime(
+    alarm: AlarmEntity,
+    now: Calendar = Calendar.getInstance(),
+    minTriggerAtMillis: Long = now.timeInMillis,
+  ): Long {
+    val effectiveMinMillis = maxOf(now.timeInMillis, minTriggerAtMillis)
+
+    fun buildCandidateForDayOffset(dayOffset: Int): Calendar {
+      // Advance the calendar day BEFORE setting wall-clock hour/minute so DST spring-forward
+      // normalization on day 0 cannot carry a +1h shift onto day 1+.
+      return (now.clone() as Calendar).apply {
+        add(Calendar.DAY_OF_YEAR, dayOffset)
+        set(Calendar.HOUR_OF_DAY, alarm.hour)
+        set(Calendar.MINUTE, alarm.minute)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+      }
     }
 
     // One-time alarm
     if (alarm.daysOfWeek == 0) {
-      if (target.before(now) || target.timeInMillis <= now.timeInMillis) {
-        target.add(Calendar.DAY_OF_YEAR, 1)
+      val today = buildCandidateForDayOffset(0)
+      if (today.timeInMillis > effectiveMinMillis) {
+        return today.timeInMillis
       }
-      return target.timeInMillis
+      return buildCandidateForDayOffset(1).timeInMillis
     }
 
     // Repeating alarm
     // In Java Calendar, SUNDAY=1, MONDAY=2, ... SATURDAY=7
     // In our bitmask: 0: Mon, 1: Tue, 2: Wed, 3: Thu, 4: Fri, 5: Sat, 6: Sun
-    for (dayOffset in 0..7) {
-      val candidate = Calendar.getInstance().apply {
-        timeInMillis = target.timeInMillis
-        add(Calendar.DAY_OF_YEAR, dayOffset)
-      }
-
-      if (candidate.timeInMillis > now.timeInMillis) {
+    for (dayOffset in 0..8) {
+      val candidate = buildCandidateForDayOffset(dayOffset)
+      if (candidate.timeInMillis > effectiveMinMillis) {
         val calDay = candidate.get(Calendar.DAY_OF_WEEK)
         val bitIndex = when (calDay) {
           Calendar.MONDAY -> 0
@@ -307,9 +328,8 @@ object AlarmScheduler {
       }
     }
 
-    // Fallback: 24h later
-    target.add(Calendar.DAY_OF_YEAR, 1)
-    return target.timeInMillis
+    // Fallback: next day at the configured hour:minute
+    return buildCandidateForDayOffset(1).timeInMillis
   }
 
   fun scheduleLockScreenTest(context: Context, alarm: AlarmEntity, delaySeconds: Int = 5) {

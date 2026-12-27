@@ -58,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,7 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.util.CameraPermission
+import com.example.util.PermissionManager
 import com.example.util.QrCodeDecoder
 import com.example.util.QrCodeEncoder
 import com.example.util.QrCodeExporter
@@ -111,15 +113,15 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
   val qrBitmap = remember(payload) { QrCodeEncoder.generate(payload, 1024) }
 
   var isCameraGranted by remember { mutableStateOf(CameraPermission.isGranted(context)) }
-  var isRegenerateDialogOpen by remember { mutableStateOf(false) }
+  var isRegenerateDialogOpen by rememberSaveable { mutableStateOf(false) }
 
   // Import state (camera scan or Photo Picker)
-  var pendingCameraImportAfterPermission by remember { mutableStateOf(false) }
-  var isCameraImportOpen by remember { mutableStateOf(false) }
+  var pendingCameraImportAfterPermission by rememberSaveable { mutableStateOf(false) }
+  var isCameraImportOpen by rememberSaveable { mutableStateOf(false) }
   var cameraImportError by remember { mutableStateOf<String?>(null) }
   var isImportingPhoto by remember { mutableStateOf(false) }
   var importError by remember { mutableStateOf<String?>(null) }
-  var pendingImportToken by remember { mutableStateOf<String?>(null) }
+  var pendingImportToken by rememberSaveable { mutableStateOf<String?>(null) }
 
   val cameraPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission()
@@ -148,10 +150,15 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
     isImportingPhoto = true
     importError = null
     coroutineScope.launch {
-      val decodedPayload = withContext(Dispatchers.IO) {
-        QrCodeDecoder.decodeUri(context, uri)
+      val decodedPayload = try {
+        withContext(Dispatchers.IO) {
+          QrCodeDecoder.decodeUri(context, uri)
+        }
+      } catch (_: Throwable) {
+        null
+      } finally {
+        isImportingPhoto = false
       }
-      isImportingPhoto = false
       if (decodedPayload == null) {
         importError = "画像からQRコードを読み取れませんでした。QRコード全体がはっきり写っている画像を選んでください。"
         return@launch
@@ -431,15 +438,25 @@ fun QrCodeSetupScreen(onBack: () -> Unit) {
             ) {
               Text("カメラを許可する", fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-              Text(
-                text = "※ 権限ダイアログが出ない場合は、端末の設定 → アプリ → MathWake → カメラ を許可してください。",
-                fontSize = 10.sp,
-                color = Slate400,
-                lineHeight = 14.sp,
-                modifier = Modifier.padding(top = 6.dp)
-              )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+              onClick = { PermissionManager.openAppDetails(context) },
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp),
+              shape = RoundedCornerShape(12.dp),
+              border = androidx.compose.foundation.BorderStroke(1.dp, Slate700),
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = Slate200)
+            ) {
+              Text("端末のアプリ設定を開く", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
+            Text(
+              text = "※ 権限ダイアログが出ない場合は、上のボタンから 端末の設定 → アプリ → MathWake → カメラ を許可してください。",
+              fontSize = 10.sp,
+              color = Slate400,
+              lineHeight = 14.sp,
+              modifier = Modifier.padding(top = 6.dp)
+            )
           }
         }
       }

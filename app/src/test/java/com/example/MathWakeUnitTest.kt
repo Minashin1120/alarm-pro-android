@@ -27,6 +27,7 @@ import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.AntiOversleepV2Phase
 import com.example.util.AntiOversleepV2StateMachine
+import com.example.util.LockdownPermissionStatus
 import com.example.util.QrUnlockPayload
 import com.example.util.RebootRecoveryPolicy
 import com.example.util.RingingAlarmBootAction
@@ -47,6 +48,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
+import java.util.Calendar
+import java.util.TimeZone
 import kotlin.random.Random
 
 class MathWakeUnitTest {
@@ -2765,6 +2768,490 @@ class MathWakeUnitTest {
         nowMillis = 5_000L,
       )
     )
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_preventsNonQrSplitBrainAndAllowsRealAlarmOverTest() {
+    val nonQrAlarm2 = AlarmEntity(
+      id = 2L,
+      hour = 7,
+      minute = 1,
+      label = "通常アラーム2",
+      isEnabled = true,
+      daysOfWeek = 127,
+      difficulty = MathProblemGenerator.DIFF_EASY,
+      requiredCorrectCount = 2,
+      qrRequired = false,
+    )
+
+    // Overlapping non-QR alarm while another real non-QR alarm is ringing must be ignored so
+    // Activity and AlarmService never split-brain on different alarm IDs.
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(
+        AlarmPostFireAction.RescheduleRepeating(nonQrAlarm2)
+      ),
+      AlarmTriggerResolver.resolve(
+        intentPayload = AlarmTriggerPayload.fromAlarmEntity(nonQrAlarm2),
+        isLockScreenTest = false,
+        isExistingSessionTrigger = false,
+        dbAlarm = nonQrAlarm2,
+        dbLookupSucceeded = true,
+        activeSession = null,
+        isAnyAlarmCurrentlyRinging = true,
+        currentlyRingingAlarmId = 1L,
+        isCurrentAlarmTest = false,
+      )
+    )
+
+    // If the currently ringing alarm is a test alarm, a real scheduled alarm MUST supersede it.
+    val overTestDecision = AlarmTriggerResolver.resolve(
+      intentPayload = AlarmTriggerPayload.fromAlarmEntity(nonQrAlarm2),
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = nonQrAlarm2,
+      dbLookupSucceeded = true,
+      activeSession = null,
+      isAnyAlarmCurrentlyRinging = true,
+      currentlyRingingAlarmId = AlarmScheduler.IMMEDIATE_TEST_ALARM_ID,
+      isCurrentAlarmTest = true,
+    )
+    assertTrue(overTestDecision is AlarmTriggerDecision.Fire)
+
+    // AlarmServiceStartDecider also supersedes a ringing test alarm for any real incoming alarm.
+    val ringingTestState = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = AlarmScheduler.IMMEDIATE_TEST_ALARM_ID,
+      triggerId = 100L,
+      qrRequired = true,
+      isTestAlarm = true,
+    )
+    assertEquals(
+      AlarmServiceStartDecision.START_OR_REPLACE,
+      AlarmServiceStartDecider.resolve(
+        current = ringingTestState,
+        incoming = AlarmTriggerPayload.fromAlarmEntity(nonQrAlarm2),
+        incomingTriggerId = 101L,
+        incomingIsTest = false,
+      )
+    )
+
+    // ActiveAlarmIntentDecider rejects an incoming non-QR alarm when AlarmService keeps existing.
+    val currentAlarm1 = ActiveAlarmParams(
+      alarmId = 1L,
+      triggerId = 500L,
+      label = "通常1",
+      baseDifficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = false,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 1L,
+    )
+    val incomingAlarm2 = currentAlarm1.copy(alarmId = 2L, triggerId = 501L, launchNonce = 2L)
+    val activeServiceAlarm1 = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 1L,
+      triggerId = 500L,
+      qrRequired = false,
+      isTestAlarm = false,
+    )
+    assertFalse(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentAlarm1,
+        hasDismissed = false,
+        incoming = incomingAlarm2,
+        isFocusReclaim = false,
+        activeServiceState = activeServiceAlarm1,
+      )
+    )
+
+    // When AlarmService.onStartCommand already transitioned to a legitimate replacement alarm
+    // (e.g. QR alarm upgrading non-QR alarm, or real alarm replacing a QR test alarm),
+    // activeServiceState.triggerId already equals incoming.triggerId and Activity MUST apply it.
+    val incomingQrUpgrade = incomingAlarm2.copy(triggerId = 502L, qrRequired = true, launchNonce = 3L)
+    val serviceAlreadyOnQrUpgrade = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 2L,
+      triggerId = 502L,
+      qrRequired = true,
+      isTestAlarm = false,
+    )
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentAlarm1,
+        hasDismissed = false,
+        incoming = incomingQrUpgrade,
+        isFocusReclaim = false,
+        activeServiceState = serviceAlreadyOnQrUpgrade,
+      )
+    )
+
+    // A real non-QR alarm MUST supersede a ringing QR test alarm in Activity as well.
+    val currentQrTest = currentAlarm1.copy(
+      alarmId = AlarmScheduler.IMMEDIATE_TEST_ALARM_ID,
+      triggerId = 600L,
+      qrRequired = true,
+      isTestAlarm = true,
+    )
+    val realNonQrIncoming = incomingAlarm2.copy(
+      triggerId = 601L,
+      qrRequired = false,
+      isTestAlarm = false,
+    )
+    val serviceAlreadyOnRealNonQr = ActiveRingingAlarmState(
+      isAlarmActive = true,
+      alarmId = 2L,
+      triggerId = 601L,
+      qrRequired = false,
+      isTestAlarm = false,
+    )
+    assertTrue(
+      ActiveAlarmIntentDecider.shouldApplyIncoming(
+        current = currentQrTest,
+        hasDismissed = false,
+        incoming = realNonQrIncoming,
+        isFocusReclaim = false,
+        activeServiceState = serviceAlreadyOnRealNonQr,
+      )
+    )
+  }
+
+  @Test
+  fun testReconcileWithActiveSessions_preservesUpgradedQrAndClearsStaleV2Ids() {
+    val nonQrV1 = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 400L,
+      sourceAlarmId = 5L,
+      label = "非QR二度寝",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 1_000L,
+    )!!
+
+    val qrPayload = AlarmTriggerPayload(
+      alarmId = 5L,
+      label = "昇格QR",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = true,
+    )
+    assertTrue(qrPayload.reconcileWithActiveSession(nonQrV1).qrRequired)
+
+    val paramsWithStaleV2 = ActiveAlarmParams(
+      alarmId = 5L,
+      triggerId = 700L,
+      label = "昇格QR",
+      baseDifficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      qrRequired = true,
+      antiOversleepSessionId = 0L,
+      antiOversleepStep = -1,
+      antiOversleepTotal = 0,
+      antiOversleepIntervalMinutes = 0,
+      launchNonce = 1L,
+      antiOversleepV2SessionId = 999L,
+      antiOversleepV2RetriggerCount = 2,
+    )
+    val reconciledV1 = paramsWithStaleV2.reconcileWithActiveSession(nonQrV1)
+    assertTrue(reconciledV1.qrRequired)
+    assertEquals(400L, reconciledV1.antiOversleepSessionId)
+    assertEquals(0L, reconciledV1.antiOversleepV2SessionId)
+    assertEquals(0, reconciledV1.antiOversleepV2RetriggerCount)
+
+    val nonQrV2 = AntiOversleepV2StateMachine.startSession(
+      sessionId = 800L,
+      sourceAlarmId = 6L,
+      label = "非QRv2",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      inactivityMinutes = 5,
+      confirmSeconds = 30,
+      monitorMinutes = 30,
+      nowMillis = 1_000L,
+    ).copy(phase = AntiOversleepV2Phase.RETRIGGER_RINGING, retriggerCount = 1)
+    val reconciledV2 = paramsWithStaleV2
+      .copy(antiOversleepV2SessionId = 0L, antiOversleepV2RetriggerCount = 0)
+      .reconcileWithActiveV2Session(nonQrV2)
+    assertTrue(reconciledV2.qrRequired)
+    assertEquals(800L, reconciledV2.antiOversleepV2SessionId)
+  }
+
+  @Test
+  fun testAlarmTriggerResolver_preventsV1V2Coexistence() {
+    val v1Alarm = AlarmEntity(
+      id = 15L,
+      hour = 7,
+      minute = 0,
+      label = "二度寝アラーム",
+      isEnabled = true,
+      daysOfWeek = 127,
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      antiOversleepEnabled = true,
+      antiOversleepIntervalMinutes = 5,
+      antiOversleepRepeatCount = 2,
+    )
+    val monitoringV2 = AntiOversleepV2StateMachine.startSession(
+      sessionId = 900L,
+      sourceAlarmId = 20L,
+      label = "監視中v2",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      inactivityMinutes = 5,
+      confirmSeconds = 30,
+      monitorMinutes = 30,
+      nowMillis = 1_000L,
+    )
+
+    // While v2 is MONITORING, firing a v1 alarm must not start a simultaneous v1 session.
+    val decision = AlarmTriggerResolver.resolve(
+      intentPayload = AlarmTriggerPayload.fromAlarmEntity(v1Alarm),
+      isLockScreenTest = false,
+      isExistingSessionTrigger = false,
+      dbAlarm = v1Alarm,
+      dbLookupSucceeded = true,
+      activeSession = null,
+      activeV2Session = monitoringV2,
+    )
+    assertTrue(decision is AlarmTriggerDecision.Fire)
+    assertFalse((decision as AlarmTriggerDecision.Fire).shouldStartAntiOversleepSession)
+
+    // While v2 is RETRIGGER_RINGING, an existing v1 follow-up trigger must not hijack it.
+    val activeV1 = AntiOversleepStateMachine.startInitialSession(
+      existing = null,
+      sessionId = 901L,
+      sourceAlarmId = 15L,
+      label = "v1",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = false,
+      volumePercent = 85,
+      vibrate = true,
+      qrRequired = false,
+      intervalMinutes = 5,
+      repeatCount = 2,
+      nowMillis = 1_000L,
+    )!!
+    val waitingV1 = AntiOversleepStateMachine.onAlarmDismissed(activeV1, 901L, 0, 2_000L)!!
+    val ringingV2 = monitoringV2.copy(phase = AntiOversleepV2Phase.RETRIGGER_RINGING, retriggerCount = 1)
+    assertEquals(
+      AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(AlarmPostFireAction.None),
+      AlarmTriggerResolver.resolve(
+        intentPayload = AlarmTriggerPayload.fromAntiOversleepSession(waitingV1, step = 1),
+        isLockScreenTest = false,
+        isExistingSessionTrigger = true,
+        dbAlarm = null,
+        dbLookupSucceeded = false,
+        activeSession = waitingV1,
+        activeV2Session = ringingV2,
+      )
+    )
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_allowsCameraPromptAcrossAndroidVersionsAndOems() {
+    val ownPkg = "com.aistudio.mathwake.qvxn"
+
+    // Android 7-9 packageinstaller & MIUI runtime GrantPermissionsActivity allowed while ringing.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.packageinstaller",
+        className = "com.android.packageinstaller.permission.ui.GrantPermissionsActivity",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+      )
+    )
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.lbe.security.miui",
+        className = "com.android.packageinstaller.permission.ui.GrantPermissionsActivity",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+      )
+    )
+    // Android 10-16 modal AlertDialog inside permissioncontroller allowed while actively requesting CAMERA.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.permissioncontroller",
+        className = "android.app.AlertDialog",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+        isRequestingCameraPermission = true,
+      )
+    )
+    // Without active CAMERA request, generic permissioncontroller AlertDialog stays blocked.
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.permissioncontroller",
+        className = "android.app.AlertDialog",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+        isRequestingCameraPermission = false,
+      )
+    )
+    // Even during CAMERA request, UninstallerActivity and ManagePermissionsActivity stay blocked.
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.packageinstaller",
+        className = "com.android.packageinstaller.UninstallerActivity",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+        isRequestingCameraPermission = true,
+      )
+    )
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.permissioncontroller",
+        className = "com.android.permissioncontroller.permission.ui.ManagePermissionsActivity",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+        isRequestingCameraPermission = true,
+      )
+    )
+  }
+
+  @Test
+  fun testAlarmScheduler_calculateNextTriggerTime_handlesDstSpringForwardAndMinTriggerGuard() {
+    val laTz = TimeZone.getTimeZone("America/Los_Angeles")
+    // 2026-03-08 is US DST spring-forward Sunday (02:00 -> 03:00). At 04:00 local, a 02:30 daily
+    // alarm must schedule for Monday 2026-03-09 at 02:30 (NOT 03:30).
+    val dstSundayAfterJump = Calendar.getInstance(laTz).apply {
+      set(2026, Calendar.MARCH, 8, 4, 0, 0)
+      set(Calendar.MILLISECOND, 0)
+    }
+    val daily0230 = AlarmEntity(
+      id = 1L,
+      hour = 2,
+      minute = 30,
+      isEnabled = true,
+      daysOfWeek = 127,
+    )
+    val nextDstMillis = AlarmScheduler.calculateNextTriggerTime(daily0230, now = dstSundayAfterJump)
+    val nextDstCal = Calendar.getInstance(laTz).apply { timeInMillis = nextDstMillis }
+    assertEquals(2026, nextDstCal.get(Calendar.YEAR))
+    assertEquals(Calendar.MARCH, nextDstCal.get(Calendar.MONTH))
+    assertEquals(9, nextDstCal.get(Calendar.DAY_OF_MONTH))
+    assertEquals(2, nextDstCal.get(Calendar.HOUR_OF_DAY))
+    assertEquals(30, nextDstCal.get(Calendar.MINUTE))
+
+    // Early broadcast delivery at 06:59:59.950 for a repeating 07:00 alarm with +65s guard must
+    // schedule for tomorrow instead of double-firing today's 07:00 occurrence.
+    val justBefore7 = Calendar.getInstance(laTz).apply {
+      set(2026, Calendar.MARCH, 10, 6, 59, 59)
+      set(Calendar.MILLISECOND, 950)
+    }
+    val daily0700 = AlarmEntity(id = 2L, hour = 7, minute = 0, isEnabled = true, daysOfWeek = 127)
+    val guardedMillis = AlarmScheduler.calculateNextTriggerTime(
+      alarm = daily0700,
+      now = justBefore7,
+      minTriggerAtMillis = justBefore7.timeInMillis + 65_000L,
+    )
+    val guardedCal = Calendar.getInstance(laTz).apply { timeInMillis = guardedMillis }
+    assertEquals(11, guardedCal.get(Calendar.DAY_OF_MONTH))
+    assertEquals(7, guardedCal.get(Calendar.HOUR_OF_DAY))
+    assertEquals(0, guardedCal.get(Calendar.MINUTE))
+  }
+
+  @Test
+  fun testActiveAlarmProgressResolver_toleratesMinorBackwardClockSkew() {
+    val saved = ActiveAlarmProgress(
+      progressKey = "trigger:1234",
+      streak = 3,
+      isMathCompleted = true,
+      isQrVerified = false,
+      isScannerOpen = false,
+      updatedAtMillis = 1_700_000_000_000L,
+    )
+    // 5-second backward NTP adjustment must NOT discard completed math progress.
+    assertNotNull(
+      ActiveAlarmProgressResolver.resolveInitialProgress(
+        saved = saved,
+        currentKey = "trigger:1234",
+        nowMillis = 1_700_000_000_000L - 5_000L,
+      )
+    )
+    // Large backward jump beyond skew tolerance is rejected.
+    assertNull(
+      ActiveAlarmProgressResolver.resolveInitialProgress(
+        saved = saved,
+        currentKey = "trigger:1234",
+        nowMillis = 1_700_000_000_000L - 120_000L,
+      )
+    )
+  }
+
+  @Test
+  fun testLockdownPermissionStatus_missingCountMatchesAllCriticalGranted() {
+    val criticalOnly = LockdownPermissionStatus(
+      isOverlayGranted = true,
+      isExactAlarmGranted = true,
+      isNotificationGranted = true,
+      isBatteryOptimizationIgnored = true,
+      isDeviceAdminActive = false,
+      isAccessibilityEnabled = false,
+      isAccessibilityControlGranted = false,
+      isDeviceOwner = false,
+    )
+    assertTrue(criticalOnly.allCriticalGranted)
+    assertEquals(0, criticalOnly.missingCount)
+    assertFalse(criticalOnly.isFullLockdownGranted)
+
+    val missingNotification = criticalOnly.copy(isNotificationGranted = false)
+    assertFalse(missingNotification.allCriticalGranted)
+    assertEquals(1, missingNotification.missingCount)
+  }
+
+  @Test
+  fun testRingingAlarmSnapshot_preservesAntiOversleepV2Settings() {
+    val snapshot = RingingAlarmSnapshot(
+      alarmId = 77L,
+      label = "朝v2",
+      difficulty = MathProblemGenerator.DIFF_HARD,
+      requiredCorrectCount = 4,
+      useDeviceVolume = false,
+      volumePercent = 90,
+      vibrate = true,
+      qrRequired = true,
+      bootCount = 12,
+      antiOversleepV2Enabled = true,
+      antiOversleepV2InactivityMinutes = 6,
+      antiOversleepV2ConfirmSeconds = 45,
+      antiOversleepV2MonitorMinutes = 40,
+    )
+    val payload = AlarmTriggerPayload.fromRingingAlarmSnapshot(snapshot)
+    assertTrue(payload.antiOversleepV2Enabled)
+    assertEquals(6, payload.antiOversleepV2InactivityMinutes)
+    assertEquals(45, payload.antiOversleepV2ConfirmSeconds)
+    assertEquals(40, payload.antiOversleepV2MonitorMinutes)
   }
 }
 

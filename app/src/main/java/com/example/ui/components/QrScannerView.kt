@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -98,14 +99,19 @@ fun QrScannerView(
           .build()
         imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
           try {
+            if (disposed) return@setAnalyzer
             val payload = QrCodeDecoder.decode(imageProxy)
-            if (payload != null) {
-              val now = System.currentTimeMillis()
-              // Debounce so a frame storm cannot spam the caller; the caller may still
-              // reject a wrong QR and keep scanning.
+            if (payload != null && !disposed) {
+              val now = SystemClock.elapsedRealtime()
+              // Debounce with monotonic clock so a frame storm or backward wall-clock sync
+              // cannot spam or stall the caller.
               if (now - lastDeliveredAt.get() > 1200L) {
                 lastDeliveredAt.set(now)
-                mainExecutor.execute { currentOnQrDetected(payload) }
+                mainExecutor.execute {
+                  if (!disposed) {
+                    currentOnQrDetected(payload)
+                  }
+                }
               }
             }
           } catch (e: Exception) {
@@ -126,6 +132,8 @@ fun QrScannerView(
         errorMessage = null
       } catch (e: Exception) {
         Log.w("QrScannerView", "Could not bind camera", e)
+        boundCamera = null
+        torchEnabled = false
         errorMessage = "カメラを起動できませんでした。別のカメラに切り替えてみてください。"
       }
     }
@@ -138,12 +146,14 @@ fun QrScannerView(
         boundCamera?.cameraControl?.enableTorch(false)
       } catch (_: Exception) {
       }
+      boundCamera = null
+      torchEnabled = false
       try {
-        boundProvider?.unbindAll()
+        analysis?.clearAnalyzer()
       } catch (_: Exception) {
       }
       try {
-        analysis?.clearAnalyzer()
+        boundProvider?.unbindAll()
       } catch (_: Exception) {
       }
       analyzerExecutor.shutdown()

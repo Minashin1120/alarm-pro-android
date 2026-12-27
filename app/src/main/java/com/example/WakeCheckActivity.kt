@@ -84,8 +84,11 @@ import com.example.ui.theme.Slate950
 import com.example.ui.theme.TealDark
 import com.example.ui.theme.TealV2
 import com.example.util.ActivityMonitorMode
+import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepV2Manager
+import com.example.util.AntiOversleepV2Phase
 import com.example.util.AntiOversleepV2StateMachine
+import com.example.util.WakeCheckOverlayController
 import kotlinx.coroutines.delay
 
 /**
@@ -131,6 +134,7 @@ class WakeCheckActivity : ComponentActivity() {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     configureShowOverLockScreen()
+    WakeCheckOverlayController.dismiss(this)
 
     applyIncomingIntent(intent)
 
@@ -141,6 +145,7 @@ class WakeCheckActivity : ComponentActivity() {
 
         val params = paramsState ?: return@MyApplicationTheme
         WakeCheckScreen(
+          sessionId = params.sessionId,
           label = params.label,
           inactivityMinutes = params.inactivityMinutes,
           confirmSeconds = params.confirmSeconds,
@@ -149,6 +154,7 @@ class WakeCheckActivity : ComponentActivity() {
           mode = params.mode,
           onConfirmAwake = { handleConfirmed(params) },
           onDeadlineExpired = { handleExpired(params) },
+          onSessionNoLongerPending = { handleSessionNoLongerPending() },
         )
       }
     }
@@ -158,6 +164,7 @@ class WakeCheckActivity : ComponentActivity() {
     super.onNewIntent(intent)
     setIntent(intent)
     hasResolved = false
+    WakeCheckOverlayController.dismiss(this)
     applyIncomingIntent(intent)
     if (paramsState?.isTest == false) {
       LockTaskController.enter(this)
@@ -166,9 +173,20 @@ class WakeCheckActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
-    // For real (non-test) wake checks, enter Device Owner lock task mode so the OS disables
-    // the power menu while the user is being asked to confirm they are awake.
-    if (paramsState?.isTest == false) {
+    WakeCheckOverlayController.dismiss(this)
+    val params = paramsState
+    if (params != null && !params.isTest) {
+      val active = AntiOversleepV2Manager.getActiveSession(this)
+      if (
+        active == null ||
+        active.sessionId != params.sessionId ||
+        active.phase != AntiOversleepV2Phase.WAKE_CHECK_PENDING
+      ) {
+        handleSessionNoLongerPending()
+        return
+      }
+      // For real (non-test) wake checks, enter Device Owner lock task mode so the OS disables
+      // the power menu while the user is being asked to confirm they are awake.
       LockTaskController.enter(this)
     }
   }
@@ -178,6 +196,30 @@ class WakeCheckActivity : ComponentActivity() {
     if (hasFocus && !hasResolved && paramsState?.isTest == false) {
       LockTaskController.enter(this)
     }
+  }
+
+  override fun onDestroy() {
+    val isTest = paramsState?.isTest == true
+    if (isTest && isFinishing && !hasResolved) {
+      AntiOversleepV2Manager.cancelWakeCheckNotification(this)
+    }
+    if ((isFinishing || hasResolved) && !isAnyAlarmRingingOrStarting()) {
+      LockTaskController.exit(this)
+    }
+    super.onDestroy()
+  }
+
+  private fun isAnyAlarmRingingOrStarting(): Boolean {
+    return AlarmService.isStartingOrActive() || AntiOversleepV2Manager.isRingingFast(this)
+  }
+
+  private fun handleSessionNoLongerPending() {
+    if (hasResolved) return
+    hasResolved = true
+    if (!isAnyAlarmRingingOrStarting()) {
+      LockTaskController.exit(this)
+    }
+    finishAndRemoveTask()
   }
 
   private fun applyIncomingIntent(source: Intent) {
@@ -240,16 +282,32 @@ class WakeCheckActivity : ComponentActivity() {
     if (params.isTest) {
       AntiOversleepV2Manager.cancelWakeCheckNotification(this)
       Toast.makeText(this, params.mode.testCompleteToast, Toast.LENGTH_SHORT).show()
-    } else {
-      val remaining = AntiOversleepV2Manager.confirmAwake(this, params.sessionId)
-      val toastMsg = if (remaining == null) {
-        params.mode.completedToast
-      } else {
-        params.mode.confirmedToast
+      if (!isAnyAlarmRingingOrStarting()) {
+        LockTaskController.exit(this)
       }
-      Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+    } else {
+      when (AntiOversleepV2Manager.confirmAwakeDetailed(this, params.sessionId)) {
+        is AntiOversleepV2Manager.WakeCheckConfirmResult.Confirmed -> {
+          Toast.makeText(this, params.mode.confirmedToast, Toast.LENGTH_SHORT).show()
+          if (!isAnyAlarmRingingOrStarting()) {
+            LockTaskController.exit(this)
+          }
+        }
+        AntiOversleepV2Manager.WakeCheckConfirmResult.Completed -> {
+          Toast.makeText(this, params.mode.completedToast, Toast.LENGTH_SHORT).show()
+          if (!isAnyAlarmRingingOrStarting()) {
+            LockTaskController.exit(this)
+          }
+        }
+        AntiOversleepV2Manager.WakeCheckConfirmResult.AlreadyExpiredOrInactive -> {
+          // Re-alarm already started or session ended elsewhere; never exit LockTask while
+          // ActiveAlarmActivity is ringing.
+          if (!isAnyAlarmRingingOrStarting()) {
+            LockTaskController.exit(this)
+          }
+        }
+      }
     }
-    LockTaskController.exit(this)
     finishAndRemoveTask()
   }
 
@@ -257,19 +315,38 @@ class WakeCheckActivity : ComponentActivity() {
     if (hasResolved) return
     hasResolved = true
 
-    LockTaskController.exit(this)
     if (params.isTest) {
+      if (!isAnyAlarmRingingOrStarting()) {
+        LockTaskController.exit(this)
+      }
       AntiOversleepV2Manager.cancelWakeCheckNotification(this)
       launchTestReAlarm(params)
     } else {
+      // Keep Device Owner Lock Task Mode intact while handing directly off to ActiveAlarmActivity
+      // so a paused WakeCheckActivity countdown can never drop kiosk mode on the ringing alarm.
       AntiOversleepV2Manager.triggerReAlarmNow(this, params.sessionId)
+      if (!isAnyAlarmRingingOrStarting()) {
+        LockTaskController.exit(this)
+      }
     }
     finishAndRemoveTask()
   }
 
   private fun launchTestReAlarm(params: WakeCheckParams) {
+    if (
+      AlarmService.isStartingOrActive() ||
+      AntiOversleepManager.isLocked(this) ||
+      AntiOversleepV2Manager.isActive(this)
+    ) {
+      return
+    }
     val triggerId = AlarmScheduler.nextTriggerId()
-    AlarmService.markStartRequested(triggerId)
+    AlarmService.markStartRequested(
+      triggerId = triggerId,
+      alarmId = AlarmScheduler.LOCK_SCREEN_TEST_ALARM_ID,
+      qrRequired = params.qrRequired,
+      isTestAlarm = true,
+    )
     val serviceIntent = Intent(this, AlarmService::class.java).apply {
       action = AlarmService.ACTION_START_ALARM
       putExtra(AlarmScheduler.EXTRA_TRIGGER_ID, triggerId)
@@ -284,10 +361,14 @@ class WakeCheckActivity : ComponentActivity() {
       putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, params.mode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      startForegroundService(serviceIntent)
-    } else {
-      startService(serviceIntent)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        startForegroundService(serviceIntent)
+      } else {
+        startService(serviceIntent)
+      }
+    } catch (_: Exception) {
+      AlarmService.clearStartRequested(triggerId)
     }
 
     val activityIntent = Intent(this, ActiveAlarmActivity::class.java).apply {
@@ -302,6 +383,7 @@ class WakeCheckActivity : ComponentActivity() {
       putExtra(AlarmScheduler.EXTRA_REQUIRED_COUNT, params.requiredCount)
       putExtra(AlarmScheduler.EXTRA_USE_DEVICE_VOLUME, params.useDeviceVolume)
       putExtra(AlarmScheduler.EXTRA_VOLUME_PERCENT, params.volumePercent)
+      putExtra(AlarmScheduler.EXTRA_VIBRATE, params.vibrate)
       putExtra(AlarmScheduler.EXTRA_QR_REQUIRED, params.qrRequired)
       putExtra(AlarmScheduler.EXTRA_MONITOR_MODE, params.mode.name)
       putExtra(AlarmScheduler.EXTRA_IS_TEST_ALARM, true)
@@ -315,6 +397,7 @@ class WakeCheckActivity : ComponentActivity() {
 
 @Composable
 private fun WakeCheckScreen(
+  sessionId: Long,
   label: String,
   inactivityMinutes: Int,
   confirmSeconds: Int,
@@ -323,20 +406,35 @@ private fun WakeCheckScreen(
   mode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   onConfirmAwake: () -> Unit,
   onDeadlineExpired: () -> Unit,
+  onSessionNoLongerPending: () -> Unit,
 ) {
+  val context = androidx.compose.ui.platform.LocalContext.current
   val isAntiDoze = mode == ActivityMonitorMode.ANTI_DOZE
   val primaryAccent = if (isAntiDoze) IndigoDoze else TealV2
   val bgAccent = if (isAntiDoze) IndigoDark else TealDark
   var nowMillis by remember(deadlineAtMillis) { mutableLongStateOf(System.currentTimeMillis()) }
 
-  LaunchedEffect(deadlineAtMillis) {
+  LaunchedEffect(deadlineAtMillis, sessionId, isTest) {
+    var pollCount = 0
     while (true) {
       val now = System.currentTimeMillis()
       nowMillis = now
+      if (!isTest && pollCount % 5 == 0) {
+        val active = AntiOversleepV2Manager.getActiveSession(context)
+        if (
+          active == null ||
+          active.sessionId != sessionId ||
+          active.phase != AntiOversleepV2Phase.WAKE_CHECK_PENDING
+        ) {
+          onSessionNoLongerPending()
+          break
+        }
+      }
       if (now >= deadlineAtMillis) {
         onDeadlineExpired()
         break
       }
+      pollCount++
       delay(100L)
     }
   }

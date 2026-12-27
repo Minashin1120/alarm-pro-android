@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -69,7 +70,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
     private const val ACTIVE_TICK_MS = 1_000L
     private const val IDLE_TICK_MS = 3_000L
-    private const val NOTIFICATION_MIN_REFRESH_INTERVAL_MS = 500L
+    private const val NOTIFICATION_MIN_REFRESH_INTERVAL_MS = 5_000L
     private const val TOUCH_ACTIVITY_DEBOUNCE_MS = 1_000L
 
     @Volatile
@@ -123,7 +124,11 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
           scheduleNotificationRefresh(immediate = true)
         }
         Intent.ACTION_SCREEN_OFF -> {
-          // Screen turned off; software activity stops until unlocked again.
+          // If a floating wake-check overlay is currently shown, promote it to full-screen
+          // WakeCheckActivity so it remains visible over the lock screen.
+          AntiOversleepV2Manager.promoteOverlayToFullScreenWakeCheckIfNeeded(
+            this@AntiOversleepV2MonitorService
+          )
         }
       }
     }
@@ -188,7 +193,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
         .build()
     }
     synchronized(notificationLock) {
-      lastNotificationUpdateAt = now
+      lastNotificationUpdateAt = SystemClock.elapsedRealtime()
       lastNotificationSignature = buildNotificationSignature(session, now)
     }
     startForegroundCompat(notification)
@@ -281,10 +286,10 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
       setBackgroundColor(Color.TRANSPARENT)
       setOnTouchListener { _, event ->
         if (event.action == MotionEvent.ACTION_OUTSIDE && isDeviceUnlockedAndInteractive()) {
-          val now = System.currentTimeMillis()
-          if (now - lastOutsideTouchRecordedAt >= TOUCH_ACTIVITY_DEBOUNCE_MS) {
-            lastOutsideTouchRecordedAt = now
-            AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService, now)
+          val nowElapsed = SystemClock.elapsedRealtime()
+          if (nowElapsed - lastOutsideTouchRecordedAt >= TOUCH_ACTIVITY_DEBOUNCE_MS) {
+            lastOutsideTouchRecordedAt = nowElapsed
+            AntiOversleepV2Manager.recordSoftwareActivity(this@AntiOversleepV2MonitorService)
           }
         }
         false
@@ -342,34 +347,37 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
   override fun onSensorChanged(event: SensorEvent?) {
     val ev = event ?: return
-    val now = System.currentTimeMillis()
+    val nowElapsed = SystemClock.elapsedRealtime()
     // Suppress sensor spikes caused by our own "ブーブー" warning vibration.
     if (AntiOversleepV2ActivityEvaluator.isSuppressedByVibration(
         AntiOversleepV2Manager.lastVibrationAtMillis,
-        now
+        nowElapsed
       )
     ) {
       return
     }
 
+    // Use monotonic sensor capture timestamp (ms) so 500ms FIFO-batched samples retain their
+    // true inter-sample spacing and are immune to wall-clock adjustments.
+    val sampleMs = if (ev.timestamp > 0L) ev.timestamp / 1_000_000L else nowElapsed
     val confirmedMotion = when (ev.sensor.type) {
       Sensor.TYPE_LINEAR_ACCELERATION -> {
         if (ev.values.size >= 3) {
-          motionFilter.onLinearAccelerationSample(ev.values[0], ev.values[1], ev.values[2], now)
+          motionFilter.onLinearAccelerationSample(ev.values[0], ev.values[1], ev.values[2], sampleMs)
         } else {
           false
         }
       }
       Sensor.TYPE_ACCELEROMETER -> {
         if (ev.values.size >= 3) {
-          motionFilter.onAccelerometerSample(ev.values[0], ev.values[1], ev.values[2], now)
+          motionFilter.onAccelerometerSample(ev.values[0], ev.values[1], ev.values[2], sampleMs)
         } else {
           false
         }
       }
       Sensor.TYPE_GYROSCOPE -> {
         if (ev.values.size >= 3) {
-          motionFilter.onGyroscopeSample(ev.values[0], ev.values[1], ev.values[2], now)
+          motionFilter.onGyroscopeSample(ev.values[0], ev.values[1], ev.values[2], sampleMs)
         } else {
           false
         }
@@ -381,7 +389,6 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
       AntiOversleepV2Manager.recordPhysicalActivity(
         context = this,
         isSoftwareCurrentlyInteractiveUnlocked = isDeviceUnlockedAndInteractive(),
-        nowMillis = now,
       )
     }
   }
@@ -462,14 +469,15 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     immediate: Boolean,
   ) {
     val signature = buildNotificationSignature(session, nowMillis)
+    val nowElapsed = SystemClock.elapsedRealtime()
     val shouldPost = synchronized(notificationLock) {
       if (signature == lastNotificationSignature) {
         false
-      } else if (!immediate && nowMillis - lastNotificationUpdateAt < NOTIFICATION_MIN_REFRESH_INTERVAL_MS) {
+      } else if (!immediate && nowElapsed - lastNotificationUpdateAt < NOTIFICATION_MIN_REFRESH_INTERVAL_MS) {
         false
       } else {
         lastNotificationSignature = signature
-        lastNotificationUpdateAt = nowMillis
+        lastNotificationUpdateAt = nowElapsed
         true
       }
     }
@@ -483,8 +491,8 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
   ): String {
     val remainingMonitorMs = (session.monitorEndsAtMillis - nowMillis).coerceAtLeast(0L)
     val remainingInactivityMs = (session.nextWakeCheckAtMillis - nowMillis).coerceAtLeast(0L)
-    val monitorText = AntiOversleepStateMachine.formatCountdown(remainingMonitorMs)
-    val inactivityText = AntiOversleepStateMachine.formatCountdown(remainingInactivityMs)
+    val monitorMinutesBucket = (remainingMonitorMs + 59_999L) / 60_000L
+    val inactivityBucket = (remainingInactivityMs + 29_999L) / 30_000L
     val progress = LiveUpdatesHelper.computeTimeProgress(
       startedAtMillis = session.startedAtMillis,
       endsAtMillis = session.monitorEndsAtMillis,
@@ -492,7 +500,8 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
     )
     val targetWhenMillis = resolveTargetWhenMillis(session, nowMillis)
     return "${session.sessionId}|${session.mode.name}|${session.phase.name}|" +
-      "$monitorText|$inactivityText|$progress|${targetWhenMillis ?: 0L}"
+      "${session.willCompleteWithoutWakeCheck}|$monitorMinutesBucket|$inactivityBucket|" +
+      "$progress|${targetWhenMillis ?: 0L}"
   }
 
   private fun resolveTargetWhenMillis(
@@ -528,18 +537,22 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
 
     val remainingMonitorMs = (session.monitorEndsAtMillis - nowMillis).coerceAtLeast(0L)
     val remainingInactivityMs = (session.nextWakeCheckAtMillis - nowMillis).coerceAtLeast(0L)
-    val monitorText = AntiOversleepStateMachine.formatCountdown(remainingMonitorMs)
+    val monitorMinutesLeft = ((remainingMonitorMs + 59_999L) / 60_000L).coerceAtLeast(0L)
     val inactivityText = AntiOversleepStateMachine.formatCountdown(remainingInactivityMs)
 
     val mode = session.mode
     val title = when (session.phase) {
-      AntiOversleepV2Phase.MONITORING -> "${mode.displayName} 監視中（残り $monitorText）"
+      AntiOversleepV2Phase.MONITORING -> "${mode.displayName} 監視中（残り約 ${monitorMinutesLeft}分）"
       AntiOversleepV2Phase.WAKE_CHECK_PENDING -> "${mode.warningTitle} 確認待ち"
       AntiOversleepV2Phase.RETRIGGER_RINGING -> "${mode.displayName} アラーム鳴動中"
     }
     val text = when (session.phase) {
       AntiOversleepV2Phase.MONITORING ->
-        "物理＋画面操作を監視中・無操作警告まであと $inactivityText"
+        if (session.willCompleteWithoutWakeCheck) {
+          "物理＋画面操作を監視中・このまま監視終了まで残り約 ${monitorMinutesLeft}分"
+        } else {
+          "物理＋画面操作を監視中・無操作警告まであと $inactivityText"
+        }
       AntiOversleepV2Phase.WAKE_CHECK_PENDING ->
         mode.warningBody
       AntiOversleepV2Phase.RETRIGGER_RINGING ->
@@ -557,7 +570,7 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
       AntiOversleepV2Phase.RETRIGGER_RINGING -> mode.alarmChipPrefix
     }
     val targetWhenMillis = resolveTargetWhenMillis(session, nowMillis)
-    val useCountdownChronometer = session.phase != AntiOversleepV2Phase.RETRIGGER_RINGING &&
+    val useCountdownChronometer = session.phase == AntiOversleepV2Phase.MONITORING &&
       targetWhenMillis != null
 
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -566,23 +579,29 @@ class AntiOversleepV2MonitorService : Service(), SensorEventListener {
       .setContentText(text)
       .setOngoing(true)
       .setAutoCancel(false)
+      .setOnlyAlertOnce(true)
       .setPriority(NotificationCompat.PRIORITY_LOW)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setContentIntent(contentIntent)
 
-    LiveUpdatesHelper.applyPromotedOngoing(
-      builder = builder,
-      shortCriticalText = chipText,
-      targetWhenMillis = targetWhenMillis,
-      useCountdownChronometer = useCountdownChronometer,
-      onlyAlertOnce = true,
-      nowMillis = nowMillis,
-    )
-    LiveUpdatesHelper.applyProgressStyle(
-      builder = builder,
-      progress = progress,
-      isAlertState = session.phase != AntiOversleepV2Phase.MONITORING,
-    )
+    // Only promote the monitor notification to the Live Update status-bar chip while in
+    // MONITORING phase; during WAKE_CHECK_PENDING and RETRIGGER_RINGING let notification 1004
+    // or AlarmService (1001) cleanly own the promoted chip without contention.
+    if (session.phase == AntiOversleepV2Phase.MONITORING) {
+      LiveUpdatesHelper.applyPromotedOngoing(
+        builder = builder,
+        shortCriticalText = chipText,
+        targetWhenMillis = targetWhenMillis,
+        useCountdownChronometer = useCountdownChronometer,
+        onlyAlertOnce = true,
+        nowMillis = nowMillis,
+      )
+      LiveUpdatesHelper.applyProgressStyle(
+        builder = builder,
+        progress = progress,
+        isAlertState = false,
+      )
+    }
     return builder.build()
   }
 

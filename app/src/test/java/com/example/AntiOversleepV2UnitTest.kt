@@ -673,4 +673,55 @@ class AntiOversleepV2UnitTest {
       )
     )
   }
+
+  @Test
+  fun physicalMotionFilter_recoversFromBackwardClockJump() {
+    val filter = PhysicalMotionFilter()
+    assertFalse(filter.onLinearAccelerationSample(1.5f, 0f, 0f, 50_000L))
+    // Clock jumps backward to 10_000L: filter must reset cleanly instead of stalling until 50_300L.
+    assertFalse(filter.onLinearAccelerationSample(1.5f, 0f, 0f, 10_000L))
+    assertTrue(filter.onLinearAccelerationSample(1.5f, 0f, 0f, 10_500L))
+  }
+
+  @Test
+  fun stateMachine_corruptedZeroConfirmDeadlineExpiresCleanlyAndWillCompleteFlagAccurate() {
+    val t0 = 1_000_000L
+    val session = AntiOversleepV2StateMachine.startSession(
+      sessionId = 55L,
+      sourceAlarmId = 8L,
+      label = "境界テスト",
+      difficulty = MathProblemGenerator.DIFF_MEDIUM,
+      requiredCorrectCount = 3,
+      useDeviceVolume = true,
+      volumePercent = 80,
+      vibrate = true,
+      qrRequired = false,
+      inactivityMinutes = 5,
+      confirmSeconds = 30,
+      monitorMinutes = 10,
+      nowMillis = t0,
+    )
+    // Early in the session (10m left, 5m inactivity): wake check can still occur.
+    assertFalse(session.willCompleteWithoutWakeCheck)
+
+    // Activity at t0 + 6m (4m left < 5m inactivity): monitoring will complete without wake check.
+    val nearEnd = AntiOversleepV2StateMachine.recordSoftwareActivity(session, t0 + 360_000L)!!
+    assertTrue(nearEnd.willCompleteWithoutWakeCheck)
+
+    // Corrupted WAKE_CHECK_PENDING with confirmDeadlineAtMillis == 0 must expire into re-alarm
+    // instead of wedging indefinitely.
+    val corruptedPending = session.copy(
+      phase = AntiOversleepV2Phase.WAKE_CHECK_PENDING,
+      confirmDeadlineAtMillis = 0L,
+    )
+    val tick = AntiOversleepV2StateMachine.evaluateTick(corruptedPending, t0 + 60_000L)
+    assertTrue(tick is AntiOversleepV2TickResult.TriggerReAlarm)
+
+    val bootAction = AntiOversleepV2StateMachine.resolveBootAction(
+      corruptedPending,
+      t0 + 60_000L,
+      resumeAfterReboot = true,
+    )
+    assertTrue(bootAction is AntiOversleepV2BootAction.TriggerReAlarmImmediately)
+  }
 }

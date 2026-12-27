@@ -36,7 +36,7 @@ object QrCodeDecoder {
 
   private const val TAG = "QrCodeDecoder"
   private const val MAX_PHOTO_DECODE_DIMENSION = 2048
-  private const val MAX_SINGLE_READ_BYTES = 24 * 1024 * 1024
+  private const val MAX_SINGLE_READ_BYTES = 10 * 1024 * 1024
   private val FALLBACK_DOWNSCALE_TARGETS = intArrayOf(1024, 800, 512, 360)
 
   fun decode(image: ImageProxy): String? {
@@ -63,9 +63,17 @@ object QrCodeDecoder {
    * and falls back to [ImageDecoder] on Android 9+ for formats [BitmapFactory] cannot decode.
    */
   fun decodeUri(context: Context, uri: Uri): String? {
-    val bitmap = loadBitmapFromUri(context, uri) ?: return null
+    val bitmap = try {
+      loadBitmapFromUri(context, uri)
+    } catch (e: OutOfMemoryError) {
+      Log.w(TAG, "OutOfMemoryError loading image from URI", e)
+      null
+    } ?: return null
     return try {
       decodeBitmap(bitmap)
+    } catch (e: OutOfMemoryError) {
+      Log.w(TAG, "OutOfMemoryError decoding bitmap from URI", e)
+      null
     } finally {
       bitmap.recycle()
     }
@@ -82,6 +90,9 @@ object QrCodeDecoder {
     } catch (e: Exception) {
       Log.w(TAG, "Failed to read image stream from URI", e)
       null
+    } catch (e: OutOfMemoryError) {
+      Log.w(TAG, "OutOfMemoryError reading image stream", e)
+      null
     }
 
     if (singlePassBytes != null && singlePassBytes.isNotEmpty()) {
@@ -89,6 +100,9 @@ object QrCodeDecoder {
         decodeBitmapBytes(singlePassBytes)
       } catch (e: Exception) {
         Log.w(TAG, "BitmapFactory failed on single-pass bytes", e)
+        null
+      } catch (e: OutOfMemoryError) {
+        Log.w(TAG, "OutOfMemoryError decoding single-pass bytes", e)
         null
       }
       if (decoded != null) return decoded
@@ -118,6 +132,9 @@ object QrCodeDecoder {
     } catch (e: Exception) {
       Log.w(TAG, "Two-pass BitmapFactory decode failed", e)
       null
+    } catch (e: OutOfMemoryError) {
+      Log.w(TAG, "OutOfMemoryError in two-pass decode", e)
+      null
     }
     if (twoPassBitmap != null) return twoPassBitmap
 
@@ -138,6 +155,9 @@ object QrCodeDecoder {
         }
       } catch (e: Exception) {
         Log.w(TAG, "ImageDecoder fallback failed", e)
+        null
+      } catch (e: OutOfMemoryError) {
+        Log.w(TAG, "OutOfMemoryError in ImageDecoder fallback", e)
         null
       }
     }
@@ -185,7 +205,11 @@ object QrCodeDecoder {
     }
 
     try {
-      decodeReadableBitmap(readable)?.let { return it }
+      try {
+        decodeReadableBitmap(readable)?.let { return it }
+      } catch (e: OutOfMemoryError) {
+        Log.w(TAG, "OutOfMemoryError decoding full-size bitmap; trying downscaled copies", e)
+      }
 
       // Retry at progressively smaller dimensions to smooth paper grain, blur, or unusual
       // module-to-pixel ratios that can confuse ZXing's finder pattern detector.
@@ -195,11 +219,16 @@ object QrCodeDecoder {
         val scale = target.toFloat() / maxSide.toFloat()
         val scaledWidth = (readable.width * scale).toInt().coerceAtLeast(1)
         val scaledHeight = (readable.height * scale).toInt().coerceAtLeast(1)
-        val scaled = Bitmap.createScaledBitmap(readable, scaledWidth, scaledHeight, true)
         val decoded = try {
-          decodeReadableBitmap(scaled)
-        } finally {
-          if (scaled !== readable) scaled.recycle()
+          val scaled = Bitmap.createScaledBitmap(readable, scaledWidth, scaledHeight, true)
+          try {
+            decodeReadableBitmap(scaled)
+          } finally {
+            if (scaled !== readable) scaled.recycle()
+          }
+        } catch (e: OutOfMemoryError) {
+          Log.w(TAG, "OutOfMemoryError decoding scaled bitmap ($target px)", e)
+          null
         }
         if (decoded != null) return decoded
       }
@@ -215,7 +244,10 @@ object QrCodeDecoder {
     if (width <= 0 || height <= 0) return null
     val pixels = IntArray(width * height)
     bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-    return decodeArgbPixels(pixels, width, height)
+    if (bitmap.hasAlpha()) {
+      flattenArgbOnWhiteInPlace(pixels)
+    }
+    return decodeOpaqueArgbPixels(pixels, width, height)
   }
 }
 
@@ -253,14 +285,18 @@ internal fun calculateInSampleSize(width: Int, height: Int, maxDimension: Int): 
  * so transparent QR quiet zones do not become black during ZXing luminance conversion.
  */
 internal fun flattenArgbOnWhite(argbPixels: IntArray): IntArray {
-  val output = IntArray(argbPixels.size)
+  val output = argbPixels.copyOf()
+  flattenArgbOnWhiteInPlace(output)
+  return output
+}
+
+internal fun flattenArgbOnWhiteInPlace(argbPixels: IntArray) {
   for (i in argbPixels.indices) {
     val pixel = argbPixels[i]
     val alpha = (pixel ushr 24) and 0xFF
-    if (alpha == 0xFF) {
-      output[i] = pixel
-    } else if (alpha == 0) {
-      output[i] = 0xFFFFFFFF.toInt()
+    if (alpha == 0xFF) continue
+    if (alpha == 0) {
+      argbPixels[i] = 0xFFFFFFFF.toInt()
     } else {
       val r = (pixel ushr 16) and 0xFF
       val g = (pixel ushr 8) and 0xFF
@@ -269,10 +305,9 @@ internal fun flattenArgbOnWhite(argbPixels: IntArray): IntArray {
       val outR = (r * alpha + 255 * invAlpha) / 255
       val outG = (g * alpha + 255 * invAlpha) / 255
       val outB = (b * alpha + 255 * invAlpha) / 255
-      output[i] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+      argbPixels[i] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
     }
   }
-  return output
 }
 
 /**
@@ -306,6 +341,13 @@ internal fun decodeArgbPixels(argbPixels: IntArray, width: Int, height: Int): St
   if (argbPixels.size < width * height) return null
 
   val opaquePixels = flattenArgbOnWhite(argbPixels)
+  return decodeOpaqueArgbPixels(opaquePixels, width, height)
+}
+
+private fun decodeOpaqueArgbPixels(opaquePixels: IntArray, width: Int, height: Int): String? {
+  if (width <= 0 || height <= 0) return null
+  if (opaquePixels.size < width * height) return null
+
   tryDecodeSource(RGBLuminanceSource(width, height, opaquePixels))?.let { return it }
 
   // Retry with an explicit white quiet-zone border for tightly cropped or narrow-margin images.

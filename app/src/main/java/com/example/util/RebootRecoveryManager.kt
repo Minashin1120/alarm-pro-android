@@ -24,6 +24,10 @@ data class RingingAlarmSnapshot(
   val vibrate: Boolean,
   val qrRequired: Boolean,
   val bootCount: Int = -1,
+  val antiOversleepV2Enabled: Boolean = false,
+  val antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+  val antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+  val antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
 )
 
 /**
@@ -98,6 +102,10 @@ object RebootRecoveryManager {
   private const val KEY_VIBRATE = "vibrate"
   private const val KEY_QR_REQUIRED = "qr_required"
   private const val KEY_BOOT_COUNT = "boot_count"
+  private const val KEY_V2_ENABLED = "v2_enabled"
+  private const val KEY_V2_INACTIVITY_MINUTES = "v2_inactivity_minutes"
+  private const val KEY_V2_CONFIRM_SECONDS = "v2_confirm_seconds"
+  private const val KEY_V2_MONITOR_MINUTES = "v2_monitor_minutes"
 
   private const val BOOT_IMMEDIATE_DELAY_MS = 3_000L
 
@@ -156,6 +164,10 @@ object RebootRecoveryManager {
     volumePercent: Int,
     vibrate: Boolean,
     qrRequired: Boolean,
+    antiOversleepV2Enabled: Boolean = false,
+    antiOversleepV2InactivityMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES,
+    antiOversleepV2ConfirmSeconds: Int = AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS,
+    antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
   ) {
     val bootCount = currentBootCount(context)
     context.applicationContext
@@ -171,6 +183,19 @@ object RebootRecoveryManager {
       .putBoolean(KEY_VIBRATE, vibrate)
       .putBoolean(KEY_QR_REQUIRED, qrRequired)
       .putInt(KEY_BOOT_COUNT, bootCount)
+      .putBoolean(KEY_V2_ENABLED, antiOversleepV2Enabled)
+      .putInt(
+        KEY_V2_INACTIVITY_MINUTES,
+        AntiOversleepV2StateMachine.clampInactivityMinutes(antiOversleepV2InactivityMinutes),
+      )
+      .putInt(
+        KEY_V2_CONFIRM_SECONDS,
+        AntiOversleepV2StateMachine.clampConfirmSeconds(antiOversleepV2ConfirmSeconds),
+      )
+      .putInt(
+        KEY_V2_MONITOR_MINUTES,
+        AntiOversleepV2StateMachine.clampMonitorMinutes(antiOversleepV2MonitorMinutes),
+      )
       .commit()
   }
 
@@ -197,6 +222,16 @@ object RebootRecoveryManager {
       vibrate = prefs.getBoolean(KEY_VIBRATE, true),
       qrRequired = prefs.getBoolean(KEY_QR_REQUIRED, false),
       bootCount = prefs.getInt(KEY_BOOT_COUNT, -1),
+      antiOversleepV2Enabled = prefs.getBoolean(KEY_V2_ENABLED, false),
+      antiOversleepV2InactivityMinutes = AntiOversleepV2StateMachine.clampInactivityMinutes(
+        prefs.getInt(KEY_V2_INACTIVITY_MINUTES, AntiOversleepV2StateMachine.DEFAULT_INACTIVITY_MINUTES)
+      ),
+      antiOversleepV2ConfirmSeconds = AntiOversleepV2StateMachine.clampConfirmSeconds(
+        prefs.getInt(KEY_V2_CONFIRM_SECONDS, AntiOversleepV2StateMachine.DEFAULT_CONFIRM_SECONDS)
+      ),
+      antiOversleepV2MonitorMinutes = AntiOversleepV2StateMachine.clampMonitorMinutes(
+        prefs.getInt(KEY_V2_MONITOR_MINUTES, AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES)
+      ),
     )
   }
 
@@ -218,21 +253,32 @@ object RebootRecoveryManager {
   @Synchronized
   fun recoverRingingAlarmAfterBoot(context: Context) {
     val appContext = context.applicationContext
-    // If an anti-oversleep session was resumed on boot, let it own the ring lifecycle.
-    if (AntiOversleepManager.isLocked(appContext)) {
+    // Delayed ACTION_BOOT_COMPLETED can arrive after the user already started or triggered an
+    // alarm on this boot; never touch live ringing audio, keyguard lock, or snapshots.
+    if (AlarmService.isStartingOrActive()) {
+      return
+    }
+    // If an anti-oversleep v1 or v2 session was resumed on boot, let it own the ring lifecycle.
+    if (AntiOversleepManager.isLocked(appContext) || AntiOversleepV2Manager.isActive(appContext)) {
       clearRingingAlarm(appContext)
       AlarmScheduler.cancelBootRecoveryAlarm(appContext)
       return
     }
 
     val snapshot = getPendingRingingAlarm(appContext)
+    val currentBoot = currentBootCount(appContext)
+    if (snapshot != null && snapshot.bootCount >= 0 && currentBoot >= 0 && snapshot.bootCount == currentBoot) {
+      // Snapshot belongs to the current boot (e.g., delayed BOOT_COMPLETED); leave untouched.
+      return
+    }
     val resumeEnabled = isResumeAfterRebootEnabled(appContext)
     when (
       val action = RebootRecoveryPolicy.resolveRingingAlarmBootAction(snapshot, resumeEnabled)
     ) {
       RingingAlarmBootAction.None -> {
         AlarmScheduler.cancelBootRecoveryAlarm(appContext)
-        AlarmService.restoreSystemAudioState(appContext)
+        // Clear both leftover audio overrides and any Device Admin keyguard lock (e.g. test-alarm reboot).
+        cleanupInterruptedAlarmArtifacts(appContext, clearKeyguardLock = true)
       }
       RingingAlarmBootAction.Discard -> {
         clearRingingAlarm(appContext)
@@ -240,7 +286,7 @@ object RebootRecoveryManager {
         cleanupInterruptedAlarmArtifacts(appContext, clearKeyguardLock = true)
       }
       is RingingAlarmBootAction.RetryImmediately -> {
-        val refreshed = action.snapshot.copy(bootCount = currentBootCount(appContext))
+        val refreshed = action.snapshot.copy(bootCount = currentBoot)
         recordRingingAlarm(
           context = appContext,
           alarmId = refreshed.alarmId,
@@ -251,6 +297,10 @@ object RebootRecoveryManager {
           volumePercent = refreshed.volumePercent,
           vibrate = refreshed.vibrate,
           qrRequired = refreshed.qrRequired,
+          antiOversleepV2Enabled = refreshed.antiOversleepV2Enabled,
+          antiOversleepV2InactivityMinutes = refreshed.antiOversleepV2InactivityMinutes,
+          antiOversleepV2ConfirmSeconds = refreshed.antiOversleepV2ConfirmSeconds,
+          antiOversleepV2MonitorMinutes = refreshed.antiOversleepV2MonitorMinutes,
         )
         AlarmScheduler.scheduleBootRecoveryAlarm(
           context = appContext,
@@ -267,6 +317,7 @@ object RebootRecoveryManager {
   @Synchronized
   fun pruneAfterRebootIfDisabled(context: Context) {
     val appContext = context.applicationContext
+    if (AlarmService.isStartingOrActive()) return
     val snapshot = getPendingRingingAlarm(appContext) ?: return
     val currentBoot = currentBootCount(appContext)
     val resumeEnabled = isResumeAfterRebootEnabled(appContext)
@@ -289,7 +340,7 @@ object RebootRecoveryManager {
     }
   }
 
-  private fun clearDeviceAdminKeyguardLock(context: Context) {
+  fun clearDeviceAdminKeyguardLock(context: Context) {
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
       ?: return
     val comp = ComponentName(context, MathWakeDeviceAdminReceiver::class.java)

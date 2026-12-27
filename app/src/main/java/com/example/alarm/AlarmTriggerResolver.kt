@@ -58,7 +58,12 @@ data class AlarmTriggerPayload(
     } else {
       activeSession.currentStep
     }
-    return fromAntiOversleepSession(activeSession, resolvedStep)
+    val reconciled = fromAntiOversleepSession(activeSession, resolvedStep)
+    return if (qrRequired && !reconciled.qrRequired) {
+      reconciled.copy(qrRequired = true)
+    } else {
+      reconciled
+    }
   }
 
   companion object {
@@ -147,6 +152,10 @@ data class AlarmTriggerPayload(
         vibrate = snapshot.vibrate,
         qrRequired = snapshot.qrRequired,
         antiOversleepEnabled = false,
+        antiOversleepV2Enabled = snapshot.antiOversleepV2Enabled,
+        antiOversleepV2InactivityMinutes = snapshot.antiOversleepV2InactivityMinutes,
+        antiOversleepV2ConfirmSeconds = snapshot.antiOversleepV2ConfirmSeconds,
+        antiOversleepV2MonitorMinutes = snapshot.antiOversleepV2MonitorMinutes,
       )
     }
   }
@@ -215,6 +224,7 @@ object AlarmTriggerResolver {
     activeV2Session: AntiOversleepV2Session? = null,
     isAnyAlarmCurrentlyRinging: Boolean = false,
     currentlyRingingAlarmId: Long = -1L,
+    isCurrentAlarmTest: Boolean = false,
   ): AlarmTriggerDecision {
     val isV2Ringing = activeV2Session?.isRinging == true
 
@@ -225,7 +235,7 @@ object AlarmTriggerResolver {
       if (!resumeAfterRebootEnabled || pendingBootRecovery == null) {
         return AlarmTriggerDecision.IgnoreAndCancelBootRecovery
       }
-      if (isQrAlarmCurrentlyRinging) {
+      if (isQrAlarmCurrentlyRinging && !isCurrentAlarmTest) {
         return AlarmTriggerDecision.IgnoreAndCancelBootRecovery
       }
       return AlarmTriggerDecision.Fire(
@@ -246,13 +256,16 @@ object AlarmTriggerResolver {
       if (step < 0 || step < activeSession.currentStep || step > activeSession.totalRepeats) {
         return AlarmTriggerDecision.IgnoreAndCancelFollowup
       }
+      if (isV2Ringing) {
+        return AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(AlarmPostFireAction.None)
+      }
       if (activeSession.isRinging && step == activeSession.currentStep && isSameFollowupCurrentlyRinging) {
         // The exact same anti-oversleep step is already actively ringing in AlarmService;
         // do not re-fire with a new triggerId (which would cut audio and cause stop-guard mismatch).
         return AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(AlarmPostFireAction.None)
       }
       val baseResolved = AlarmTriggerPayload.fromAntiOversleepSession(activeSession, step)
-      val resolved = if (isQrAlarmCurrentlyRinging && !baseResolved.qrRequired) {
+      val resolved = if (isQrAlarmCurrentlyRinging && !isCurrentAlarmTest && !baseResolved.qrRequired) {
         baseResolved.copy(qrRequired = true)
       } else {
         baseResolved
@@ -276,7 +289,7 @@ object AlarmTriggerResolver {
       if (isQrAlarmCurrentlyRinging) {
         return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
       }
-      if (isAnyAlarmCurrentlyRinging && currentlyRingingAlarmId > 0L && currentlyRingingAlarmId == intentPayload.alarmId) {
+      if (isAnyAlarmCurrentlyRinging && (!isCurrentAlarmTest || (currentlyRingingAlarmId > 0L && currentlyRingingAlarmId == intentPayload.alarmId))) {
         return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
       }
       return AlarmTriggerDecision.Fire(
@@ -299,6 +312,10 @@ object AlarmTriggerResolver {
       if (dbAlarm == null || !dbAlarm.isEnabled) {
         return AlarmTriggerDecision.IgnoreAndCancelAlarm(intentPayload.alarmId)
       }
+      if (dbAlarm.isAntiDoze) {
+        // Anti-doze rules are never scheduled in advance; cancel any stale PendingIntent.
+        return AlarmTriggerDecision.IgnoreAndCancelAlarm(dbAlarm.id)
+      }
       val postAction = if (dbAlarm.daysOfWeek != 0) {
         AlarmPostFireAction.RescheduleRepeating(dbAlarm)
       } else {
@@ -307,24 +324,24 @@ object AlarmTriggerResolver {
       if (activeSession?.isRinging == true || isV2Ringing) {
         return AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(postAction)
       }
-      if (isQrAlarmCurrentlyRinging) {
+      if (isQrAlarmCurrentlyRinging && !isCurrentAlarmTest) {
         // Never interrupt an active QR-required alarm (even with another QR alarm), otherwise
         // completed math / QR scan progress would be reset or audio cut mid-unlock.
-        return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(postAction)
-      }
-      if (isAnyAlarmCurrentlyRinging && currentlyRingingAlarmId > 0L && currentlyRingingAlarmId == dbAlarm.id) {
         return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(postAction)
       }
       val resolved = AlarmTriggerPayload.fromAlarmEntity(dbAlarm).copy(
         difficulty = normalizeDifficulty(dbAlarm.difficulty),
       )
-      if (dbAlarm.isAntiDoze) {
-        // Anti-doze rules are never scheduled in advance; cancel any stale PendingIntent.
-        return AlarmTriggerDecision.IgnoreAndCancelAlarm(dbAlarm.id)
+      if (isAnyAlarmCurrentlyRinging && !isCurrentAlarmTest) {
+        val isSameAlarm = currentlyRingingAlarmId > 0L && currentlyRingingAlarmId == dbAlarm.id
+        val wouldServiceKeepExisting = !resolved.qrRequired && !dbAlarm.antiOversleepEnabled
+        if (isSameAlarm || wouldServiceKeepExisting) {
+          return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(postAction)
+        }
       }
       return AlarmTriggerDecision.Fire(
         payload = resolved,
-        shouldStartAntiOversleepSession = dbAlarm.antiOversleepEnabled && activeSession == null,
+        shouldStartAntiOversleepSession = dbAlarm.antiOversleepEnabled && activeSession == null && activeV2Session == null,
         postFireAction = postAction,
       )
     }
@@ -332,14 +349,11 @@ object AlarmTriggerResolver {
     if (activeSession?.isRinging == true || isV2Ringing) {
       return AlarmTriggerDecision.IgnoreWhileAntiOversleepRinging(AlarmPostFireAction.None)
     }
-    if (isQrAlarmCurrentlyRinging) {
-      return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
-    }
-    if (isAnyAlarmCurrentlyRinging && currentlyRingingAlarmId > 0L && currentlyRingingAlarmId == intentPayload.alarmId) {
+    if (isQrAlarmCurrentlyRinging && !isCurrentAlarmTest) {
       return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
     }
 
-    // Safety fallback when DB lookup unexpectedly throws: still ring (or start anti-doze) using intent extras.
+    // Safety fallback when DB lookup unexpectedly throws: still ring using intent extras.
     val fallbackPayload = intentPayload.copy(
       difficulty = normalizeDifficulty(intentPayload.difficulty),
       requiredCorrectCount = intentPayload.requiredCorrectCount.coerceAtLeast(1),
@@ -347,9 +361,16 @@ object AlarmTriggerResolver {
     if (fallbackPayload.isAntiDoze) {
       return AlarmTriggerDecision.IgnoreAndCancelAlarm(fallbackPayload.alarmId)
     }
+    if (isAnyAlarmCurrentlyRinging && !isCurrentAlarmTest) {
+      val isSameAlarm = currentlyRingingAlarmId > 0L && currentlyRingingAlarmId == fallbackPayload.alarmId
+      val wouldServiceKeepExisting = !fallbackPayload.qrRequired && !fallbackPayload.antiOversleepEnabled
+      if (isSameAlarm || wouldServiceKeepExisting) {
+        return AlarmTriggerDecision.IgnoreWhileQrAlarmRinging(AlarmPostFireAction.None)
+      }
+    }
     return AlarmTriggerDecision.Fire(
       payload = fallbackPayload,
-      shouldStartAntiOversleepSession = fallbackPayload.antiOversleepEnabled && activeSession == null,
+      shouldStartAntiOversleepSession = fallbackPayload.antiOversleepEnabled && activeSession == null && activeV2Session == null,
       postFireAction = AlarmPostFireAction.None,
     )
   }
@@ -446,7 +467,8 @@ data class ActiveAlarmParams(
       useDeviceVolume = activeSession.useDeviceVolume,
       volumePercent = activeSession.volumePercent.coerceIn(0, 100),
       vibrate = activeSession.vibrate,
-      qrRequired = activeSession.qrRequired,
+      qrRequired = qrRequired || activeSession.qrRequired,
+      isTestAlarm = false,
       antiOversleepSessionId = activeSession.sessionId,
       antiOversleepStep = resolvedStep,
       antiOversleepTotal = activeSession.totalRepeats.coerceAtLeast(1),
@@ -459,6 +481,8 @@ data class ActiveAlarmParams(
       antiOversleepV2InactivityMinutes = activeSession.antiOversleepV2InactivityMinutes,
       antiOversleepV2ConfirmSeconds = activeSession.antiOversleepV2ConfirmSeconds,
       antiOversleepV2MonitorMinutes = activeSession.antiOversleepV2MonitorMinutes,
+      antiOversleepV2SessionId = 0L,
+      antiOversleepV2RetriggerCount = 0,
     )
   }
 
@@ -478,7 +502,7 @@ data class ActiveAlarmParams(
       useDeviceVolume = activeV2Session.useDeviceVolume,
       volumePercent = activeV2Session.volumePercent.coerceIn(0, 100),
       vibrate = activeV2Session.vibrate,
-      qrRequired = activeV2Session.qrRequired,
+      qrRequired = qrRequired || activeV2Session.qrRequired,
       isTestAlarm = false,
       antiOversleepV2Enabled = true,
       antiOversleepV2InactivityMinutes = activeV2Session.inactivityMinutes,
@@ -489,6 +513,34 @@ data class ActiveAlarmParams(
       monitorMode = activeV2Session.mode,
     )
   }
+
+  fun toTriggerPayload(): AlarmTriggerPayload = AlarmTriggerPayload(
+    alarmId = alarmId,
+    label = label,
+    difficulty = baseDifficulty,
+    requiredCorrectCount = requiredCount,
+    useDeviceVolume = useDeviceVolume,
+    volumePercent = volumePercent,
+    vibrate = vibrate,
+    qrRequired = qrRequired,
+    antiOversleepEnabled = antiOversleepSessionId > 0L,
+    antiOversleepIntervalMinutes = antiOversleepIntervalMinutes,
+    antiOversleepRepeatCount = antiOversleepTotal,
+    antiOversleepSessionId = antiOversleepSessionId,
+    antiOversleepStep = antiOversleepStep,
+    antiOversleepTotal = antiOversleepTotal,
+    antiOversleepStage = antiOversleepStage,
+    thirdSleepEnabled = thirdSleepEnabled,
+    thirdSleepIntervalMinutes = thirdSleepIntervalMinutes,
+    thirdSleepRepeatCount = thirdSleepRepeatCount,
+    antiOversleepV2Enabled = antiOversleepV2Enabled,
+    antiOversleepV2InactivityMinutes = antiOversleepV2InactivityMinutes,
+    antiOversleepV2ConfirmSeconds = antiOversleepV2ConfirmSeconds,
+    antiOversleepV2MonitorMinutes = antiOversleepV2MonitorMinutes,
+    antiOversleepV2SessionId = antiOversleepV2SessionId,
+    antiOversleepV2RetriggerCount = antiOversleepV2RetriggerCount,
+    monitorMode = monitorMode,
+  )
 }
 
 /**
@@ -502,6 +554,7 @@ object ActiveAlarmIntentDecider {
     hasDismissed: Boolean,
     incoming: ActiveAlarmParams,
     isFocusReclaim: Boolean,
+    activeServiceState: ActiveRingingAlarmState? = null,
   ): Boolean {
     if (current == null) return true
     if (isFocusReclaim) {
@@ -509,6 +562,30 @@ object ActiveAlarmIntentDecider {
       return false
     }
     if (hasDismissed) return true
+    val serviceAlreadyMatchesIncoming = activeServiceState != null &&
+      activeServiceState.isAlarmActive &&
+      incoming.triggerId > 0L &&
+      activeServiceState.triggerId == incoming.triggerId
+    if (
+      activeServiceState != null &&
+      activeServiceState.isAlarmActive &&
+      !serviceAlreadyMatchesIncoming
+    ) {
+      val serviceDecision = AlarmServiceStartDecider.resolve(
+        current = activeServiceState,
+        incoming = incoming.toTriggerPayload(),
+        incomingTriggerId = incoming.triggerId,
+        incomingIsTest = incoming.isTestAlarm,
+      )
+      if (serviceDecision == AlarmServiceStartDecision.KEEP_EXISTING) {
+        return false
+      }
+    }
+    if (current.isTestAlarm && !incoming.isTestAlarm) {
+      // A real scheduled/session alarm always supersedes a ringing test alarm (even if the test
+      // alarm had qrRequired = true and the real alarm does not).
+      return true
+    }
     if (current.qrRequired && !incoming.qrRequired) {
       // Never allow any non-QR alarm (regular or anti-oversleep) to overwrite a ringing QR alarm.
       return false
@@ -653,6 +730,7 @@ data class ActiveRingingAlarmState(
   val antiOversleepStep: Int = -1,
   val antiOversleepV2SessionId: Long = 0L,
   val antiOversleepV2RetriggerCount: Int = 0,
+  val isTestAlarm: Boolean = false,
 )
 
 enum class AlarmServiceStartDecision {
@@ -674,12 +752,17 @@ object AlarmServiceStartDecider {
     current: ActiveRingingAlarmState,
     incoming: AlarmTriggerPayload,
     incomingTriggerId: Long,
+    incomingIsTest: Boolean = false,
   ): AlarmServiceStartDecision {
     if (!current.isAlarmActive) {
       return AlarmServiceStartDecision.START_OR_REPLACE
     }
     if (incomingTriggerId > 0L && current.triggerId > 0L && incomingTriggerId == current.triggerId) {
       return AlarmServiceStartDecision.KEEP_EXISTING
+    }
+    // A real scheduled/session alarm always supersedes a ringing test alarm.
+    if (current.isTestAlarm && !incomingIsTest) {
+      return AlarmServiceStartDecision.START_OR_REPLACE
     }
 
     // Active v1 anti-oversleep alarm: only advance to a strictly newer step or THIRD_SLEEP stage

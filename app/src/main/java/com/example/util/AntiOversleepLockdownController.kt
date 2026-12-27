@@ -29,11 +29,15 @@ object AntiOversleepLockdownController {
   private const val KEY_PREV_UNINSTALL_BLOCKED = "prev_uninstall_blocked"
   private const val KEY_ADDED_RESTRICTIONS = "added_restrictions"
 
+  private val lockdownLock = Any()
+
   /**
    * Synchronizes system protections with the current anti-oversleep lock state.
    * Safe to call repeatedly (idempotent).
+   *
+   * Session lock state is read outside [lockdownLock] to preserve a strict lock ordering and
+   * prevent AB-BA deadlocks with [AntiOversleepManager] and [AntiOversleepV2Manager].
    */
-  @Synchronized
   fun syncWithSession(context: Context) {
     val appContext = context.applicationContext
     val isLocked = AntiOversleepManager.isLocked(appContext) ||
@@ -45,23 +49,25 @@ object AntiOversleepLockdownController {
     }
   }
 
-  @Synchronized
   fun applyProtections(context: Context) {
     val appContext = context.applicationContext
-    if (LockTaskController.isDeviceOwner(appContext)) {
-      applyDeviceOwnerRestrictions(appContext)
-    } else {
-      // Enable (or rebind if detached) the accessibility blocker when WRITE_SECURE_SETTINGS was granted.
-      AccessibilityController.enableForLockdown(appContext, forceRebindIfDisconnected = true)
+    synchronized(lockdownLock) {
+      if (LockTaskController.isDeviceOwner(appContext)) {
+        applyDeviceOwnerRestrictions(appContext)
+      } else {
+        // Enable (or rebind if detached) the accessibility blocker when WRITE_SECURE_SETTINGS was granted.
+        AccessibilityController.enableForLockdown(appContext, forceRebindIfDisconnected = true)
+      }
     }
   }
 
-  @Synchronized
   fun clearProtections(context: Context) {
     val appContext = context.applicationContext
-    clearDeviceOwnerRestrictions(appContext)
-    if (!AlarmService.isAlarmActive) {
-      AccessibilityController.disable(appContext)
+    synchronized(lockdownLock) {
+      clearDeviceOwnerRestrictions(appContext)
+      if (!AlarmService.isStartingOrActive()) {
+        AccessibilityController.disable(appContext)
+      }
     }
   }
 
@@ -114,37 +120,53 @@ object AntiOversleepLockdownController {
       ?.toMutableSet()
       ?: mutableSetOf()
 
-    try {
-      dpm.setUninstallBlocked(admin, context.packageName, true)
-    } catch (e: Exception) {
-      Log.w(TAG, "Could not block uninstall via Device Owner", e)
-    }
-
     val existingBundle = try {
       dpm.getUserRestrictions(admin)
     } catch (_: Exception) {
       null
     }
 
+    val restrictionsToAdd = mutableListOf<String>()
     for (restriction in managedUserRestrictions()) {
       val wasAlreadySet = existingBundle?.getBoolean(restriction, false) == true
+      if (!wasAlreadySet) {
+        restrictionsToAdd.add(restriction)
+        addedRestrictions.add(restriction)
+      }
+    }
+
+    // Write-ahead persist the baseline and planned restrictions BEFORE calling DPM so a
+    // mid-apply process death can never forget which restrictions belong to this session.
+    prefs.edit()
+      .putBoolean(KEY_DO_APPLIED, true)
+      .putBoolean(KEY_PREV_UNINSTALL_BLOCKED, prevUninstallBlocked)
+      .putStringSet(KEY_ADDED_RESTRICTIONS, addedRestrictions.toSet())
+      .commit()
+
+    try {
+      dpm.setUninstallBlocked(admin, context.packageName, true)
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not block uninstall via Device Owner", e)
+    }
+
+    var failedAny = false
+    for (restriction in restrictionsToAdd) {
       try {
-        if (!wasAlreadySet) {
-          dpm.addUserRestriction(admin, restriction)
-          addedRestrictions.add(restriction)
-        } else if (alreadyApplied && restriction in addedRestrictions) {
-          // Already applied by us earlier in this session.
-        }
+        dpm.addUserRestriction(admin, restriction)
       } catch (e: Exception) {
+        failedAny = true
+        addedRestrictions.remove(restriction)
         Log.w(TAG, "Could not add Device Owner restriction $restriction", e)
       }
     }
 
-    prefs.edit()
-      .putBoolean(KEY_DO_APPLIED, true)
-      .putBoolean(KEY_PREV_UNINSTALL_BLOCKED, prevUninstallBlocked)
-      .putStringSet(KEY_ADDED_RESTRICTIONS, addedRestrictions)
-      .commit()
+    if (failedAny) {
+      prefs.edit()
+        .putBoolean(KEY_DO_APPLIED, true)
+        .putBoolean(KEY_PREV_UNINSTALL_BLOCKED, prevUninstallBlocked)
+        .putStringSet(KEY_ADDED_RESTRICTIONS, addedRestrictions.toSet())
+        .commit()
+    }
   }
 
   private fun clearDeviceOwnerRestrictions(context: Context) {
@@ -152,27 +174,43 @@ object AntiOversleepLockdownController {
     if (!prefs.getBoolean(KEY_DO_APPLIED, false)) return
 
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
-    if (dpm != null && dpm.isDeviceOwnerApp(context.packageName)) {
-      val admin = LockTaskController.admin(context)
-      val prevUninstallBlocked = prefs.getBoolean(KEY_PREV_UNINSTALL_BLOCKED, false)
-      if (!prevUninstallBlocked) {
-        try {
-          dpm.setUninstallBlocked(admin, context.packageName, false)
-        } catch (e: Exception) {
-          Log.w(TAG, "Could not restore uninstall block state", e)
-        }
-      }
+    if (dpm == null || !dpm.isDeviceOwnerApp(context.packageName)) {
+      prefs.edit().clear().commit()
+      return
+    }
 
-      val addedRestrictions = prefs.getStringSet(KEY_ADDED_RESTRICTIONS, emptySet()).orEmpty()
-      for (restriction in addedRestrictions) {
-        try {
-          dpm.clearUserRestriction(admin, restriction)
-        } catch (e: Exception) {
-          Log.w(TAG, "Could not clear Device Owner restriction $restriction", e)
-        }
+    val admin = LockTaskController.admin(context)
+    val prevUninstallBlocked = prefs.getBoolean(KEY_PREV_UNINSTALL_BLOCKED, false)
+    var uninstallRestoreFailed = false
+    if (!prevUninstallBlocked) {
+      try {
+        dpm.setUninstallBlocked(admin, context.packageName, false)
+      } catch (e: Exception) {
+        uninstallRestoreFailed = true
+        Log.w(TAG, "Could not restore uninstall block state", e)
       }
     }
 
-    prefs.edit().clear().commit()
+    val addedRestrictions = prefs.getStringSet(KEY_ADDED_RESTRICTIONS, emptySet()).orEmpty()
+    val remainingRestrictions = mutableSetOf<String>()
+    for (restriction in addedRestrictions) {
+      try {
+        dpm.clearUserRestriction(admin, restriction)
+      } catch (e: Exception) {
+        remainingRestrictions.add(restriction)
+        Log.w(TAG, "Could not clear Device Owner restriction $restriction", e)
+      }
+    }
+
+    if (!uninstallRestoreFailed && remainingRestrictions.isEmpty()) {
+      prefs.edit().clear().commit()
+    } else {
+      // Keep track of any restrictions whose clear call failed so subsequent syncs retry them.
+      prefs.edit()
+        .putBoolean(KEY_DO_APPLIED, true)
+        .putBoolean(KEY_PREV_UNINSTALL_BLOCKED, if (uninstallRestoreFailed) false else true)
+        .putStringSet(KEY_ADDED_RESTRICTIONS, remainingRestrictions)
+        .commit()
+    }
   }
 }

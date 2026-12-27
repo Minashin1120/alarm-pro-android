@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Psychology
@@ -40,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,10 +74,10 @@ import com.example.ui.theme.Slate950
 fun MathPracticeScreen(
   onBack: () -> Unit
 ) {
-  var selectedDifficulty by remember { mutableStateOf("MEDIUM") }
+  var selectedDifficulty by rememberSaveable { mutableStateOf("MEDIUM") }
   var problem by remember { mutableStateOf(MathProblemGenerator.generate(selectedDifficulty)) }
-  var correctCount by remember { mutableIntStateOf(0) }
-  var totalCount by remember { mutableIntStateOf(0) }
+  var correctCount by rememberSaveable { mutableIntStateOf(0) }
+  var totalCount by rememberSaveable { mutableIntStateOf(0) }
   var feedbackMessage by remember { mutableStateOf<String?>(null) }
   var isCorrectFeedback by remember { mutableStateOf(false) }
 
@@ -124,6 +127,7 @@ fun MathPracticeScreen(
       modifier = Modifier
         .fillMaxSize()
         .padding(innerPadding)
+        .verticalScroll(rememberScrollState())
         .padding(horizontal = 20.dp, vertical = 12.dp),
       horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -306,7 +310,7 @@ fun MathPracticeScreen(
         }
       }
 
-      Spacer(modifier = Modifier.weight(1f))
+      Spacer(modifier = Modifier.height(20.dp))
 
       Text(
         text = "アラーム鳴動時と同じ問題が出題されます。\n事前に解いて難易度を確かめておきましょう。",

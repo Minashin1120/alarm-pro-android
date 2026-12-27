@@ -249,6 +249,7 @@ object AntiOversleepSettingsBlocker {
     ownPackageName: String,
     isRinging: Boolean,
     isAntiOversleepLocked: Boolean,
+    isRequestingCameraPermission: Boolean = false,
   ): Boolean {
     if (!isRinging && !isAntiOversleepLocked) return false
 
@@ -258,7 +259,7 @@ object AntiOversleepSettingsBlocker {
     if (pkg == ownPackageName.lowercase()) return false
 
     // Allow runtime permission prompt (e.g. CAMERA for QR unlock) while an alarm is ringing.
-    if (isRinging && isRuntimePermissionGrantDialog(pkg, cls)) {
+    if (isRinging && isRuntimePermissionGrantDialog(pkg, cls, isRequestingCameraPermission)) {
       return false
     }
 
@@ -290,8 +291,27 @@ object AntiOversleepSettingsBlocker {
       pkgLower == "com.android.systemui" ||
       pkgLower.contains("systemui")
 
-  private fun isRuntimePermissionGrantDialog(pkgLower: String, clsLower: String): Boolean =
-    pkgLower.contains("permissioncontroller") && clsLower.contains("grantpermissions")
+  private fun isPermissionPromptPackage(pkgLower: String): Boolean =
+    pkgLower.contains("permissioncontroller") ||
+      pkgLower.contains("packageinstaller") ||
+      pkgLower == "com.lbe.security.miui"
+
+  private fun isRuntimePermissionGrantDialog(
+    pkgLower: String,
+    clsLower: String,
+    isRequestingCameraPermission: Boolean,
+  ): Boolean {
+    if (!isPermissionPromptPackage(pkgLower)) return false
+    if (isBlockedClass(clsLower)) return false
+    if (clsLower.contains("grantpermissions")) return true
+    if (
+      isRequestingCameraPermission &&
+      (clsLower.contains("dialog") || clsLower.endsWith("framelayout"))
+    ) {
+      return true
+    }
+    return false
+  }
 
   /**
    * Destination to bring to the foreground after blocking a Settings/Uninstall/Device-Admin window.
