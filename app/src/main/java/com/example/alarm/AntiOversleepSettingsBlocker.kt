@@ -109,11 +109,14 @@ object AntiOversleepSettingsBlocker {
     "power_action",
     "powerpanel",
     "poweractionsheet",
+    "powerkey",
+    "longpresspower",
     "shutdowndialog",
     "shutdownmenu",
     "shutdownview",
     "shutdownpanel",
     "shutdownactivity",
+    "shutdownui",
     "shut_down",
     "rebootdialog",
     "rebootmenu",
@@ -136,13 +139,16 @@ object AntiOversleepSettingsBlocker {
     "globalactionsview",
     "globalactionspanel",
     "globalactionssheet",
+    "globalactionsdialog",
   )
 
   private val POWER_PACKAGE_KEYWORDS = listOf(
     "samsung.android.app.power",
     "samsung.android.globalactions",
+    "sec.android.app.globalactions",
     "oplus.globalactions",
     "coloros.globalactions",
+    "miui.globalactions",
     "globalactions",
     "miui.powermenu",
     "android.powermenu",
@@ -150,6 +156,23 @@ object AntiOversleepSettingsBlocker {
     "poweroptions",
     "poweroff",
     "shutdown",
+  )
+
+  private val SYSTEM_POWER_UI_TEXT_KEYWORDS = listOf(
+    "電源オプション",
+    "電源を切る",
+    "電源オフ",
+    "再起動",
+    "シャットダウン",
+    "緊急通報",
+    "power options",
+    "power off",
+    "shut down",
+    "shutdown",
+    "restart",
+    "reboot",
+    "emergency",
+    "lockdown",
   )
 
   private val SYSTEM_POWER_UI_ACTION_KEYWORDS = listOf(
@@ -198,18 +221,29 @@ object AntiOversleepSettingsBlocker {
     "stats",
     "usage",
     "estimate",
+    "バッテリー",
+    "充電",
+    "省電力",
+    "電池",
   )
 
   /**
    * Returns true when the given window represents the system power / reboot menu and must be
-   * dismissed. Applies both while an alarm is ringing and during an active anti-oversleep lock
-   * session so the user cannot bypass follow-up alarms via the power menu.
+   * dismissed. Applies both while an alarm is ringing and during an active anti-oversleep /
+   * anti-doze lock session so the user cannot bypass alarms via the power menu.
+   *
+   * On Android 12-16 and several OEM skins, System UI sometimes emits generic dialog classes
+   * (e.g. `android.app.Dialog`, `SystemUIDialog`, `FrameLayout`) for the power options menu;
+   * in that case [eventTexts] and [contentDescription] from the accessibility event itself
+   * (requiring no window-content retrieval) identify the power options dialog.
    */
   fun shouldBlockPowerMenu(
     packageName: CharSequence?,
     className: CharSequence?,
     isRinging: Boolean,
     isAntiOversleepLocked: Boolean,
+    eventTexts: List<CharSequence>? = null,
+    contentDescription: CharSequence? = null,
   ): Boolean {
     if (!isRinging && !isAntiOversleepLocked) return false
 
@@ -231,8 +265,57 @@ object AntiOversleepSettingsBlocker {
       ) {
         return true
       }
+      if (hasSystemUiPowerMenuText(cls, eventTexts, contentDescription)) {
+        return true
+      }
     }
     return false
+  }
+
+  private fun hasSystemUiPowerMenuText(
+    clsLower: String,
+    eventTexts: List<CharSequence>?,
+    contentDescription: CharSequence?,
+  ): Boolean {
+    if (SYSTEM_POWER_UI_BENIGN_EXCLUSIONS.any { clsLower.contains(it) }) return false
+    val combined = buildString {
+      if (!contentDescription.isNullOrBlank()) {
+        append(contentDescription.toString().lowercase())
+      }
+      if (!eventTexts.isNullOrEmpty()) {
+        for (item in eventTexts) {
+          if (item.isNotBlank()) {
+            if (isNotEmpty()) append(' ')
+            append(item.toString().lowercase())
+          }
+        }
+      }
+    }
+    if (combined.isEmpty()) return false
+    if (SYSTEM_POWER_UI_BENIGN_EXCLUSIONS.any { combined.contains(it) }) return false
+    return SYSTEM_POWER_UI_TEXT_KEYWORDS.any { combined.contains(it) }
+  }
+
+  /**
+   * Decides whether the accessibility blocker service should stay enabled for the current state.
+   *
+   * - Non-Device-Owner installs need it both while ringing and during anti-oversleep / anti-doze
+   *   sessions.
+   * - Device Owner installs use OS-level Lock Task Mode while an alarm is ringing, so a regular
+   *   ringing alarm alone does not need accessibility. However, during anti-oversleep / anti-doze
+   *   monitoring and waiting periods the user is allowed to use other apps (Lock Task Mode is not
+   *   active) and Android DPM has no user restriction that blocks the power menu; keeping the
+   *   accessibility blocker active during those sessions closes that gap and disables it again
+   *   once the session completes.
+   */
+  fun shouldKeepAccessibilityEnabled(
+    isDeviceOwner: Boolean,
+    isRinging: Boolean,
+    isAntiOversleepLocked: Boolean,
+  ): Boolean = if (isDeviceOwner) {
+    isAntiOversleepLocked
+  } else {
+    isRinging || isAntiOversleepLocked
   }
 
   /**

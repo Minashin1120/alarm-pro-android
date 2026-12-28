@@ -106,9 +106,18 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     ownPackageNameLower = packageName.lowercase()
     cachedWindowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
-    // Device Owner mode already enforces OS-level Lock Task and DPM restrictions; never keep
-    // the accessibility service enabled on Device Owner installs.
-    if (AccessibilityController.isDeviceOwner(this)) {
+    // Device Owner mode enforces OS-level Lock Task while ringing, so it only keeps the
+    // accessibility service enabled during anti-oversleep / anti-doze sessions (where Lock Task
+    // is not active and DPM cannot block the power menu). Disable immediately when not needed.
+    val isDeviceOwner = AccessibilityController.isDeviceOwner(this)
+    if (
+      isDeviceOwner &&
+      !AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = true,
+        isRinging = isEffectivelyRingingFast(),
+        isAntiOversleepLocked = isAntiOversleepLockedFast(),
+      )
+    ) {
       if (!AccessibilityController.disable(this)) {
         disableSelf()
       }
@@ -128,7 +137,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     if (isLockdownActiveFast()) {
       ensureShieldOverlay()
     }
-    if (isEffectivelyRingingFast()) {
+    if (isEffectivelyRingingFast() && !isDeviceOwner) {
       ensureTopShield()
     }
 
@@ -170,6 +179,8 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         className = event?.className,
         isRinging = isRinging,
         isAntiOversleepLocked = isAntiOversleepLocked,
+        eventTexts = event?.text,
+        contentDescription = event?.contentDescription,
       )
     ) {
       activePowerMenuBlock = true
@@ -260,13 +271,26 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   private fun reenableIfStillLocked() {
     if (reenableScheduledForDisconnect) return
-    if (AccessibilityController.isDeviceOwner(this)) return
-    if (isLockdownActiveFast()) {
+    val isDeviceOwner = AccessibilityController.isDeviceOwner(this)
+    val shouldKeep = AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+      isDeviceOwner = isDeviceOwner,
+      isRinging = isEffectivelyRingingFast(),
+      isAntiOversleepLocked = isAntiOversleepLockedFast(),
+    )
+    if (shouldKeep) {
       reenableScheduledForDisconnect = true
-      AccessibilityController.scheduleReenableIfNeeded(this) {
-        AlarmService.isStartingOrActive() ||
-          AntiOversleepManager.isLocked(applicationContext) ||
-          AntiOversleepV2Manager.isActive(applicationContext)
+      AccessibilityController.scheduleReenableIfNeeded(
+        context = this,
+        allowForDeviceOwner = isDeviceOwner,
+      ) {
+        AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+          isDeviceOwner = AccessibilityController.isDeviceOwner(applicationContext),
+          isRinging = AlarmService.isStartingOrActive() ||
+            AntiOversleepManager.isRingingFast(applicationContext) ||
+            AntiOversleepV2Manager.isRingingFast(applicationContext),
+          isAntiOversleepLocked = AntiOversleepManager.isLocked(applicationContext) ||
+            AntiOversleepV2Manager.isActive(applicationContext),
+        )
       }
     }
   }
@@ -276,19 +300,18 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     monitorJob = serviceScope.launch {
       var consecutiveIdlePolls = 0
       while (isActive) {
-        if (AccessibilityController.isDeviceOwner(this@PowerMenuBlockerAccessibilityService)) {
-          removeTopShield()
-          removeShieldOverlay()
-          if (!AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)) {
-            disableSelf()
-          }
-          return@launch
-        }
-
+        val isDeviceOwner = AccessibilityController.isDeviceOwner(
+          this@PowerMenuBlockerAccessibilityService
+        )
         val isRinging = isEffectivelyRingingFast()
         val isAntiOversleepLocked =
           AntiOversleepManager.isLocked(this@PowerMenuBlockerAccessibilityService) ||
             AntiOversleepV2Manager.isActive(this@PowerMenuBlockerAccessibilityService)
+        val shouldKeepService = AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+          isDeviceOwner = isDeviceOwner,
+          isRinging = isRinging,
+          isAntiOversleepLocked = isAntiOversleepLocked,
+        )
         val now = SystemClock.uptimeMillis()
 
         if (activeBlockedWindow && now >= settingsBlockerHideAt) {
@@ -302,16 +325,17 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
           powerBlockerHideAt = 0L
         }
 
-        if (isRinging) {
+        if (shouldKeepService && isRinging && !isDeviceOwner) {
           consecutiveIdlePolls = 0
           ensureTopShield()
           ensureShieldOverlay()
           syncShieldOverlayState()
           delay(ACTIVE_POLL_INTERVAL_MS)
-        } else if (isAntiOversleepLocked) {
+        } else if (shouldKeepService) {
           consecutiveIdlePolls = 0
-          // During anti-oversleep waiting period, keep the service and pre-armed shield alive
-          // to block Settings, Accessibility toggle, Force Stop, Uninstall, and Power Menu
+          // During anti-oversleep / anti-doze waiting period (including on Device Owner installs
+          // where Lock Task Mode is not active), keep the service and pre-armed shield alive to
+          // block Settings, Accessibility toggle, Force Stop, Uninstall, and Power Menu
           // instantaneously without blocking normal notification shade / normal app use.
           removeTopShield()
           ensureShieldOverlay()
@@ -333,7 +357,14 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
           if (AccessibilityController.canDisableWhileIdle(this@PowerMenuBlockerAccessibilityService)) {
             consecutiveIdlePolls += 1
             if (consecutiveIdlePolls >= IDLE_DISABLE_CONFIRM_POLLS) {
-              if (!isEffectivelyRingingFast() && !isLockdownActiveFast()) {
+              val stillNeeded = AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+                isDeviceOwner = AccessibilityController.isDeviceOwner(
+                  this@PowerMenuBlockerAccessibilityService
+                ),
+                isRinging = isEffectivelyRingingFast(),
+                isAntiOversleepLocked = isAntiOversleepLockedFast(),
+              )
+              if (!stillNeeded) {
                 val disabledViaSecureSettings =
                   AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)
                 if (!disabledViaSecureSettings) {
@@ -512,11 +543,11 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         when (reason) {
           ShieldReason.POWER_MENU -> {
             shieldTitleView?.text = "電源メニューをブロックしました"
-            shieldSubtitleView?.text = "アラーム・二度寝対策中は電源オプションを使用できません"
+            shieldSubtitleView?.text = "アラーム・対策ロック中は電源オプションを使用できません"
           }
           ShieldReason.SETTINGS -> {
             shieldTitleView?.text = "設定・アンインストールをブロックしました"
-            shieldSubtitleView?.text = "二度寝対策中は変更できません"
+            shieldSubtitleView?.text = "対策ロック中は変更できません"
           }
         }
       }
@@ -658,10 +689,12 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       isV2Ringing = AntiOversleepV2Manager.isRingingFast(this),
     )
 
-  private fun isLockdownActiveFast(): Boolean =
-    AlarmService.isStartingOrActive() ||
-      AntiOversleepManager.isLockedFast(this) ||
+  private fun isAntiOversleepLockedFast(): Boolean =
+    AntiOversleepManager.isLockedFast(this) ||
       AntiOversleepV2Manager.isActiveFast(this)
+
+  private fun isLockdownActiveFast(): Boolean =
+    AlarmService.isStartingOrActive() || isAntiOversleepLockedFast()
 
   private fun returnToMathWake() {
     when (

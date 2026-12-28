@@ -54,10 +54,16 @@ object AntiOversleepLockdownController {
     synchronized(lockdownLock) {
       if (LockTaskController.isDeviceOwner(appContext)) {
         applyDeviceOwnerRestrictions(appContext)
-      } else {
-        // Enable (or rebind if detached) the accessibility blocker when WRITE_SECURE_SETTINGS was granted.
-        AccessibilityController.enableForLockdown(appContext, forceRebindIfDisconnected = true)
       }
+      // During anti-oversleep / anti-doze waiting periods, Lock Task Mode is not active so the
+      // user can still use other apps; DPM has no user restriction that blocks the power menu.
+      // Enable (or rebind if detached) the accessibility blocker whenever WRITE_SECURE_SETTINGS
+      // is granted, including on Device Owner installs, and disable it again on session completion.
+      AccessibilityController.enableForLockdown(
+        appContext,
+        forceRebindIfDisconnected = true,
+        allowForDeviceOwner = true,
+      )
     }
   }
 
@@ -65,7 +71,7 @@ object AntiOversleepLockdownController {
     val appContext = context.applicationContext
     synchronized(lockdownLock) {
       clearDeviceOwnerRestrictions(appContext)
-      if (!AlarmService.isStartingOrActive()) {
+      if (!AlarmService.isStartingOrActive() || LockTaskController.isDeviceOwner(appContext)) {
         AccessibilityController.disable(appContext)
       }
     }
@@ -74,17 +80,20 @@ object AntiOversleepLockdownController {
   /**
    * Lightweight watchdog helper for background services (e.g. [com.example.alarm.AntiOversleepV2MonitorService])
    * to re-enable / rebind the accessibility blocker if an OEM killed it while an anti-oversleep
-   * session is active. No-op for Device Owner installs or when WRITE_SECURE_SETTINGS is unavailable.
+   * or anti-doze session is active. No-op when WRITE_SECURE_SETTINGS is unavailable.
    */
   fun ensureActiveIfNeeded(context: Context) {
     val appContext = context.applicationContext
-    if (LockTaskController.isDeviceOwner(appContext)) return
     if (!AccessibilityController.hasSecureSettingsPermission(appContext)) return
     val locked = AntiOversleepManager.isLockedFast(appContext) ||
       AntiOversleepV2Manager.isActiveFast(appContext)
     if (!locked) return
     if (!AccessibilityController.isServiceRunning(appContext)) {
-      AccessibilityController.enableForLockdown(appContext, forceRebindIfDisconnected = true)
+      AccessibilityController.enableForLockdown(
+        appContext,
+        forceRebindIfDisconnected = true,
+        allowForDeviceOwner = true,
+      )
     }
   }
 

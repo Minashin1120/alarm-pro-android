@@ -289,7 +289,6 @@ fun MathWakeApp(
         }
         val latest = PermissionManager.checkStatus(context)
         if ((latestSession != null || latestV2 != null) &&
-          !latest.isDeviceOwner &&
           latest.isAccessibilityControlGranted &&
           (!latest.isAccessibilityEnabled || !latest.isAccessibilityServiceRunning)
         ) {

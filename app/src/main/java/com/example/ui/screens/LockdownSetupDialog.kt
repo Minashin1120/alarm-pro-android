@@ -286,9 +286,9 @@ fun LockdownSetupDialog(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 6. Accessibility Service (optional fallback when Device Owner is unavailable)
-        val accessibilityAutoManaged =
-          status.isDeviceOwner || status.isAccessibilityControlGranted
+        // 6. Accessibility Service (optional fallback when Device Owner is unavailable,
+        //    and also used during anti-oversleep / anti-doze waiting on Device Owner installs)
+        val accessibilityAutoManaged = status.isAccessibilityControlGranted
         val openAccessibilitySettings: () -> Unit = {
           PermissionManager.requestAccessibilityPermission(context)
         }
@@ -300,10 +300,17 @@ fun LockdownSetupDialog(
                 "自動で閉じる補助機能です。画面の内容やキー入力は読み取りません。\n\n"
             )
             when {
+              status.isDeviceOwner && status.isAccessibilityControlGranted ->
+                append(
+                  "Device Owner + 自動切替の準備ができています。鳴動中はOSのロックタスクで保護し、" +
+                    "寝落ち対策・二度寝対策の監視/待機中だけ自動でオンになって電源オプション・設定画面をブロックし、完了すると自動でオフになります。"
+                )
               status.isDeviceOwner ->
                 append(
-                  "Device Owner 設定済みのため、このサービスは不要です（二度寝対策ロック中もOSレベルでアンインストール・強制停止・アプリ設定・日時変更を禁止します）。" +
-                    "有効になっている場合は自動でオフになります。"
+                  "Device Owner 設定済みのため通常鳴動中はロックタスクで保護されます。" +
+                    "寝落ち対策・二度寝対策の監視/待機中（他アプリ利用中）にも電源オプションをブロックしたい場合は、" +
+                    "PCのADBで次のコマンドを1回実行してください（完了時は自動でオフになります）。\n\n" +
+                    PermissionManager.accessibilityGrantCommand(context)
                 )
               status.isAccessibilityControlGranted ->
                 append(

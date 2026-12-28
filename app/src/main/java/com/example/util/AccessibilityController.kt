@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
+import com.example.alarm.AntiOversleepSettingsBlocker
 import com.example.alarm.PowerMenuBlockerAccessibilityService
 
 /**
@@ -136,9 +137,10 @@ object AccessibilityController {
   fun enableForLockdown(
     context: Context,
     forceRebindIfDisconnected: Boolean = false,
+    allowForDeviceOwner: Boolean = false,
   ): Boolean {
     val appContext = context.applicationContext
-    if (isDeviceOwner(appContext)) return false
+    if (isDeviceOwner(appContext) && !allowForDeviceOwner) return false
     if (!hasSecureSettingsPermission(appContext)) return false
 
     val now = SystemClock.uptimeMillis()
@@ -198,13 +200,20 @@ object AccessibilityController {
   }
 
   private fun finishDelayedRebind(appContext: Context, expectedGeneration: Long, target: String) {
-    val shouldStillEnable = com.example.alarm.AlarmService.isStartingOrActive() ||
-      AntiOversleepManager.isLockedFast(appContext) ||
+    val isRinging = com.example.alarm.AlarmService.isStartingOrActive() ||
+      AntiOversleepManager.isRingingFast(appContext) ||
+      AntiOversleepV2Manager.isRingingFast(appContext)
+    val isAntiOversleepLocked = AntiOversleepManager.isLockedFast(appContext) ||
       AntiOversleepV2Manager.isActiveFast(appContext)
+    val shouldStillEnable = AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+      isDeviceOwner = isDeviceOwner(appContext),
+      isRinging = isRinging,
+      isAntiOversleepLocked = isAntiOversleepLocked,
+    )
     synchronized(this) {
       if (toggleGeneration != expectedGeneration) return
       pendingRebindRunnable = null
-      if (!shouldStillEnable || isDeviceOwner(appContext) || !hasSecureSettingsPermission(appContext)) {
+      if (!shouldStillEnable || !hasSecureSettingsPermission(appContext)) {
         return
       }
       try {
@@ -279,11 +288,21 @@ object AccessibilityController {
    * Re-enables the service immediately and via staggered retries if it was disabled externally
    * while an alarm or anti-oversleep lock is still active (requires WRITE_SECURE_SETTINGS).
    */
-  fun scheduleReenableIfNeeded(context: Context, shouldRemainEnabled: () -> Boolean) {
+  fun scheduleReenableIfNeeded(
+    context: Context,
+    allowForDeviceOwner: Boolean = false,
+    shouldRemainEnabled: () -> Boolean,
+  ) {
     val appContext = context.applicationContext
-    if (isDeviceOwner(appContext) || !hasSecureSettingsPermission(appContext)) return
+    if ((isDeviceOwner(appContext) && !allowForDeviceOwner) || !hasSecureSettingsPermission(appContext)) {
+      return
+    }
     if (shouldRemainEnabled()) {
-      enableForLockdown(appContext, forceRebindIfDisconnected = true)
+      enableForLockdown(
+        appContext,
+        forceRebindIfDisconnected = true,
+        allowForDeviceOwner = allowForDeviceOwner,
+      )
     }
     val handler = Handler(Looper.getMainLooper())
     val retryDelaysMs = longArrayOf(200L, 600L, 1_500L)
@@ -291,7 +310,11 @@ object AccessibilityController {
       handler.postDelayed(
         {
           if (shouldRemainEnabled() && !isServiceRunning(appContext)) {
-            enableForLockdown(appContext, forceRebindIfDisconnected = true)
+            enableForLockdown(
+              appContext,
+              forceRebindIfDisconnected = true,
+              allowForDeviceOwner = allowForDeviceOwner,
+            )
           }
         },
         delayMs,

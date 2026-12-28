@@ -1693,6 +1693,129 @@ class MathWakeUnitTest {
   }
 
   @Test
+  fun testAntiOversleepSettingsBlocker_blocksGenericSystemUiPowerDialogByEventText() {
+    // Android 12-16 / OEM System UI may emit generic dialog classes with localized labels in event.text.
+    val genericPowerEvents = listOf(
+      Triple("com.android.systemui", "android.app.Dialog", listOf<CharSequence>("電源オプション")),
+      Triple("com.android.systemui", "android.widget.FrameLayout", listOf<CharSequence>("電源を切る", "再起動")),
+      Triple("com.android.systemui", "com.android.systemui.statusbar.phone.SystemUIDialog", listOf<CharSequence>("Power options")),
+      Triple("android", "android.app.Dialog", listOf<CharSequence>("Restart", "Power off")),
+    )
+    for ((pkg, cls, texts) in genericPowerEvents) {
+      assertTrue(
+        "Expected $pkg / $cls ($texts) to be blocked during anti-doze / anti-oversleep",
+        AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+          packageName = pkg,
+          className = cls,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+          eventTexts = texts,
+        )
+      )
+      assertFalse(
+        "Expected $pkg / $cls ($texts) not to be blocked when idle",
+        AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+          packageName = pkg,
+          className = cls,
+          isRinging = false,
+          isAntiOversleepLocked = false,
+          eventTexts = texts,
+        )
+      )
+    }
+
+    // Content description fallback on System UI.
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+        packageName = "com.android.systemui",
+        className = "android.widget.LinearLayout",
+        isRinging = false,
+        isAntiOversleepLocked = true,
+        contentDescription = "電源オプション",
+      )
+    )
+
+    // Normal apps mentioning "電源を切る" or "Restart" must NEVER trigger power menu blocking.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+        packageName = "com.android.chrome",
+        className = "android.app.Dialog",
+        isRinging = false,
+        isAntiOversleepLocked = true,
+        eventTexts = listOf("電源を切る", "再起動"),
+      )
+    )
+
+    // Benign System UI battery/charging dialogs must NOT be blocked.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldBlockPowerMenu(
+        packageName = "com.android.systemui",
+        className = "android.app.Dialog",
+        isRinging = false,
+        isAntiOversleepLocked = true,
+        eventTexts = listOf("バッテリー残量が低下しています", "省電力モード"),
+      )
+    )
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_shouldKeepAccessibilityEnabledPolicy() {
+    // Non-Device-Owner: active while ringing or during anti-oversleep / anti-doze; off when idle.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = false,
+        isRinging = false,
+        isAntiOversleepLocked = false,
+      )
+    )
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = false,
+        isRinging = true,
+        isAntiOversleepLocked = false,
+      )
+    )
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = false,
+        isRinging = false,
+        isAntiOversleepLocked = true,
+      )
+    )
+
+    // Device Owner: off when idle or regular ringing (Lock Task handles ringing),
+    // but enabled during anti-oversleep / anti-doze sessions to block the power menu while waiting.
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = true,
+        isRinging = false,
+        isAntiOversleepLocked = false,
+      )
+    )
+    assertFalse(
+      AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = true,
+        isRinging = true,
+        isAntiOversleepLocked = false,
+      )
+    )
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = true,
+        isRinging = false,
+        isAntiOversleepLocked = true,
+      )
+    )
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldKeepAccessibilityEnabled(
+        isDeviceOwner = true,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+      )
+    )
+  }
+
+  @Test
   fun testAntiOversleepSettingsBlocker_blocksOemLauncherUninstallDialogsAndSecurityPackages() {
     val ownPkg = "com.aistudio.mathwake.qvxn"
     val extraBlockedCases = listOf(
