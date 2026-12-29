@@ -14,6 +14,7 @@ import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
+import com.example.util.DirectBootStorage
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,11 +55,20 @@ class AlarmReceiver : BroadcastReceiver() {
     CoroutineScope(Dispatchers.IO).launch {
       try {
         dispatchMutex.withLock {
-          val db = AppDatabase.getDatabase(appContext)
+          DirectBootStorage.migrateIfUnlocked(appContext)
+          val db = if (DirectBootStorage.hasAccessibleDatabase(appContext)) {
+            try {
+              AppDatabase.getDatabase(appContext)
+            } catch (_: Exception) {
+              null
+            }
+          } else {
+            null
+          }
 
           var dbAlarm: AlarmEntity? = null
           var dbLookupSucceeded = false
-          if (!isBootRecovery && !isExistingSessionTrigger && !isLockScreenTest && intentPayload.alarmId > 0L) {
+          if (db != null && !isBootRecovery && !isExistingSessionTrigger && !isLockScreenTest && intentPayload.alarmId > 0L) {
             try {
               dbAlarm = db.alarmDao().getAlarmById(intentPayload.alarmId)
               dbLookupSucceeded = true
@@ -221,7 +231,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
   private suspend fun fireAlarm(
     context: Context,
-    db: AppDatabase,
+    db: AppDatabase?,
     decision: AlarmTriggerDecision.Fire,
     isTestAlarm: Boolean = false,
   ) {
@@ -416,7 +426,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
   private suspend fun executePostFireDbAction(
     context: Context,
-    db: AppDatabase,
+    db: AppDatabase?,
     action: AlarmPostFireAction,
   ) {
     try {
@@ -429,7 +439,7 @@ class AlarmReceiver : BroadcastReceiver() {
           )
         }
         is AlarmPostFireAction.DisableOneTime -> {
-          db.alarmDao().updateAlarm(action.alarm.copy(isEnabled = false))
+          db?.alarmDao()?.updateAlarm(action.alarm.copy(isEnabled = false))
         }
         AlarmPostFireAction.None,
         is AlarmPostFireAction.MarkFollowupRinging -> Unit

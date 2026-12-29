@@ -1,6 +1,7 @@
 package com.example.alarm
 
 import android.content.Context
+import com.example.util.DirectBootStorage
 
 /**
  * Persisted progress snapshot for the currently ringing [com.example.ActiveAlarmActivity].
@@ -109,8 +110,7 @@ object ActiveAlarmProgressStore {
   fun save(context: Context, progress: ActiveAlarmProgress) {
     cached = progress
     try {
-      context.applicationContext
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
         .edit()
         .putString(KEY_PROGRESS_KEY, progress.progressKey)
         .putInt(KEY_STREAK, progress.streak.coerceAtLeast(0))
@@ -176,8 +176,7 @@ object ActiveAlarmProgressStore {
   fun clear(context: Context) {
     cached = null
     try {
-      context.applicationContext
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
         .edit()
         .clear()
         .commit()
@@ -187,7 +186,7 @@ object ActiveAlarmProgressStore {
 
   private fun readFromPrefs(appContext: Context): ActiveAlarmProgress? {
     return try {
-      val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val prefs = DirectBootStorage.getSharedPreferences(appContext, PREFS_NAME)
       val key = prefs.getString(KEY_PROGRESS_KEY, null)
       if (key.isNullOrBlank()) return null
       ActiveAlarmProgress(

@@ -2,8 +2,10 @@ package com.example
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.os.Build
@@ -142,6 +144,7 @@ import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
+import com.example.util.DirectBootStorage
 import com.example.util.QrUnlockManager
 import com.example.util.QrUnlockPayload
 import com.example.util.RebootRecoveryManager
@@ -169,6 +172,43 @@ class ActiveAlarmActivity : ComponentActivity() {
   private var alarmParams by mutableStateOf<ActiveAlarmParams?>(null)
   private var onBackGestureAttempt: (() -> Unit)? = null
   private var backInvokedCallback: OnBackInvokedCallback? = null
+  private var userUnlockedReceiverRegistered: Boolean = false
+
+  private val userUnlockedReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (intent?.action != Intent.ACTION_USER_UNLOCKED) return
+      unregisterUserUnlockedReceiver()
+      DirectBootStorage.migrateIfUnlocked(this@ActiveAlarmActivity)
+      if (!hasDismissed && isActivityResumed) {
+        LockTaskController.enter(this@ActiveAlarmActivity)
+        applyDeviceAdminKeyguardLock()
+      }
+    }
+  }
+
+  private fun registerUserUnlockedReceiverIfNeeded() {
+    if (userUnlockedReceiverRegistered || DirectBootStorage.isUserUnlocked(this)) return
+    val filter = IntentFilter(Intent.ACTION_USER_UNLOCKED)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        registerReceiver(userUnlockedReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("DEPRECATION")
+        registerReceiver(userUnlockedReceiver, filter)
+      }
+      userUnlockedReceiverRegistered = true
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun unregisterUserUnlockedReceiver() {
+    if (!userUnlockedReceiverRegistered) return
+    userUnlockedReceiverRegistered = false
+    try {
+      unregisterReceiver(userUnlockedReceiver)
+    } catch (_: Exception) {
+    }
+  }
 
   private fun handleBackGesture() {
     // Strictly prevent finishing ActiveAlarmActivity via back gesture or predictive back.
@@ -206,6 +246,7 @@ class ActiveAlarmActivity : ComponentActivity() {
 
     configureScreenLockdown()
     setupStatusBarBlocker()
+    registerUserUnlockedReceiverIfNeeded()
 
     applyIntentParams(extractParams(intent))
 
@@ -549,6 +590,7 @@ class ActiveAlarmActivity : ComponentActivity() {
       backInvokedCallback = null
     }
     onBackGestureAttempt = null
+    unregisterUserUnlockedReceiver()
     isRequestingCameraPermission = false
     AlarmService.isRequestingCameraPermission = false
     LockTaskController.setPermissionPromptAllowlisted(this, allow = false)

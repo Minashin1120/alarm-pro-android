@@ -1679,7 +1679,7 @@ object AntiOversleepV2Manager {
   }
 
   private fun readStoredSession(context: Context): AntiOversleepV2Session? {
-    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val prefs = DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
     if (!prefs.getBoolean(KEY_ACTIVE, false)) return null
 
     val sessionId = prefs.getLong(KEY_SESSION_ID, 0L)
@@ -1727,8 +1727,7 @@ object AntiOversleepV2Manager {
   }
 
   private fun persistSessionLocked(context: Context, session: AntiOversleepV2Session) {
-    context.applicationContext
-      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
       .edit()
       .putBoolean(KEY_ACTIVE, true)
       .putLong(KEY_SESSION_ID, session.sessionId)
@@ -1761,8 +1760,7 @@ object AntiOversleepV2Manager {
   }
 
   private fun clearStoredSessionLocked(context: Context) {
-    context.applicationContext
-      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
       .edit()
       .clear()
       .commit()

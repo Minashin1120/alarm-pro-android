@@ -161,7 +161,7 @@ object AccessibilityController {
 
     return try {
       val resolver = appContext.contentResolver
-      val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val prefs = DirectBootStorage.getSharedPreferences(appContext, PREFS_NAME)
       if (!prefs.contains(KEY_MASTER_WAS_ENABLED)) {
         val masterWasEnabled = Settings.Secure.getInt(
           resolver,
@@ -262,7 +262,7 @@ object AccessibilityController {
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
       )
       val isListed = AccessibilityServiceList.contains(current, target)
-      val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val prefs = DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
 
       if (isListed) {
         val remaining = AccessibilityServiceList.remove(current, target)

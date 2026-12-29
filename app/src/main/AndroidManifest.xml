@@ -33,6 +33,7 @@
         android:required="false" />
 
     <application
+        android:name=".MathWakeApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -55,6 +56,7 @@
 
         <activity
             android:name=".ActiveAlarmActivity"
+            android:directBootAware="true"
             android:exported="false"
             android:launchMode="singleTask"
             android:excludeFromRecents="true"
@@ -67,6 +69,7 @@
 
         <activity
             android:name=".WakeCheckActivity"
+            android:directBootAware="true"
             android:exported="false"
             android:launchMode="singleTask"
             android:excludeFromRecents="true"
@@ -78,11 +81,13 @@
 
         <service
             android:name=".alarm.AlarmService"
+            android:directBootAware="true"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
         <service
             android:name=".alarm.AntiOversleepV2MonitorService"
+            android:directBootAware="true"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
@@ -92,6 +97,7 @@
 
         <service
             android:name=".alarm.PowerMenuBlockerAccessibilityService"
+            android:directBootAware="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true">
             <intent-filter>
@@ -104,6 +110,7 @@
 
         <receiver
             android:name=".alarm.AlarmReceiver"
+            android:directBootAware="true"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.aistudio.mathwake.ACTION_ALARM_TRIGGER" />
@@ -112,6 +119,7 @@
 
         <receiver
             android:name=".alarm.AntiOversleepV2Receiver"
+            android:directBootAware="true"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.aistudio.mathwake.ACTION_V2_EVALUATE_TICK" />
@@ -122,9 +130,13 @@
 
         <receiver
             android:name=".alarm.BootReceiver"
+            android:directBootAware="true"
             android:exported="false">
             <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
@@ -144,6 +156,7 @@
 
         <receiver
             android:name=".alarm.MathWakeDeviceAdminReceiver"
+            android:directBootAware="true"
             android:label="@string/app_name"
             android:description="@string/device_admin_description"
             android:permission="android.permission.BIND_DEVICE_ADMIN"

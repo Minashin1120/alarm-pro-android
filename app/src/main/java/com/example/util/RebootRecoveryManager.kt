@@ -113,10 +113,7 @@ object RebootRecoveryManager {
   private var cachedBootCount: Int = -1
 
   fun isResumeAfterRebootEnabled(context: Context): Boolean {
-    val prefs = context.applicationContext.getSharedPreferences(
-      SETTINGS_PREFS_NAME,
-      Context.MODE_PRIVATE
-    )
+    val prefs = DirectBootStorage.getSharedPreferences(context, SETTINGS_PREFS_NAME)
     return prefs.getBoolean(
       KEY_RESUME_AFTER_REBOOT,
       RebootRecoveryPolicy.DEFAULT_RESUME_AFTER_REBOOT
@@ -124,8 +121,7 @@ object RebootRecoveryManager {
   }
 
   fun setResumeAfterRebootEnabled(context: Context, enabled: Boolean) {
-    context.applicationContext
-      .getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+    DirectBootStorage.getSharedPreferences(context, SETTINGS_PREFS_NAME)
       .edit()
       .putBoolean(KEY_RESUME_AFTER_REBOOT, enabled)
       .commit()
@@ -170,8 +166,7 @@ object RebootRecoveryManager {
     antiOversleepV2MonitorMinutes: Int = AntiOversleepV2StateMachine.DEFAULT_MONITOR_MINUTES,
   ) {
     val bootCount = currentBootCount(context)
-    context.applicationContext
-      .getSharedPreferences(RINGING_PREFS_NAME, Context.MODE_PRIVATE)
+    DirectBootStorage.getSharedPreferences(context, RINGING_PREFS_NAME)
       .edit()
       .putBoolean(KEY_ACTIVE, true)
       .putLong(KEY_ALARM_ID, alarmId)
@@ -201,10 +196,7 @@ object RebootRecoveryManager {
 
   @Synchronized
   fun getPendingRingingAlarm(context: Context): RingingAlarmSnapshot? {
-    val prefs = context.applicationContext.getSharedPreferences(
-      RINGING_PREFS_NAME,
-      Context.MODE_PRIVATE
-    )
+    val prefs = DirectBootStorage.getSharedPreferences(context, RINGING_PREFS_NAME)
     if (!prefs.getBoolean(KEY_ACTIVE, false)) return null
 
     val alarmId = prefs.getLong(KEY_ALARM_ID, -1L)
@@ -237,8 +229,7 @@ object RebootRecoveryManager {
 
   @Synchronized
   fun clearRingingAlarm(context: Context) {
-    context.applicationContext
-      .getSharedPreferences(RINGING_PREFS_NAME, Context.MODE_PRIVATE)
+    DirectBootStorage.getSharedPreferences(context, RINGING_PREFS_NAME)
       .edit()
       .clear()
       .commit()

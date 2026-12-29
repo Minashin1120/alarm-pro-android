@@ -8,6 +8,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.dao.AlarmDao
 import com.example.data.model.AlarmEntity
+import com.example.util.DirectBootStorage
 
 @Database(entities = [AlarmEntity::class], version = 6, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
@@ -97,10 +98,12 @@ abstract class AppDatabase : RoomDatabase() {
 
     fun getDatabase(context: Context): AppDatabase {
       return INSTANCE ?: synchronized(this) {
+        INSTANCE?.let { return it }
+        DirectBootStorage.migrateDatabaseIfNeeded(context)
         val instance = Room.databaseBuilder(
-          context.applicationContext,
+          DirectBootStorage.storageContext(context),
           AppDatabase::class.java,
-          "mathwake_database"
+          DirectBootStorage.DATABASE_NAME
         )
           .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
           .build()

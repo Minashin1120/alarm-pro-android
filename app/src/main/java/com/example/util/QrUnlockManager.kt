@@ -23,8 +23,7 @@ object QrUnlockManager {
   }
 
   fun getToken(context: Context): String? {
-    val prefs = context.applicationContext
-      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val prefs = DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
     val token = prefs.getString(KEY_TOKEN, null)
     return if (QrUnlockPayload.isTokenWellFormed(token)) token else null
   }
@@ -68,8 +67,7 @@ object QrUnlockManager {
   }
 
   private fun saveToken(context: Context, token: String) {
-    context.applicationContext
-      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
       .edit()
       .putString(KEY_TOKEN, token)
       .commit()

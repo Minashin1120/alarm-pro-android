@@ -112,7 +112,7 @@ object AntiOversleepLockdownController {
     if (!dpm.isDeviceOwnerApp(context.packageName)) return
 
     val admin = LockTaskController.admin(context)
-    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val prefs = DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
     val alreadyApplied = prefs.getBoolean(KEY_DO_APPLIED, false)
 
     val prevUninstallBlocked = if (alreadyApplied) {
@@ -179,7 +179,7 @@ object AntiOversleepLockdownController {
   }
 
   private fun clearDeviceOwnerRestrictions(context: Context) {
-    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val prefs = DirectBootStorage.getSharedPreferences(context, PREFS_NAME)
     if (!prefs.getBoolean(KEY_DO_APPLIED, false)) return
 
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager

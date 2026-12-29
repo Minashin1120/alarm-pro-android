@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -38,6 +40,7 @@ import com.example.util.AntiOversleepStage
 import com.example.util.AntiOversleepStateMachine
 import com.example.util.AntiOversleepV2Manager
 import com.example.util.AntiOversleepV2StateMachine
+import com.example.util.DirectBootStorage
 import com.example.util.LiveUpdatesHelper
 import com.example.util.RebootRecoveryManager
 import kotlinx.coroutines.CoroutineScope
@@ -332,7 +335,7 @@ class AlarmService : Service() {
     fun restoreSystemAudioState(context: Context) {
       synchronized(audioStateLock) {
         val appContext = context.applicationContext
-        val prefs = appContext.getSharedPreferences(AUDIO_RESTORE_PREFS, Context.MODE_PRIVATE)
+        val prefs = DirectBootStorage.getSharedPreferences(appContext, AUDIO_RESTORE_PREFS)
         if (!prefs.getBoolean(KEY_AUDIO_STATE_SAVED, false)) return
 
         val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -431,6 +434,45 @@ class AlarmService : Service() {
   private var cachedMonitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2
   private var cachedIsTestAlarm: Boolean = false
   private var systemAudioStateSaved: Boolean = false
+  private var userUnlockedReceiverRegistered: Boolean = false
+
+  private val userUnlockedReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (intent?.action != Intent.ACTION_USER_UNLOCKED) return
+      unregisterUserUnlockedReceiver()
+      DirectBootStorage.migrateIfUnlocked(this@AlarmService)
+      if (isAlarmActive && !isDismissStopPending()) {
+        try {
+          AccessibilityController.enableForAlarm(this@AlarmService)
+        } catch (_: Exception) {
+        }
+      }
+    }
+  }
+
+  private fun registerUserUnlockedReceiverIfNeeded() {
+    if (userUnlockedReceiverRegistered || DirectBootStorage.isUserUnlocked(this)) return
+    val filter = IntentFilter(Intent.ACTION_USER_UNLOCKED)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        registerReceiver(userUnlockedReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("DEPRECATION")
+        registerReceiver(userUnlockedReceiver, filter)
+      }
+      userUnlockedReceiverRegistered = true
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun unregisterUserUnlockedReceiver() {
+    if (!userUnlockedReceiverRegistered) return
+    userUnlockedReceiverRegistered = false
+    try {
+      unregisterReceiver(userUnlockedReceiver)
+    } catch (_: Exception) {
+    }
+  }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -768,6 +810,7 @@ class AlarmService : Service() {
     } catch (e: Exception) {
       Log.w("AlarmService", "Could not enable accessibility fallback for alarm", e)
     }
+    registerUserUnlockedReceiverIfNeeded()
 
     // Hold a partial wake lock while ringing so CPU sleep never stalls audio or watchdogs.
     acquireWakeLock()
@@ -1167,9 +1210,9 @@ class AlarmService : Service() {
     if (!restartIfPlaying && isMediaPlayerPlaying()) return
     val expectedTriggerId = currentTriggerId
     val candidateUris = listOfNotNull(
-      RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
-      RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
-      RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+      runCatching { RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) }.getOrNull(),
+      runCatching { RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) }.getOrNull(),
+      runCatching { RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION) }.getOrNull(),
       Settings.System.DEFAULT_ALARM_ALERT_URI,
       Settings.System.DEFAULT_RINGTONE_URI,
     ).distinct()
@@ -1488,7 +1531,7 @@ class AlarmService : Service() {
   private fun saveSystemAudioState(audioManager: AudioManager) {
     synchronized(audioStateLock) {
       if (systemAudioStateSaved) return
-      val prefs = getSharedPreferences(AUDIO_RESTORE_PREFS, Context.MODE_PRIVATE)
+      val prefs = DirectBootStorage.getSharedPreferences(this, AUDIO_RESTORE_PREFS)
       if (prefs.getBoolean(KEY_AUDIO_STATE_SAVED, false)) return
       try {
         prefs.edit()
@@ -1559,6 +1602,7 @@ class AlarmService : Service() {
     }
 
     releaseWakeLock()
+    unregisterUserUnlockedReceiver()
 
     stopForeground(STOP_FOREGROUND_REMOVE)
     if (shouldStopSelf) {
@@ -1592,6 +1636,7 @@ class AlarmService : Service() {
     }
     abandonAlarmAudioFocus()
     releaseWakeLock()
+    unregisterUserUnlockedReceiver()
     serviceScope.cancel()
     super.onDestroy()
   }

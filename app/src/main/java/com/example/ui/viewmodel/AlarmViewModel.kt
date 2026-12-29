@@ -14,6 +14,7 @@ import com.example.data.model.AlarmEntity
 import com.example.data.repository.AlarmRepository
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepV2Manager
+import com.example.util.DirectBootStorage
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -41,7 +42,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
 
     // Pre-populate with a sample alarm only once on a fresh install when the DB is completely empty.
     viewModelScope.launch {
-      val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val prefs = DirectBootStorage.getSharedPreferences(application, PREFS_NAME)
       val totalCount = repository.getAlarmCount()
       if (totalCount > 0) {
         if (!prefs.getBoolean(KEY_DEFAULT_ALARM_SEEDED, false)) {

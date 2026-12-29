@@ -1,5 +1,10 @@
 package com.example.ui.components
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.Camera
@@ -42,6 +47,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.Slate100
+import com.example.util.DirectBootStorage
 import com.example.util.QrCodeDecoder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -62,10 +68,47 @@ fun QrScannerView(
   val currentOnQrDetected by rememberUpdatedState(onQrDetected)
   val lastDeliveredAt = remember { AtomicLong(0L) }
   var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
+  var retryAttempt by remember { mutableIntStateOf(0) }
   var errorMessage by remember { mutableStateOf<String?>(null) }
   var boundCamera by remember { mutableStateOf<Camera?>(null) }
   var torchEnabled by remember { mutableStateOf(false) }
   val hasFlashUnit = boundCamera?.cameraInfo?.hasFlashUnit() == true
+
+  // If the camera was unavailable during Direct Boot (before first PIN/password entry) on an OEM
+  // device, automatically retry binding the instant the user unlocks.
+  DisposableEffect(context) {
+    if (DirectBootStorage.isUserUnlocked(context)) {
+      onDispose { }
+    } else {
+      val receiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+          if (intent?.action == Intent.ACTION_USER_UNLOCKED && boundCamera == null) {
+            retryAttempt += 1
+          }
+        }
+      }
+      val filter = IntentFilter(Intent.ACTION_USER_UNLOCKED)
+      var registered = false
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+          @Suppress("DEPRECATION")
+          context.registerReceiver(receiver, filter)
+        }
+        registered = true
+      } catch (_: Exception) {
+      }
+      onDispose {
+        if (registered) {
+          try {
+            context.unregisterReceiver(receiver)
+          } catch (_: Exception) {
+          }
+        }
+      }
+    }
+  }
 
   val previewView = remember {
     PreviewView(context).apply {
@@ -76,7 +119,7 @@ fun QrScannerView(
     }
   }
 
-  DisposableEffect(lensFacing, lifecycleOwner) {
+  DisposableEffect(lensFacing, lifecycleOwner, retryAttempt) {
     val mainExecutor = ContextCompat.getMainExecutor(context)
     val analyzerExecutor = Executors.newSingleThreadExecutor()
     val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -134,7 +177,11 @@ fun QrScannerView(
         Log.w("QrScannerView", "Could not bind camera", e)
         boundCamera = null
         torchEnabled = false
-        errorMessage = "カメラを起動できませんでした。別のカメラに切り替えてみてください。"
+        errorMessage = if (!DirectBootStorage.isUserUnlocked(context)) {
+          "再起動後のロック解除前はカメラ起動に失敗する場合があります。再試行・カメラ切替、またはロック解除後にお試しください。"
+        } else {
+          "カメラを起動できませんでした。再試行または別のカメラに切り替えてみてください。"
+        }
       }
     }
 
@@ -208,6 +255,23 @@ fun QrScannerView(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        if (errorMessage != null) {
+          OutlinedButton(
+            onClick = {
+              errorMessage = null
+              retryAttempt += 1
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f),
+          ) {
+            Text(
+              text = "再試行",
+              color = Slate100,
+              fontSize = 13.sp,
+            )
+          }
+        }
+
         if (hasFlashUnit) {
           OutlinedButton(
             onClick = { torchEnabled = !torchEnabled },
