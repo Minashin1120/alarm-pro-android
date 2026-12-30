@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import androidx.camera.camera2.Camera2Config
 import androidx.camera.core.CameraXConfig
+import com.example.util.AccessibilityWatchdog
 import com.example.util.DirectBootStorage
 
 /**
@@ -19,6 +20,7 @@ class MathWakeApplication : Application(), CameraXConfig.Provider {
     // No-op during Direct Boot (BFU); immediately migrates pre-Direct-Boot CE data to Device
     // Protected Storage on the first unlocked launch after an app update.
     DirectBootStorage.migrateIfUnlocked(this)
+    AccessibilityWatchdog.initialize(this)
   }
 
   override fun getCameraXConfig(): CameraXConfig = Camera2Config.defaultConfig()

@@ -96,6 +96,15 @@
         </service>
 
         <service
+            android:name=".alarm.AccessibilityWatchdogService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Listens for screen unlocks while MathWake's accessibility service is disabled so a non-intrusive overlay prompt can guide the user to re-enable escape protection." />
+        </service>
+
+        <service
             android:name=".alarm.PowerMenuBlockerAccessibilityService"
             android:directBootAware="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"

@@ -241,17 +241,38 @@ object PermissionManager {
     }
   }
 
+  /**
+   * Builds an [Intent] that opens System Accessibility Settings and hints AOSP/OEM settings
+   * screens to highlight MathWake's accessibility service so the user can enable it faster.
+   */
+  fun createAccessibilitySettingsIntent(context: Context): Intent {
+    val componentFlatten = AccessibilityController.componentName(context).flattenToString()
+    val fragmentArgs = android.os.Bundle().apply {
+      putString(":settings:fragment_args_key", componentFlatten)
+    }
+    return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+      putExtra(":settings:fragment_args_key", componentFlatten)
+      putExtra(":settings:show_fragment_args", fragmentArgs)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    }
+  }
+
   fun requestAccessibilityPermission(context: Context) {
     // Opens the accessibility service list. Android has no public API to toggle an
     // accessibility service; the automatic on/off during alarms uses WRITE_SECURE_SETTINGS
-    // (see AccessibilityController). This screen is for manual inspection / turning it off.
-    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
+    // (see AccessibilityController). This screen is for manual inspection / turning it on or off.
+    val intent = createAccessibilitySettingsIntent(context)
     try {
       context.startActivity(intent)
     } catch (_: Exception) {
-      openAppDetails(context)
+      try {
+        val fallback = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(fallback)
+      } catch (_: Exception) {
+        openAppDetails(context)
+      }
     }
   }
 

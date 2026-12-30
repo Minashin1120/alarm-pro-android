@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.MainActivity
 import com.example.util.AccessibilityController
+import com.example.util.AccessibilityWatchdog
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepV2Manager
 import kotlinx.coroutines.CoroutineScope
@@ -99,12 +100,17 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   @Volatile
   private var reenableScheduledForDisconnect: Boolean = false
 
+  @Volatile
+  private var intentionalIdleDisable: Boolean = false
+
   override fun onServiceConnected() {
     super.onServiceConnected()
     isConnected = true
     reenableScheduledForDisconnect = false
+    intentionalIdleDisable = false
     ownPackageNameLower = packageName.lowercase()
     cachedWindowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    AccessibilityWatchdog.onAccessibilityConnected(this)
 
     // Device Owner mode enforces OS-level Lock Task while ringing, so it only keeps the
     // accessibility service enabled during anti-oversleep / anti-doze sessions (where Lock Task
@@ -118,6 +124,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         isAntiOversleepLocked = isAntiOversleepLockedFast(),
       )
     ) {
+      intentionalIdleDisable = true
       if (!AccessibilityController.disable(this)) {
         disableSelf()
       }
@@ -252,6 +259,10 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   override fun onUnbind(intent: Intent?): Boolean {
     isConnected = false
     reenableIfStillLocked()
+    AccessibilityWatchdog.onAccessibilityDisconnected(
+      context = this,
+      intentionalIdleDisable = intentionalIdleDisable,
+    )
     return super.onUnbind(intent)
   }
 
@@ -266,6 +277,10 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     cachedWindowManager = null
     serviceScope.cancel()
     reenableIfStillLocked()
+    AccessibilityWatchdog.onAccessibilityDisconnected(
+      context = this,
+      intentionalIdleDisable = intentionalIdleDisable,
+    )
     super.onDestroy()
   }
 
@@ -365,6 +380,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
                 isAntiOversleepLocked = isAntiOversleepLockedFast(),
               )
               if (!stillNeeded) {
+                intentionalIdleDisable = true
                 val disabledViaSecureSettings =
                   AccessibilityController.disable(this@PowerMenuBlockerAccessibilityService)
                 if (!disabledViaSecureSettings) {

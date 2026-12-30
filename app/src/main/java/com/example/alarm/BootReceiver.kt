@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.PowerManager
 import com.example.data.AppDatabase
 import com.example.util.AccessibilityController
+import com.example.util.AccessibilityWatchdog
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepV2Manager
 import com.example.util.BootEventKind
@@ -88,6 +89,13 @@ class BootReceiver : BroadcastReceiver() {
           val enabledAlarms = db.alarmDao().getEnabledAlarms()
           for (alarm in enabledAlarms) {
             AlarmScheduler.scheduleAlarm(appContext, alarm)
+          }
+        }
+
+        if (DirectBootStorage.isUserUnlocked(appContext)) {
+          try {
+            AccessibilityWatchdog.syncState(appContext, checkRunning = false)
+          } catch (_: Exception) {
           }
         }
       } catch (_: Exception) {

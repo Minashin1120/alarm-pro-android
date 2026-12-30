@@ -78,6 +78,7 @@ import com.example.ui.theme.Slate100
 import com.example.ui.theme.Slate400
 import com.example.ui.theme.Slate950
 import com.example.ui.viewmodel.AlarmViewModel
+import com.example.util.AccessibilityWatchdog
 import com.example.util.AntiOversleepLockdownController
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepV2Manager
@@ -210,6 +211,7 @@ fun MathWakeApp(
       if (event == Lifecycle.Event.ON_RESUME) {
         RebootRecoveryManager.pruneAfterRebootIfDisabled(context)
         AntiOversleepLockdownController.syncWithSession(context)
+        AccessibilityWatchdog.syncState(context, checkRunning = false)
         permissionStatus = PermissionManager.checkStatus(context)
         activeAntiOversleepSession = AntiOversleepManager.getActiveSession(context)
         activeV2Session = AntiOversleepV2Manager.getActiveSession(context)

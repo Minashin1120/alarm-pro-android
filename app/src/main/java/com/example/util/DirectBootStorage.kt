@@ -115,6 +115,7 @@ object DirectBootStorage {
     "mathwake_active_alarm_progress",
     "mathwake_qr_unlock",
     "mathwake_accessibility",
+    "mathwake_accessibility_watchdog",
     "mathwake_app_prefs",
   )
 
