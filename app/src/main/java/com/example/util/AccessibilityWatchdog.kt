@@ -105,8 +105,9 @@ object AccessibilityWatchdog {
 
   private const val PREFS_NAME = "mathwake_accessibility_watchdog"
   private const val KEY_NOTIFIED_DISABLED = "notified_disabled"
-  private const val UNLOCK_EVENT_DEBOUNCE_MS = 600L
+  private const val UNLOCK_SHOW_DEBOUNCE_MS = 1_000L
   private const val DISCONNECT_REBIND_GRACE_MS = 600L
+  private val UNLOCK_RETRY_DELAYS_MS = longArrayOf(150L, 400L, 850L)
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val stateLock = Any()
@@ -115,9 +116,10 @@ object AccessibilityWatchdog {
   private var initialized: Boolean = false
 
   @Volatile
-  private var lastUnlockHandledAtElapsedMs: Long = 0L
+  private var lastUnlockShownAtElapsedMs: Long = 0L
 
   private var pendingDisconnectCheckRunnable: Runnable? = null
+  private var pendingUnlockRetryRunnable: Runnable? = null
 
   private var settingsObserver: ContentObserver? = null
   private var processUnlockReceiver: BroadcastReceiver? = null
@@ -204,20 +206,37 @@ object AccessibilityWatchdog {
 
   /**
    * Handles screen unlock (`ACTION_USER_PRESENT` or unlocked `ACTION_SCREEN_ON`).
-   * Deduplicated so process-level and service-level receivers never double-show.
+   *
+   * Only records the debounce timestamp once the overlay actually shows, and retries briefly
+   * across the keyguard-dismiss transition so fast fingerprint/face unlocks where
+   * `isKeyguardLocked` or `isInteractive` lags momentarily are never dropped.
    */
-  fun onUserUnlockedScreen(context: Context) {
+  fun onUserUnlockedScreen(context: Context, fromUserPresent: Boolean = true) {
     val appContext = context.applicationContext
     if (!DirectBootStorage.isUserUnlocked(appContext)) return
 
     val nowElapsed = SystemClock.elapsedRealtime()
     synchronized(stateLock) {
-      if (nowElapsed - lastUnlockHandledAtElapsedMs < UNLOCK_EVENT_DEBOUNCE_MS) {
+      if (AccessibilityDisabledOverlayController.isShowing &&
+        nowElapsed - lastUnlockShownAtElapsedMs < UNLOCK_SHOW_DEBOUNCE_MS
+      ) {
         return
       }
-      lastUnlockHandledAtElapsedMs = nowElapsed
     }
 
+    cancelPendingUnlockRetry()
+    attemptShowUnlockOverlay(
+      appContext = appContext,
+      retryIndex = 0,
+      fromUserPresent = fromUserPresent,
+    )
+  }
+
+  private fun attemptShowUnlockOverlay(
+    appContext: Context,
+    retryIndex: Int,
+    fromUserPresent: Boolean,
+  ) {
     val shouldAlert = isDisabledAlertNeeded(appContext, checkRunning = false)
     if (!shouldAlert) {
       clearAlert(appContext)
@@ -229,18 +248,48 @@ object AccessibilityWatchdog {
     val isInteractive = pm?.isInteractive ?: true
     val isKeyguardLocked = km?.isKeyguardLocked ?: false
     val canDrawOverlays = AccessibilityDisabledOverlayController.canShowOverlay(appContext)
+    val isFinalAttempt = retryIndex >= UNLOCK_RETRY_DELAYS_MS.size
+    val ignoreKeyguardLag = fromUserPresent && isFinalAttempt
 
     val shouldShowOverlay = AccessibilityAlertPolicy.shouldShowUnlockOverlay(
       isDisabledAlertNeeded = true,
       isAlarmRinging = AlarmService.isStartingOrActive(),
       isWakeCheckShowing = WakeCheckOverlayController.isShowing,
       isInteractive = isInteractive,
-      isKeyguardLocked = isKeyguardLocked,
+      isKeyguardLocked = if (ignoreKeyguardLag) false else isKeyguardLocked,
       canDrawOverlays = canDrawOverlays,
     )
 
     if (shouldShowOverlay) {
-      AccessibilityDisabledOverlayController.show(appContext)
+      val shown = AccessibilityDisabledOverlayController.show(
+        context = appContext,
+        ignoreKeyguardLockCheck = ignoreKeyguardLag,
+      )
+      if (shown) {
+        synchronized(stateLock) {
+          lastUnlockShownAtElapsedMs = SystemClock.elapsedRealtime()
+        }
+        return
+      }
+    }
+
+    // Retry briefly when the device is still mid-transition (e.g. keyguard fade-out or
+    // interactive state update right after fingerprint unlock) and overlay permission is granted.
+    if (canDrawOverlays && !AlarmService.isStartingOrActive() && !WakeCheckOverlayController.isShowing &&
+      retryIndex < UNLOCK_RETRY_DELAYS_MS.size
+    ) {
+      val delayMs = UNLOCK_RETRY_DELAYS_MS[retryIndex]
+      val runnable = Runnable {
+        attemptShowUnlockOverlay(
+          appContext = appContext,
+          retryIndex = retryIndex + 1,
+          fromUserPresent = fromUserPresent,
+        )
+      }
+      synchronized(stateLock) {
+        pendingUnlockRetryRunnable = runnable
+      }
+      mainHandler.postDelayed(runnable, delayMs)
     }
   }
 
@@ -249,6 +298,10 @@ object AccessibilityWatchdog {
    * unlock instead of sitting stale behind the lock screen.
    */
   fun onScreenOff(context: Context) {
+    cancelPendingUnlockRetry()
+    synchronized(stateLock) {
+      lastUnlockShownAtElapsedMs = 0L
+    }
     AccessibilityDisabledOverlayController.dismiss(context.applicationContext)
   }
 
@@ -293,6 +346,7 @@ object AccessibilityWatchdog {
   fun clearAlert(context: Context) {
     val appContext = context.applicationContext
     cancelPendingDisconnectCheck()
+    cancelPendingUnlockRetry()
 
     val prefs = DirectBootStorage.getSharedPreferences(appContext, PREFS_NAME)
     if (prefs.getBoolean(KEY_NOTIFIED_DISABLED, false)) {
@@ -446,11 +500,11 @@ object AccessibilityWatchdog {
     val receiver = object : BroadcastReceiver() {
       override fun onReceive(context: Context?, intent: Intent?) {
         when (intent?.action) {
-          Intent.ACTION_USER_PRESENT -> onUserUnlockedScreen(appContext)
+          Intent.ACTION_USER_PRESENT -> onUserUnlockedScreen(appContext, fromUserPresent = true)
           Intent.ACTION_SCREEN_ON -> {
             val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             if (km?.isKeyguardLocked == false) {
-              onUserUnlockedScreen(appContext)
+              onUserUnlockedScreen(appContext, fromUserPresent = false)
             }
           }
           Intent.ACTION_SCREEN_OFF -> onScreenOff(appContext)
@@ -482,10 +536,18 @@ object AccessibilityWatchdog {
     }
   }
 
+  private fun cancelPendingUnlockRetry() {
+    synchronized(stateLock) {
+      pendingUnlockRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+      pendingUnlockRetryRunnable = null
+    }
+  }
+
   internal fun resetForTesting(context: Context) {
     cancelPendingDisconnectCheck()
+    cancelPendingUnlockRetry()
     synchronized(stateLock) {
-      lastUnlockHandledAtElapsedMs = 0L
+      lastUnlockShownAtElapsedMs = 0L
     }
     AccessibilityDisabledOverlayController.dismiss(context)
     DirectBootStorage.getSharedPreferences(context, PREFS_NAME)

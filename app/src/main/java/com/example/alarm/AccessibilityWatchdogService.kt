@@ -44,12 +44,18 @@ class AccessibilityWatchdogService : Service() {
     override fun onReceive(context: Context?, intent: Intent?) {
       when (intent?.action) {
         Intent.ACTION_USER_PRESENT -> {
-          AccessibilityWatchdog.onUserUnlockedScreen(this@AccessibilityWatchdogService)
+          AccessibilityWatchdog.onUserUnlockedScreen(
+            this@AccessibilityWatchdogService,
+            fromUserPresent = true,
+          )
         }
         Intent.ACTION_SCREEN_ON -> {
           val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
           if (km?.isKeyguardLocked == false) {
-            AccessibilityWatchdog.onUserUnlockedScreen(this@AccessibilityWatchdogService)
+            AccessibilityWatchdog.onUserUnlockedScreen(
+              this@AccessibilityWatchdogService,
+              fromUserPresent = false,
+            )
           }
         }
         Intent.ACTION_SCREEN_OFF -> {

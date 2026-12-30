@@ -2,17 +2,20 @@ package com.example
 
 import android.Manifest
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.PowerManager
 import android.os.UserManager
 import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
 import com.example.alarm.AccessibilityWatchdogService
 import com.example.util.AccessibilityAlertPolicy
 import com.example.util.AccessibilityController
+import com.example.util.AccessibilityDisabledOverlayController
 import com.example.util.AccessibilityWatchdog
 import com.example.util.DirectBootStorage
 import com.example.util.PermissionManager
@@ -27,6 +30,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import org.robolectric.shadows.ShadowSettings
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -280,5 +286,36 @@ class AccessibilityWatchdogUnitTest {
     val component = ComponentName(context, AccessibilityWatchdogService::class.java)
     val serviceInfo = context.packageManager.getServiceInfo(component, PackageManager.GET_META_DATA)
     assertFalse(serviceInfo.exported)
+  }
+
+  @Test
+  fun unlockOverlay_retriesWhenKeyguardTemporarilyLockedThenShowsAndResetsOnScreenOff() {
+    ShadowSettings.setCanDrawOverlays(true)
+    Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+    Settings.Secure.putString(
+      context.contentResolver,
+      Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+      "",
+    )
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+    Shadows.shadowOf(pm).setIsInteractive(true)
+    Shadows.shadowOf(km).setIsKeyguardLocked(true)
+
+    // First unlock broadcast arrives while keyguard transition is still reporting locked.
+    AccessibilityWatchdog.onUserUnlockedScreen(context, fromUserPresent = true)
+    assertFalse(AccessibilityDisabledOverlayController.isShowing)
+
+    // Keyguard finishes dismissing before the first 150ms retry fires.
+    Shadows.shadowOf(km).setIsKeyguardLocked(false)
+    ShadowLooper.idleMainLooper(200L, TimeUnit.MILLISECONDS)
+    assertTrue(AccessibilityDisabledOverlayController.isShowing)
+
+    // Screen turns off -> overlay is dismissed and rapid next unlock is not blocked by debounce.
+    AccessibilityWatchdog.onScreenOff(context)
+    assertFalse(AccessibilityDisabledOverlayController.isShowing)
+
+    AccessibilityWatchdog.onUserUnlockedScreen(context, fromUserPresent = true)
+    assertTrue(AccessibilityDisabledOverlayController.isShowing)
   }
 }

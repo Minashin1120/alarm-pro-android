@@ -70,19 +70,22 @@ object AccessibilityDisabledOverlayController {
    * Displays the non-intrusive floating dialog on the main thread.
    * Returns true if overlay permission is available and showing succeeded.
    */
-  fun show(context: Context): Boolean {
+  fun show(
+    context: Context,
+    ignoreKeyguardLockCheck: Boolean = false,
+  ): Boolean {
     val appContext = context.applicationContext
     if (!canShowOverlay(appContext)) return false
 
     if (Looper.myLooper() == Looper.getMainLooper()) {
-      return showOnMain(appContext)
+      return showOnMain(appContext, ignoreKeyguardLockCheck)
     }
 
     val success = AtomicBoolean(false)
     val latch = java.util.concurrent.CountDownLatch(1)
     mainHandler.post {
       try {
-        success.set(showOnMain(appContext))
+        success.set(showOnMain(appContext, ignoreKeyguardLockCheck))
       } finally {
         latch.countDown()
       }
@@ -103,14 +106,21 @@ object AccessibilityDisabledOverlayController {
     dismissOnMain(context?.applicationContext)
   }
 
-  private fun showOnMain(appContext: Context): Boolean {
+  private fun showOnMain(
+    appContext: Context,
+    ignoreKeyguardLockCheck: Boolean,
+  ): Boolean {
     dismissOnMain(appContext)
 
     // Re-verify the device is interactive and unlocked; TYPE_APPLICATION_OVERLAY cannot appear
-    // above the keyguard on Android 8+.
+    // above the keyguard on Android 8+. When ACTION_USER_PRESENT has already fired and retries
+    // have elapsed, ignoreKeyguardLockCheck guards against OEMs whose isKeyguardLocked lags.
     val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
     val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-    if ((pm != null && !pm.isInteractive) || km?.isKeyguardLocked == true) {
+    if (pm != null && !pm.isInteractive) {
+      return false
+    }
+    if (!ignoreKeyguardLockCheck && km?.isKeyguardLocked == true) {
       return false
     }
 
