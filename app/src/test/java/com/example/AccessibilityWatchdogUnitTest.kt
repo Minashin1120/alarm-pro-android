@@ -261,8 +261,8 @@ class AccessibilityWatchdogUnitTest {
 
     val notificationManager =
       context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    notificationManager.cancelAll()
     val shadowNm = Shadows.shadowOf(notificationManager)
-    shadowNm.cancelAll()
 
     AccessibilityWatchdog.syncState(context, checkRunning = false)
 
