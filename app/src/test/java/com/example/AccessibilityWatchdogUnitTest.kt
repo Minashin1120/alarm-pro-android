@@ -2,7 +2,6 @@ package com.example
 
 import android.Manifest
 import android.app.Application
-import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
@@ -289,7 +288,7 @@ class AccessibilityWatchdogUnitTest {
   }
 
   @Test
-  fun unlockOverlay_retriesWhenKeyguardTemporarilyLockedThenShowsAndResetsOnScreenOff() {
+  fun unlockOverlay_retriesWhenNotYetInteractiveThenShowsAndResetsOnScreenOff() {
     ShadowSettings.setCanDrawOverlays(true)
     Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
     Settings.Secure.putString(
@@ -298,16 +297,14 @@ class AccessibilityWatchdogUnitTest {
       "",
     )
     val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-    Shadows.shadowOf(pm).setIsInteractive(true)
-    Shadows.shadowOf(km).setIsKeyguardLocked(true)
+    Shadows.shadowOf(pm).setIsInteractive(false)
 
-    // First unlock broadcast arrives while keyguard transition is still reporting locked.
+    // First unlock broadcast arrives while interactive transition is not yet complete.
     AccessibilityWatchdog.onUserUnlockedScreen(context, fromUserPresent = true)
     assertFalse(AccessibilityDisabledOverlayController.isShowing)
 
-    // Keyguard finishes dismissing before the first 150ms retry fires.
-    Shadows.shadowOf(km).setIsKeyguardLocked(false)
+    // Device becomes interactive before the first 150ms retry fires.
+    Shadows.shadowOf(pm).setIsInteractive(true)
     ShadowLooper.idleMainLooper(200L, TimeUnit.MILLISECONDS)
     assertTrue(AccessibilityDisabledOverlayController.isShowing)
 
