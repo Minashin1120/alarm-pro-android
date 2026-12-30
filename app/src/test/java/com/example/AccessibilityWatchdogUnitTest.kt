@@ -315,4 +315,20 @@ class AccessibilityWatchdogUnitTest {
     AccessibilityWatchdog.onUserUnlockedScreen(context, fromUserPresent = true)
     assertTrue(AccessibilityDisabledOverlayController.isShowing)
   }
+
+  @Test
+  fun screenOn_whenUnlockedShowsOverlayImmediately() {
+    ShadowSettings.setCanDrawOverlays(true)
+    Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+    Settings.Secure.putString(
+      context.contentResolver,
+      Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+      "",
+    )
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    Shadows.shadowOf(pm).setIsInteractive(true)
+
+    AccessibilityWatchdog.onScreenOn(context)
+    assertTrue(AccessibilityDisabledOverlayController.isShowing)
+  }
 }

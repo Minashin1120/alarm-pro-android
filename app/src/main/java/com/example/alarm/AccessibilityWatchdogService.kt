@@ -1,6 +1,5 @@
 package com.example.alarm
 
-import android.app.KeyguardManager
 import android.app.Notification
 import android.app.Service
 import android.content.BroadcastReceiver
@@ -50,13 +49,7 @@ class AccessibilityWatchdogService : Service() {
           )
         }
         Intent.ACTION_SCREEN_ON -> {
-          val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-          if (km?.isKeyguardLocked == false) {
-            AccessibilityWatchdog.onUserUnlockedScreen(
-              this@AccessibilityWatchdogService,
-              fromUserPresent = false,
-            )
-          }
+          AccessibilityWatchdog.onScreenOn(this@AccessibilityWatchdogService)
         }
         Intent.ACTION_SCREEN_OFF -> {
           AccessibilityWatchdog.onScreenOff(this@AccessibilityWatchdogService)
@@ -142,7 +135,7 @@ class AccessibilityWatchdogService : Service() {
     }
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        registerReceiver(unlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        registerReceiver(unlockReceiver, filter, Context.RECEIVER_EXPORTED)
       } else {
         @Suppress("DEPRECATION")
         registerReceiver(unlockReceiver, filter)

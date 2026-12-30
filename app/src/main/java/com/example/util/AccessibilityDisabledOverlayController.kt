@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -13,6 +14,8 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
+import android.view.ContextThemeWrapper
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -22,6 +25,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.R
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -53,6 +57,7 @@ object AccessibilityDisabledOverlayController {
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private var overlayView: View? = null
+  private var overlayWindowManager: WindowManager? = null
 
   @Volatile
   var isShowing: Boolean = false
@@ -124,10 +129,12 @@ object AccessibilityDisabledOverlayController {
       return false
     }
 
-    val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    val uiContext = resolveOverlayContext(appContext)
+    val windowManager = (uiContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+      ?: (appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
       ?: return false
 
-    val density = appContext.resources.displayMetrics.density
+    val density = uiContext.resources.displayMetrics.density
     fun dp(value: Int): Int = (value * density + 0.5f).toInt()
     fun dpF(value: Float): Float = value * density
 
@@ -138,7 +145,7 @@ object AccessibilityDisabledOverlayController {
       setStroke(dp(2), COLOR_AMBER)
     }
 
-    val cardView = LinearLayout(appContext).apply {
+    val cardView = LinearLayout(uiContext).apply {
       orientation = LinearLayout.VERTICAL
       background = cardBg
       setPadding(dp(16), dp(12), dp(14), dp(14))
@@ -146,12 +153,12 @@ object AccessibilityDisabledOverlayController {
     }
 
     // Header row: warning badge + quick ✕ dismiss button
-    val headerRow = LinearLayout(appContext).apply {
+    val headerRow = LinearLayout(uiContext).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
     }
 
-    val badgeView = TextView(appContext).apply {
+    val badgeView = TextView(uiContext).apply {
       text = "ユーザー補助が解除されています"
       setTextColor(COLOR_AMBER)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -163,7 +170,7 @@ object AccessibilityDisabledOverlayController {
       shape = GradientDrawable.OVAL
       setColor(COLOR_SLATE_800)
     }
-    val closeIconButton = TextView(appContext).apply {
+    val closeIconButton = TextView(uiContext).apply {
       text = "✕"
       setTextColor(COLOR_SLATE_200)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -184,7 +191,7 @@ object AccessibilityDisabledOverlayController {
     cardView.addView(headerRow)
 
     // Concise message
-    val messageView = TextView(appContext).apply {
+    val messageView = TextView(uiContext).apply {
       text = "MathWakeのユーザー補助が無効になっています。脱出防止を有効にするため、設定からオンにしてください。"
       setTextColor(COLOR_SLATE_100)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -193,8 +200,8 @@ object AccessibilityDisabledOverlayController {
     }
     cardView.addView(messageView)
 
-    // Action row: [ 閉じる ]  [ ユーザー補助設定を開く ]
-    val actionRow = LinearLayout(appContext).apply {
+    // Action row: [ あとで ]  [ ユーザー補助設定を開く ]
+    val actionRow = LinearLayout(uiContext).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
     }
@@ -205,7 +212,7 @@ object AccessibilityDisabledOverlayController {
       setColor(COLOR_SLATE_800)
       setStroke(dp(1), COLOR_SLATE_700)
     }
-    val dismissButton = Button(appContext).apply {
+    val dismissButton = Button(uiContext).apply {
       text = "あとで"
       setTextColor(COLOR_SLATE_200)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -232,7 +239,7 @@ object AccessibilityDisabledOverlayController {
       cornerRadius = dpF(12f)
       setColor(COLOR_AMBER)
     }
-    val openSettingsButton = Button(appContext).apply {
+    val openSettingsButton = Button(uiContext).apply {
       text = "ユーザー補助設定を開く"
       setTextColor(COLOR_SLATE_950)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
@@ -259,7 +266,7 @@ object AccessibilityDisabledOverlayController {
     cardView.addView(actionRow)
 
     // Subtle hint for swipe dismiss
-    val hintView = TextView(appContext).apply {
+    val hintView = TextView(uiContext).apply {
       text = "左右または上にスワイプで簡単に閉じられます"
       setTextColor(COLOR_SLATE_400)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
@@ -270,11 +277,11 @@ object AccessibilityDisabledOverlayController {
 
     // Wrapper FrameLayout supports smooth swipe-to-dismiss without clipping shadows or stealing
     // button taps unless the finger actually moves past touchSlop.
-    val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
+    val touchSlop = ViewConfiguration.get(uiContext).scaledTouchSlop
     val horizontalDismissThreshold = dpF(72f)
     val upwardDismissThreshold = dpF(44f)
 
-    val rootContainer = object : FrameLayout(appContext) {
+    val rootContainer = object : FrameLayout(uiContext) {
       private var downRawX = 0f
       private var downRawY = 0f
       private var isDragging = false
@@ -385,25 +392,63 @@ object AccessibilityDisabledOverlayController {
     return try {
       windowManager.addView(rootContainer, params)
       overlayView = rootContainer
+      overlayWindowManager = windowManager
       isShowing = true
       true
     } catch (e: Exception) {
-      Log.w(TAG, "Failed to show accessibility disabled overlay", e)
+      Log.w(TAG, "Failed to show accessibility disabled overlay via primary WindowManager", e)
+      // Fallback to ApplicationContext's WindowManager if WindowContext failed on an OEM ROM.
+      val fallbackWm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+      if (fallbackWm != null && fallbackWm !== windowManager) {
+        try {
+          fallbackWm.addView(rootContainer, params)
+          overlayView = rootContainer
+          overlayWindowManager = fallbackWm
+          isShowing = true
+          return true
+        } catch (fallbackError: Exception) {
+          Log.w(TAG, "Fallback WindowManager.addView also failed", fallbackError)
+        }
+      }
       overlayView = null
+      overlayWindowManager = null
       isShowing = false
       false
     }
   }
 
+  private fun resolveOverlayContext(appContext: Context): Context {
+    val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      try {
+        val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null) {
+          appContext.createDisplayContext(display)
+            .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+        } else {
+          appContext
+        }
+      } catch (_: Throwable) {
+        appContext
+      }
+    } else {
+      appContext
+    }
+    return ContextThemeWrapper(base, R.style.Theme_MyApplication)
+  }
+
   private fun dismissOnMain(appContext: Context?) {
     val view = overlayView ?: run {
+      overlayWindowManager = null
       isShowing = false
       return
     }
+    val wm = overlayWindowManager
+      ?: ((appContext ?: view.context).getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
     overlayView = null
+    overlayWindowManager = null
     isShowing = false
     try {
-      val wm = (appContext ?: view.context).getSystemService(Context.WINDOW_SERVICE) as? WindowManager
       wm?.removeView(view)
     } catch (_: Exception) {
     }

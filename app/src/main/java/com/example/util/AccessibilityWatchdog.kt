@@ -107,6 +107,8 @@ object AccessibilityWatchdog {
   private const val KEY_NOTIFIED_DISABLED = "notified_disabled"
   private const val UNLOCK_SHOW_DEBOUNCE_MS = 1_000L
   private const val DISCONNECT_REBIND_GRACE_MS = 600L
+  private const val KEYGUARD_UNLOCK_POLL_INTERVAL_MS = 250L
+  private const val KEYGUARD_UNLOCK_POLL_MAX_DURATION_MS = 30_000L
   private val UNLOCK_RETRY_DELAYS_MS = longArrayOf(150L, 400L, 850L)
 
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -120,6 +122,7 @@ object AccessibilityWatchdog {
 
   private var pendingDisconnectCheckRunnable: Runnable? = null
   private var pendingUnlockRetryRunnable: Runnable? = null
+  private var pendingKeyguardPollRunnable: Runnable? = null
 
   private var settingsObserver: ContentObserver? = null
   private var processUnlockReceiver: BroadcastReceiver? = null
@@ -205,6 +208,66 @@ object AccessibilityWatchdog {
   }
 
   /**
+   * Handles screen-on (`ACTION_SCREEN_ON`).
+   *
+   * - If the device is already unlocked (e.g. lock screen set to "None" or instant biometric
+   *   unlock), shows the overlay immediately.
+   * - If the keyguard is currently locked, starts a lightweight bounded poll (250ms, up to 30s
+   *   while screen stays interactive) that detects the `locked -> unlocked` transition even on
+   *   Android 14-16 / OEM ROMs that suppress or delay `ACTION_USER_PRESENT`.
+   */
+  fun onScreenOn(context: Context) {
+    val appContext = context.applicationContext
+    if (!DirectBootStorage.isUserUnlocked(appContext)) return
+    if (!isDisabledAlertNeeded(appContext, checkRunning = false)) {
+      clearAlert(appContext)
+      return
+    }
+
+    val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    if (km?.isKeyguardLocked == false) {
+      cancelPendingKeyguardPoll()
+      onUserUnlockedScreen(appContext, fromUserPresent = false)
+      return
+    }
+
+    startKeyguardUnlockPoll(appContext)
+  }
+
+  private fun startKeyguardUnlockPoll(appContext: Context) {
+    cancelPendingKeyguardPoll()
+    val startedAtElapsed = SystemClock.elapsedRealtime()
+    val runnable = object : Runnable {
+      override fun run() {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) {
+          cancelPendingKeyguardPoll()
+          return
+        }
+        if (!isDisabledAlertNeeded(appContext, checkRunning = false)) {
+          clearAlert(appContext)
+          return
+        }
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == false) {
+          cancelPendingKeyguardPoll()
+          onUserUnlockedScreen(appContext, fromUserPresent = true)
+          return
+        }
+        if (SystemClock.elapsedRealtime() - startedAtElapsed >= KEYGUARD_UNLOCK_POLL_MAX_DURATION_MS) {
+          cancelPendingKeyguardPoll()
+          return
+        }
+        mainHandler.postDelayed(this, KEYGUARD_UNLOCK_POLL_INTERVAL_MS)
+      }
+    }
+    synchronized(stateLock) {
+      pendingKeyguardPollRunnable = runnable
+    }
+    mainHandler.postDelayed(runnable, KEYGUARD_UNLOCK_POLL_INTERVAL_MS)
+  }
+
+  /**
    * Handles screen unlock (`ACTION_USER_PRESENT` or unlocked `ACTION_SCREEN_ON`).
    *
    * Only records the debounce timestamp once the overlay actually shows, and retries briefly
@@ -214,6 +277,8 @@ object AccessibilityWatchdog {
   fun onUserUnlockedScreen(context: Context, fromUserPresent: Boolean = true) {
     val appContext = context.applicationContext
     if (!DirectBootStorage.isUserUnlocked(appContext)) return
+
+    cancelPendingKeyguardPoll()
 
     val nowElapsed = SystemClock.elapsedRealtime()
     synchronized(stateLock) {
@@ -298,6 +363,7 @@ object AccessibilityWatchdog {
    * unlock instead of sitting stale behind the lock screen.
    */
   fun onScreenOff(context: Context) {
+    cancelPendingKeyguardPoll()
     cancelPendingUnlockRetry()
     synchronized(stateLock) {
       lastUnlockShownAtElapsedMs = 0L
@@ -346,6 +412,7 @@ object AccessibilityWatchdog {
   fun clearAlert(context: Context) {
     val appContext = context.applicationContext
     cancelPendingDisconnectCheck()
+    cancelPendingKeyguardPoll()
     cancelPendingUnlockRetry()
 
     val prefs = DirectBootStorage.getSharedPreferences(appContext, PREFS_NAME)
@@ -501,12 +568,7 @@ object AccessibilityWatchdog {
       override fun onReceive(context: Context?, intent: Intent?) {
         when (intent?.action) {
           Intent.ACTION_USER_PRESENT -> onUserUnlockedScreen(appContext, fromUserPresent = true)
-          Intent.ACTION_SCREEN_ON -> {
-            val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            if (km?.isKeyguardLocked == false) {
-              onUserUnlockedScreen(appContext, fromUserPresent = false)
-            }
-          }
+          Intent.ACTION_SCREEN_ON -> onScreenOn(appContext)
           Intent.ACTION_SCREEN_OFF -> onScreenOff(appContext)
         }
       }
@@ -518,7 +580,7 @@ object AccessibilityWatchdog {
     }
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
       } else {
         @Suppress("DEPRECATION")
         appContext.registerReceiver(receiver, filter)
@@ -543,8 +605,16 @@ object AccessibilityWatchdog {
     }
   }
 
+  private fun cancelPendingKeyguardPoll() {
+    synchronized(stateLock) {
+      pendingKeyguardPollRunnable?.let { mainHandler.removeCallbacks(it) }
+      pendingKeyguardPollRunnable = null
+    }
+  }
+
   internal fun resetForTesting(context: Context) {
     cancelPendingDisconnectCheck()
+    cancelPendingKeyguardPoll()
     cancelPendingUnlockRetry()
     synchronized(stateLock) {
       lastUnlockShownAtElapsedMs = 0L
