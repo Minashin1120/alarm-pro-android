@@ -22,18 +22,21 @@ enum class PowerMenuPreemptReason {
 }
 
 /**
- * Pure decision logic for preemptive power-menu blocking and the QR-stage upper touch shield.
- * Kept Android-free so every edge case can be verified in JVM unit tests.
+ * Pure decision logic for preemptive power-menu blocking and the ringing-screen upper touch
+ * shield. Kept Android-free so every edge case can be verified in JVM unit tests.
  */
 object PowerMenuPreemptionPolicy {
 
-  /** Maximum fraction of display height covered by the QR-stage upper touch shield. */
-  const val MAX_QR_SHIELD_HEIGHT_RATIO = 0.62f
+  /** Default cap when no measured interactive-button top coordinate is provided (e.g. QR camera). */
+  const val MAX_UPPER_SHIELD_HEIGHT_RATIO_DEFAULT = 0.62f
 
-  /** Minimum vertical clearance kept above the topmost interactive button on the QR screen. */
+  /** Higher cap allowed when the topmost interactive control's Y coordinate is measured directly. */
+  const val MAX_UPPER_SHIELD_HEIGHT_RATIO_MEASURED = 0.72f
+
+  /** Minimum vertical clearance kept above the topmost interactive button on the alarm screen. */
   const val INTERACTIVE_CLEARANCE_DP = 12f
 
-  /** Minimum height below which adding a separate QR upper shield adds no value over the top bar shield. */
+  /** Minimum height below which adding a separate upper shield adds no value over the top bar shield. */
   const val MIN_USEFUL_SHIELD_HEIGHT_DP = 80f
 
   fun shouldTriggerVolumeUpPreempt(
@@ -66,37 +69,38 @@ object PowerMenuPreemptionPolicy {
     return reason == PowerMenuPreemptReason.WINDOW_FOCUS_LOSS
   }
 
-  fun shouldEnableQrUpperTouchShield(
+  fun shouldEnableUpperTouchShield(
     isRinging: Boolean,
-    isQrStageActive: Boolean,
+    isAlarmScreenActive: Boolean,
     isRequestingCameraPermission: Boolean,
     isDeviceOwner: Boolean,
   ): Boolean {
     return isRinging &&
-      isQrStageActive &&
+      isAlarmScreenActive &&
       !isRequestingCameraPermission &&
       !isDeviceOwner
   }
 
   /**
-   * Computes the pixel height of the transparent upper touch-absorbing overlay shown during the
-   * QR unlock stage. Never overlaps [safeInteractiveTopPx] (minus [INTERACTIVE_CLEARANCE_DP]) so
-   * the user can always tap the QR action buttons even on small displays or large font scales.
+   * Computes the pixel height of the transparent upper touch-absorbing overlay shown across all
+   * ringing screens (math quiz, QR prompt, QR scanner, and dismiss confirmation). Never overlaps
+   * [safeInteractiveTopPx] (minus [INTERACTIVE_CLEARANCE_DP]) so the user can always tap answer
+   * options and action buttons even on small displays or large font scales.
    *
    * Returns 0 when no safe height above the interactive controls is available.
    */
-  fun computeQrUpperTouchShieldHeightPx(
+  fun computeUpperTouchShieldHeightPx(
     screenHeightPx: Int,
     safeInteractiveTopPx: Int?,
     density: Float,
   ): Int {
     if (screenHeightPx <= 0 || density <= 0f) return 0
-    val maxHeight = (screenHeightPx * MAX_QR_SHIELD_HEIGHT_RATIO).roundToInt()
     val clearancePx = (INTERACTIVE_CLEARANCE_DP * density).roundToInt()
     val bounded = if (safeInteractiveTopPx != null && safeInteractiveTopPx > 0) {
-      minOf(maxHeight, (safeInteractiveTopPx - clearancePx).coerceAtLeast(0))
+      val maxMeasuredHeight = (screenHeightPx * MAX_UPPER_SHIELD_HEIGHT_RATIO_MEASURED).roundToInt()
+      minOf(maxMeasuredHeight, (safeInteractiveTopPx - clearancePx).coerceAtLeast(0))
     } else {
-      maxHeight
+      (screenHeightPx * MAX_UPPER_SHIELD_HEIGHT_RATIO_DEFAULT).roundToInt()
     }
     val minUsefulPx = (MIN_USEFUL_SHIELD_HEIGHT_DP * density).roundToInt()
     return if (bounded >= minUsefulPx) bounded else 0

@@ -3452,64 +3452,64 @@ class MathWakeUnitTest {
   }
 
   @Test
-  fun testPowerMenuPreemptionPolicy_qrUpperTouchShieldGuardsAndHeightBounds() {
+  fun testPowerMenuPreemptionPolicy_upperTouchShieldGuardsAndHeightBounds() {
     assertTrue(
-      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+      PowerMenuPreemptionPolicy.shouldEnableUpperTouchShield(
         isRinging = true,
-        isQrStageActive = true,
+        isAlarmScreenActive = true,
         isRequestingCameraPermission = false,
         isDeviceOwner = false,
       )
     )
     assertFalse(
-      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+      PowerMenuPreemptionPolicy.shouldEnableUpperTouchShield(
         isRinging = true,
-        isQrStageActive = false,
+        isAlarmScreenActive = false,
         isRequestingCameraPermission = false,
         isDeviceOwner = false,
       )
     )
     assertFalse(
-      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+      PowerMenuPreemptionPolicy.shouldEnableUpperTouchShield(
         isRinging = true,
-        isQrStageActive = true,
+        isAlarmScreenActive = true,
         isRequestingCameraPermission = true,
         isDeviceOwner = false,
       )
     )
     assertFalse(
-      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+      PowerMenuPreemptionPolicy.shouldEnableUpperTouchShield(
         isRinging = true,
-        isQrStageActive = true,
+        isAlarmScreenActive = true,
         isRequestingCameraPermission = false,
         isDeviceOwner = true,
       )
     )
 
-    // Pixel-like 2400px tall display at density 3.0 -> 62% cap = 1488px when no upper button interferes.
+    // Default (unmeasured, e.g. QR camera) caps at 62% -> 1488px on a 2400px display.
     assertEquals(
       1488,
-      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+      PowerMenuPreemptionPolicy.computeUpperTouchShieldHeightPx(
         screenHeightPx = 2400,
         safeInteractiveTopPx = null,
         density = 3.0f,
       )
     )
 
-    // When a QR prompt button sits at y=1300px, clamp to 1300 - 12*3 = 1264px so it stays tappable.
+    // When math options or QR prompt button sits at y=1300px, clamp to 1300 - 12*3 = 1264px.
     assertEquals(
       1264,
-      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+      PowerMenuPreemptionPolicy.computeUpperTouchShieldHeightPx(
         screenHeightPx = 2400,
         safeInteractiveTopPx = 1300,
         density = 3.0f,
       )
     )
 
-    // When the button sits below the 62% cap (e.g. y=1800px), stay capped at 62% (1488px).
+    // When interactive buttons sit near the bottom (e.g. y=1800px), allow up to 72% (1728px).
     assertEquals(
-      1488,
-      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+      1728,
+      PowerMenuPreemptionPolicy.computeUpperTouchShieldHeightPx(
         screenHeightPx = 2400,
         safeInteractiveTopPx = 1800,
         density = 3.0f,
@@ -3519,7 +3519,7 @@ class MathWakeUnitTest {
     // If available space above the button is smaller than 80dp (240px at density 3.0), disable shield.
     assertEquals(
       0,
-      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+      PowerMenuPreemptionPolicy.computeUpperTouchShieldHeightPx(
         screenHeightPx = 2400,
         safeInteractiveTopPx = 250,
         density = 3.0f,
@@ -3527,7 +3527,7 @@ class MathWakeUnitTest {
     )
     assertEquals(
       0,
-      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+      PowerMenuPreemptionPolicy.computeUpperTouchShieldHeightPx(
         screenHeightPx = 0,
         safeInteractiveTopPx = null,
         density = 3.0f,

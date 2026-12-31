@@ -174,8 +174,8 @@ class ActiveAlarmActivity : ComponentActivity() {
   private var hasDismissed: Boolean = false
   private var isActivityResumed: Boolean = false
   private var isRequestingCameraPermission: Boolean = false
-  private var qrTouchShieldActive: Boolean = false
-  private var qrTouchShieldSafeTopPx: Int? = null
+  private var upperTouchShieldActive: Boolean = false
+  private var upperTouchShieldSafeTopPx: Int? = null
   private var lastServiceEnsureAtMillis: Long = 0L
   private var alarmParams by mutableStateOf<ActiveAlarmParams?>(null)
   private var onBackGestureAttempt: (() -> Unit)? = null
@@ -298,12 +298,12 @@ class ActiveAlarmActivity : ComponentActivity() {
               isRequestingCameraPermission = requesting
               AlarmService.isRequestingCameraPermission = requesting
               LockTaskController.setPermissionPromptAllowlisted(this, requesting)
-              syncQrTouchShield()
+              syncUpperTouchShield()
             },
-            onQrTouchShieldChanged = { active, safeInteractiveTopPx ->
-              qrTouchShieldActive = active
-              qrTouchShieldSafeTopPx = safeInteractiveTopPx
-              syncQrTouchShield()
+            onUpperTouchShieldChanged = { active, safeInteractiveTopPx ->
+              upperTouchShieldActive = active
+              upperTouchShieldSafeTopPx = safeInteractiveTopPx
+              syncUpperTouchShield()
             },
             isDismissed = { hasDismissed },
             onDismissAlarm = { isMathCompleted, isQrVerified ->
@@ -493,7 +493,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     LockTaskController.enter(this)
     AlarmService.notifyActivityResumed()
     setupStatusBarBlocker()
-    syncQrTouchShield()
+    syncUpperTouchShield()
     applyImmersiveSystemBars()
     applyDeviceAdminKeyguardLock()
 
@@ -576,7 +576,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     isActivityResumed = false
     super.onPause()
     focusWatchdogJob?.cancel()
-    PowerMenuBlockerAccessibilityService.clearQrUpperTouchShield()
+    PowerMenuBlockerAccessibilityService.clearUpperTouchShield()
     if (!hasDismissed && !isRequestingCameraPermission) {
       AlarmService.notifyActivityPaused(this)
     }
@@ -609,7 +609,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     unregisterUserUnlockedReceiver()
     isRequestingCameraPermission = false
     AlarmService.isRequestingCameraPermission = false
-    PowerMenuBlockerAccessibilityService.clearQrUpperTouchShield()
+    PowerMenuBlockerAccessibilityService.clearUpperTouchShield()
     LockTaskController.setPermissionPromptAllowlisted(this, allow = false)
     super.onDestroy()
     focusWatchdogJob?.cancel()
@@ -658,10 +658,10 @@ class ActiveAlarmActivity : ComponentActivity() {
     }
   }
 
-  private fun syncQrTouchShield() {
-    PowerMenuBlockerAccessibilityService.setQrUpperTouchShieldState(
-      active = isActivityResumed && qrTouchShieldActive && !hasDismissed && !isRequestingCameraPermission,
-      safeInteractiveTopPx = qrTouchShieldSafeTopPx,
+  private fun syncUpperTouchShield() {
+    PowerMenuBlockerAccessibilityService.setUpperTouchShieldState(
+      active = isActivityResumed && upperTouchShieldActive && !hasDismissed && !isRequestingCameraPermission,
+      safeInteractiveTopPx = upperTouchShieldSafeTopPx,
     )
   }
 
@@ -923,7 +923,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     }
 
     hasDismissed = true
-    PowerMenuBlockerAccessibilityService.clearQrUpperTouchShield()
+    PowerMenuBlockerAccessibilityService.clearUpperTouchShield()
     ActiveAlarmProgressStore.clear(this)
 
     if (params != null && params.antiOversleepV2SessionId > 0L) {
@@ -1035,7 +1035,7 @@ fun ActiveAlarmScreen(
   monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   onRegisterBackAction: ((() -> Unit)?) -> Unit = {},
   onCameraPermissionRequestChanged: (Boolean) -> Unit = {},
-  onQrTouchShieldChanged: (active: Boolean, safeInteractiveTopPx: Int?) -> Unit = { _, _ -> },
+  onUpperTouchShieldChanged: (active: Boolean, safeInteractiveTopPx: Int?) -> Unit = { _, _ -> },
   isDismissed: () -> Boolean = { false },
   onDismissAlarm: (isMathCompleted: Boolean, isQrVerified: Boolean) -> Unit
 ) {
@@ -1073,20 +1073,31 @@ fun ActiveAlarmScreen(
   }
   var qrFeedbackMessage by remember { mutableStateOf<String?>(null) }
   var isCameraDenied by remember { mutableStateOf(false) }
+  var quizOptionsTopPx by remember { mutableStateOf<Int?>(null) }
   var qrPromptButtonTopPx by remember { mutableStateOf<Int?>(null) }
+  var dismissButtonTopPx by remember { mutableStateOf<Int?>(null) }
 
   val isQrStageActive = isMathCompleted && isQrStageRequired && !isQrVerified
-  LaunchedEffect(isQrStageActive, isScannerOpen, qrPromptButtonTopPx) {
-    if (isQrStageActive) {
-      val safeTop = if (isScannerOpen) null else qrPromptButtonTopPx
-      onQrTouchShieldChanged(true, safeTop)
-    } else {
-      onQrTouchShieldChanged(false, null)
+  val isScreenCompleted = isMathCompleted && (!isQrStageRequired || isQrVerified)
+  LaunchedEffect(
+    isScreenCompleted,
+    isQrStageActive,
+    isScannerOpen,
+    quizOptionsTopPx,
+    qrPromptButtonTopPx,
+    dismissButtonTopPx,
+  ) {
+    val safeTop = when {
+      isScreenCompleted -> dismissButtonTopPx
+      isQrStageActive && isScannerOpen -> null
+      isQrStageActive -> qrPromptButtonTopPx
+      else -> quizOptionsTopPx
     }
+    onUpperTouchShieldChanged(true, safeTop)
   }
   DisposableEffect(Unit) {
     onDispose {
-      onQrTouchShieldChanged(false, null)
+      onUpperTouchShieldChanged(false, null)
     }
   }
 
@@ -1387,6 +1398,9 @@ fun ActiveAlarmScreen(
             modifier = Modifier
               .fillMaxWidth(0.85f)
               .height(56.dp)
+              .onGloballyPositioned { coords ->
+                dismissButtonTopPx = coords.positionInWindow().y.toInt()
+              }
               .testTag("confirm_dismiss_button"),
             colors = ButtonDefaults.buttonColors(
               containerColor = EmeraldSuccess,
@@ -1790,13 +1804,17 @@ fun ActiveAlarmScreen(
             }
           }
 
-          Spacer(modifier = Modifier.height(12.dp))
+          Spacer(modifier = Modifier.weight(1f))
 
           // 4. Options Grid
           val activeProblem = currentProblem
           val activeProblemToken = problemToken
           Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+              .fillMaxWidth()
+              .onGloballyPositioned { coords ->
+                quizOptionsTopPx = coords.positionInWindow().y.toInt()
+              },
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
             activeProblem.options.chunked(2).forEach { rowOptions ->
