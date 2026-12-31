@@ -118,6 +118,11 @@ jobs:
           set +e
           ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee unit-tests.log
           status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ] && grep -q "Failed to fetch maven artifact" unit-tests.log; then
+            echo "Transient Robolectric Maven fetch failure detected; retrying unit tests once..."
+            ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee unit-tests.log
+            status=${PIPESTATUS[0]}
+          fi
           if [ "$status" -ne 0 ]; then
             # Job logs require a GitHub login; surface the failing tests as annotations.
             python3 - <<'PY' | head -n 10
