@@ -64,6 +64,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Bolt
@@ -119,6 +121,9 @@ import com.example.alarm.AlarmServiceStopGuard
 import com.example.alarm.AlarmTriggerResolver
 import com.example.alarm.LockTaskController
 import com.example.alarm.MathAnswerTapGuard
+import com.example.alarm.PowerMenuBlockerAccessibilityService
+import com.example.alarm.PowerMenuPreemptReason
+import com.example.alarm.PowerMenuPreemptionPolicy
 import com.example.math.MathProblem
 import com.example.math.MathProblemGenerator
 import com.example.ui.components.QrScannerView
@@ -138,6 +143,7 @@ import com.example.ui.theme.Slate800
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import com.example.ui.theme.TealV2
+import com.example.util.AccessibilityController
 import com.example.util.ActivityMonitorMode
 import com.example.util.AntiOversleepManager
 import com.example.util.AntiOversleepStage
@@ -168,6 +174,8 @@ class ActiveAlarmActivity : ComponentActivity() {
   private var hasDismissed: Boolean = false
   private var isActivityResumed: Boolean = false
   private var isRequestingCameraPermission: Boolean = false
+  private var qrTouchShieldActive: Boolean = false
+  private var qrTouchShieldSafeTopPx: Int? = null
   private var lastServiceEnsureAtMillis: Long = 0L
   private var alarmParams by mutableStateOf<ActiveAlarmParams?>(null)
   private var onBackGestureAttempt: (() -> Unit)? = null
@@ -290,6 +298,12 @@ class ActiveAlarmActivity : ComponentActivity() {
               isRequestingCameraPermission = requesting
               AlarmService.isRequestingCameraPermission = requesting
               LockTaskController.setPermissionPromptAllowlisted(this, requesting)
+              syncQrTouchShield()
+            },
+            onQrTouchShieldChanged = { active, safeInteractiveTopPx ->
+              qrTouchShieldActive = active
+              qrTouchShieldSafeTopPx = safeInteractiveTopPx
+              syncQrTouchShield()
             },
             isDismissed = { hasDismissed },
             onDismissAlarm = { isMathCompleted, isQrVerified ->
@@ -479,6 +493,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     LockTaskController.enter(this)
     AlarmService.notifyActivityResumed()
     setupStatusBarBlocker()
+    syncQrTouchShield()
     applyImmersiveSystemBars()
     applyDeviceAdminKeyguardLock()
 
@@ -561,6 +576,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     isActivityResumed = false
     super.onPause()
     focusWatchdogJob?.cancel()
+    PowerMenuBlockerAccessibilityService.clearQrUpperTouchShield()
     if (!hasDismissed && !isRequestingCameraPermission) {
       AlarmService.notifyActivityPaused(this)
     }
@@ -593,6 +609,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     unregisterUserUnlockedReceiver()
     isRequestingCameraPermission = false
     AlarmService.isRequestingCameraPermission = false
+    PowerMenuBlockerAccessibilityService.clearQrUpperTouchShield()
     LockTaskController.setPermissionPromptAllowlisted(this, allow = false)
     super.onDestroy()
     focusWatchdogJob?.cancel()
@@ -639,6 +656,13 @@ class ActiveAlarmActivity : ComponentActivity() {
         statusBarBlockerView = blocker
       } catch (_: Exception) {}
     }
+  }
+
+  private fun syncQrTouchShield() {
+    PowerMenuBlockerAccessibilityService.setQrUpperTouchShieldState(
+      active = isActivityResumed && qrTouchShieldActive && !hasDismissed && !isRequestingCameraPermission,
+      safeInteractiveTopPx = qrTouchShieldSafeTopPx,
+    )
   }
 
   private fun removeStatusBarBlocker() {
@@ -737,8 +761,21 @@ class ActiveAlarmActivity : ComponentActivity() {
       if (!hasDismissed) {
         AlarmService.notifyActivityResumed()
       }
+      PowerMenuBlockerAccessibilityService.notifyActivityFocusRegained()
       applyImmersiveSystemBars()
     } else if (!hasDismissed && !isRequestingCameraPermission) {
+      if (
+        PowerMenuPreemptionPolicy.shouldTriggerFocusLossPreempt(
+          isRinging = AlarmService.isStartingOrActive(),
+          isDismissed = hasDismissed,
+          isRequestingCameraPermission = isRequestingCameraPermission,
+          isDeviceOwner = AccessibilityController.isDeviceOwner(this),
+        )
+      ) {
+        PowerMenuBlockerAccessibilityService.triggerPreemptivePowerBlock(
+          PowerMenuPreemptReason.WINDOW_FOCUS_LOSS,
+        )
+      }
       // Immediately collapse status bar / quick settings multiple times during pull down.
       collapseStatusBar()
       window.decorView.postDelayed({ collapseStatusBar() }, 50)
@@ -767,6 +804,22 @@ class ActiveAlarmActivity : ComponentActivity() {
       return true
     }
     if (!useDeviceVolume) {
+      if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP && event.action == KeyEvent.ACTION_DOWN) {
+        if (
+          PowerMenuPreemptionPolicy.shouldTriggerVolumeUpPreempt(
+            isRinging = AlarmService.isStartingOrActive(),
+            useDeviceVolume = useDeviceVolume,
+            isDismissed = hasDismissed,
+            isRequestingCameraPermission = isRequestingCameraPermission,
+            isDeviceOwner = AccessibilityController.isDeviceOwner(this),
+          )
+        ) {
+          PowerMenuBlockerAccessibilityService.triggerPreemptivePowerBlock(
+            PowerMenuPreemptReason.VOLUME_UP_COMBO,
+          )
+        }
+        return true
+      }
       if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
         // Consume the volume button event to block muting
         return true
@@ -870,6 +923,7 @@ class ActiveAlarmActivity : ComponentActivity() {
     }
 
     hasDismissed = true
+    PowerMenuBlockerAccessibilityService.clearQrUpperTouchShield()
     ActiveAlarmProgressStore.clear(this)
 
     if (params != null && params.antiOversleepV2SessionId > 0L) {
@@ -981,6 +1035,7 @@ fun ActiveAlarmScreen(
   monitorMode: ActivityMonitorMode = ActivityMonitorMode.ANTI_OVERSLEEP_V2,
   onRegisterBackAction: ((() -> Unit)?) -> Unit = {},
   onCameraPermissionRequestChanged: (Boolean) -> Unit = {},
+  onQrTouchShieldChanged: (active: Boolean, safeInteractiveTopPx: Int?) -> Unit = { _, _ -> },
   isDismissed: () -> Boolean = { false },
   onDismissAlarm: (isMathCompleted: Boolean, isQrVerified: Boolean) -> Unit
 ) {
@@ -1018,6 +1073,22 @@ fun ActiveAlarmScreen(
   }
   var qrFeedbackMessage by remember { mutableStateOf<String?>(null) }
   var isCameraDenied by remember { mutableStateOf(false) }
+  var qrPromptButtonTopPx by remember { mutableStateOf<Int?>(null) }
+
+  val isQrStageActive = isMathCompleted && isQrStageRequired && !isQrVerified
+  LaunchedEffect(isQrStageActive, isScannerOpen, qrPromptButtonTopPx) {
+    if (isQrStageActive) {
+      val safeTop = if (isScannerOpen) null else qrPromptButtonTopPx
+      onQrTouchShieldChanged(true, safeTop)
+    } else {
+      onQrTouchShieldChanged(false, null)
+    }
+  }
+  DisposableEffect(Unit) {
+    onDispose {
+      onQrTouchShieldChanged(false, null)
+    }
+  }
 
   fun persistProgressNow(
     nextStreak: Int = streak,
@@ -1437,7 +1508,7 @@ fun ActiveAlarmScreen(
               Text("スキャンをやめる", fontSize = 13.sp)
             }
           } else {
-            Spacer(modifier = Modifier.weight(0.6f))
+            Spacer(modifier = Modifier.weight(1f))
 
             Box(
               modifier = Modifier
@@ -1481,6 +1552,9 @@ fun ActiveAlarmScreen(
               modifier = Modifier
                 .fillMaxWidth(0.92f)
                 .height(56.dp)
+                .onGloballyPositioned { coords ->
+                  qrPromptButtonTopPx = coords.positionInWindow().y.toInt()
+                }
                 .testTag("start_qr_scan_button"),
               colors = ButtonDefaults.buttonColors(
                 containerColor = SkyInfo,
@@ -1522,7 +1596,7 @@ fun ActiveAlarmScreen(
               )
             }
 
-            Spacer(modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.height(24.dp))
 
             Text(
               text = "※ このアラームはQRスキャンなしでは停止できません。",

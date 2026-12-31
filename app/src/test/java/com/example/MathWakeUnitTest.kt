@@ -17,6 +17,8 @@ import com.example.alarm.AlarmTriggerPayload
 import com.example.alarm.AlarmTriggerResolver
 import com.example.alarm.AntiOversleepSettingsBlocker
 import com.example.alarm.MathAnswerTapGuard
+import com.example.alarm.PowerMenuPreemptReason
+import com.example.alarm.PowerMenuPreemptionPolicy
 import com.example.data.model.AlarmEntity
 import com.example.math.MathProblemGenerator
 import com.example.util.AccessibilityServiceList
@@ -3375,6 +3377,162 @@ class MathWakeUnitTest {
     assertEquals(6, payload.antiOversleepV2InactivityMinutes)
     assertEquals(45, payload.antiOversleepV2ConfirmSeconds)
     assertEquals(40, payload.antiOversleepV2MonitorMinutes)
+  }
+
+  @Test
+  fun testPowerMenuPreemptionPolicy_volumeUpAndFocusLossGuards() {
+    // Active ringing, fixed-volume, non-Device-Owner -> both Volume-Up and focus loss preempt.
+    assertTrue(
+      PowerMenuPreemptionPolicy.shouldTriggerVolumeUpPreempt(
+        isRinging = true,
+        useDeviceVolume = false,
+        isDismissed = false,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = false,
+      )
+    )
+    assertTrue(
+      PowerMenuPreemptionPolicy.shouldTriggerFocusLossPreempt(
+        isRinging = true,
+        isDismissed = false,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = false,
+      )
+    )
+
+    // Device-volume mode must not hijack Volume-Up, but focus loss still preempts.
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldTriggerVolumeUpPreempt(
+        isRinging = true,
+        useDeviceVolume = true,
+        isDismissed = false,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = false,
+      )
+    )
+
+    // Never preempt when idle, already dismissed, requesting camera permission, or Device Owner.
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldTriggerVolumeUpPreempt(
+        isRinging = false,
+        useDeviceVolume = false,
+        isDismissed = false,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = false,
+      )
+    )
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldTriggerFocusLossPreempt(
+        isRinging = true,
+        isDismissed = true,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = false,
+      )
+    )
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldTriggerFocusLossPreempt(
+        isRinging = true,
+        isDismissed = false,
+        isRequestingCameraPermission = true,
+        isDeviceOwner = false,
+      )
+    )
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldTriggerFocusLossPreempt(
+        isRinging = true,
+        isDismissed = false,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = true,
+      )
+    )
+
+    // Volume-Up preempt only shields without sending BACK so the QR scanner is not closed accidentally.
+    assertFalse(PowerMenuPreemptionPolicy.shouldSendBackOnPreempt(PowerMenuPreemptReason.VOLUME_UP_COMBO))
+    assertTrue(PowerMenuPreemptionPolicy.shouldSendBackOnPreempt(PowerMenuPreemptReason.WINDOW_FOCUS_LOSS))
+  }
+
+  @Test
+  fun testPowerMenuPreemptionPolicy_qrUpperTouchShieldGuardsAndHeightBounds() {
+    assertTrue(
+      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+        isRinging = true,
+        isQrStageActive = true,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = false,
+      )
+    )
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+        isRinging = true,
+        isQrStageActive = false,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = false,
+      )
+    )
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+        isRinging = true,
+        isQrStageActive = true,
+        isRequestingCameraPermission = true,
+        isDeviceOwner = false,
+      )
+    )
+    assertFalse(
+      PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+        isRinging = true,
+        isQrStageActive = true,
+        isRequestingCameraPermission = false,
+        isDeviceOwner = true,
+      )
+    )
+
+    // Pixel-like 2400px tall display at density 3.0 -> 62% cap = 1488px when no upper button interferes.
+    assertEquals(
+      1488,
+      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+        screenHeightPx = 2400,
+        safeInteractiveTopPx = null,
+        density = 3.0f,
+      )
+    )
+
+    // When a QR prompt button sits at y=1300px, clamp to 1300 - 12*3 = 1264px so it stays tappable.
+    assertEquals(
+      1264,
+      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+        screenHeightPx = 2400,
+        safeInteractiveTopPx = 1300,
+        density = 3.0f,
+      )
+    )
+
+    // When the button sits below the 62% cap (e.g. y=1800px), stay capped at 62% (1488px).
+    assertEquals(
+      1488,
+      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+        screenHeightPx = 2400,
+        safeInteractiveTopPx = 1800,
+        density = 3.0f,
+      )
+    )
+
+    // If available space above the button is smaller than 80dp (240px at density 3.0), disable shield.
+    assertEquals(
+      0,
+      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+        screenHeightPx = 2400,
+        safeInteractiveTopPx = 250,
+        density = 3.0f,
+      )
+    )
+    assertEquals(
+      0,
+      PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+        screenHeightPx = 0,
+        safeInteractiveTopPx = null,
+        density = 3.0f,
+      )
+    )
   }
 }
 

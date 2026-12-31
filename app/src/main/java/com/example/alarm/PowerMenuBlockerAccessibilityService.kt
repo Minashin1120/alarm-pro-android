@@ -75,6 +75,9 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   private var ownPackageNameLower: String = ""
 
   private var topShieldView: View? = null
+  private var qrUpperShieldView: View? = null
+  private var qrUpperShieldParams: WindowManager.LayoutParams? = null
+  private var qrUpperShieldHeightPx: Int = 0
 
   // Single pre-armed full-screen opaque overlay kept attached (0x0, GONE, FLAG_NOT_TOUCHABLE)
   // while an alarm or anti-oversleep lock is active. On detection we flip it visible via
@@ -88,6 +91,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   private var powerBlockerShownAt = 0L
   private var powerBlockerHideAt = 0L
+  private var powerBlockerFromFocusLossOnly = false
   private var settingsBlockerShownAt = 0L
   private var settingsBlockerHideAt = 0L
 
@@ -106,6 +110,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
   override fun onServiceConnected() {
     super.onServiceConnected()
     isConnected = true
+    activeInstance = this
     reenableScheduledForDisconnect = false
     intentionalIdleDisable = false
     ownPackageNameLower = packageName.lowercase()
@@ -146,6 +151,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     }
     if (isEffectivelyRingingFast() && !isDeviceOwner) {
       ensureTopShield()
+      syncQrUpperShield()
     }
 
     startMonitor()
@@ -174,6 +180,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         activePowerMenuBlock = false
         powerBlockerShownAt = 0L
         powerBlockerHideAt = 0L
+        powerBlockerFromFocusLossOnly = false
       }
       syncShieldOverlayState()
       return
@@ -191,6 +198,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
       )
     ) {
       activePowerMenuBlock = true
+      powerBlockerFromFocusLossOnly = false
       showPowerBlocker()
       closePowerMenu()
       return
@@ -231,6 +239,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
         activePowerMenuBlock = false
         powerBlockerShownAt = 0L
         powerBlockerHideAt = 0L
+        powerBlockerFromFocusLossOnly = false
       }
       syncShieldOverlayState()
       // Also record unlocked software activity for v2 monitoring only when switching to another
@@ -258,6 +267,9 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   override fun onUnbind(intent: Intent?): Boolean {
     isConnected = false
+    if (activeInstance === this) {
+      activeInstance = null
+    }
     reenableIfStillLocked()
     AccessibilityWatchdog.onAccessibilityDisconnected(
       context = this,
@@ -268,11 +280,16 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
 
   override fun onDestroy() {
     isConnected = false
+    if (activeInstance === this) {
+      activeInstance = null
+    }
     activeBlockedWindow = false
     activePowerMenuBlock = false
+    powerBlockerFromFocusLossOnly = false
     monitorJob?.cancel()
     monitorJob = null
     removeTopShield()
+    removeQrUpperShield()
     removeShieldOverlay()
     cachedWindowManager = null
     serviceScope.cancel()
@@ -338,11 +355,13 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
           activePowerMenuBlock = false
           powerBlockerShownAt = 0L
           powerBlockerHideAt = 0L
+          powerBlockerFromFocusLossOnly = false
         }
 
         if (shouldKeepService && isRinging && !isDeviceOwner) {
           consecutiveIdlePolls = 0
           ensureTopShield()
+          syncQrUpperShield()
           ensureShieldOverlay()
           syncShieldOverlayState()
           delay(ACTIVE_POLL_INTERVAL_MS)
@@ -353,15 +372,18 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
           // block Settings, Accessibility toggle, Force Stop, Uninstall, and Power Menu
           // instantaneously without blocking normal notification shade / normal app use.
           removeTopShield()
+          removeQrUpperShield()
           ensureShieldOverlay()
           syncShieldOverlayState()
           delay(ACTIVE_POLL_INTERVAL_MS)
         } else {
           removeTopShield()
+          removeQrUpperShield()
           activeBlockedWindow = false
           activePowerMenuBlock = false
           powerBlockerShownAt = 0L
           powerBlockerHideAt = 0L
+          powerBlockerFromFocusLossOnly = false
           settingsBlockerShownAt = 0L
           settingsBlockerHideAt = 0L
           removeShieldOverlay()
@@ -452,6 +474,128 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     try {
       windowManager()?.removeView(view)
     } catch (_: Exception) {
+    }
+  }
+
+  /**
+   * Transparent touch-absorbing overlay over the upper non-interactive portion of the QR unlock
+   * screen. Keeps taps from landing on the Pixel power-options buttons during the ~100ms window
+   * before System UI finishes dispatching AccessibilityEvents.
+   */
+  private fun syncQrUpperShield() {
+    val isDeviceOwner = AccessibilityController.isDeviceOwner(this)
+    val shouldEnable = PowerMenuPreemptionPolicy.shouldEnableQrUpperTouchShield(
+      isRinging = isEffectivelyRingingFast(),
+      isQrStageActive = qrUpperShieldRequested,
+      isRequestingCameraPermission = AlarmService.isRequestingCameraPermission,
+      isDeviceOwner = isDeviceOwner,
+    )
+    if (!shouldEnable) {
+      removeQrUpperShield()
+      return
+    }
+
+    val metrics = resources.displayMetrics
+    val heightPx = PowerMenuPreemptionPolicy.computeQrUpperTouchShieldHeightPx(
+      screenHeightPx = metrics.heightPixels,
+      safeInteractiveTopPx = qrUpperShieldSafeInteractiveTopPx,
+      density = metrics.density,
+    )
+    if (heightPx <= 0) {
+      removeQrUpperShield()
+      return
+    }
+
+    val wm = windowManager() ?: return
+    val existingView = qrUpperShieldView
+    val existingParams = qrUpperShieldParams
+    if (existingView != null && existingParams != null) {
+      if (qrUpperShieldHeightPx != heightPx) {
+        existingParams.height = heightPx
+        try {
+          wm.updateViewLayout(existingView, existingParams)
+          qrUpperShieldHeightPx = heightPx
+        } catch (_: Exception) {
+          removeQrUpperShield()
+        }
+      }
+      return
+    }
+
+    val shield = View(this).apply {
+      setBackgroundColor(Color.TRANSPARENT)
+      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+      setOnTouchListener { _, _ -> true }
+    }
+    val params = WindowManager.LayoutParams(
+      WindowManager.LayoutParams.MATCH_PARENT,
+      heightPx,
+      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+      PixelFormat.TRANSLUCENT,
+    ).apply {
+      gravity = Gravity.TOP
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        layoutInDisplayCutoutMode =
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
+    try {
+      wm.addView(shield, params)
+      qrUpperShieldView = shield
+      qrUpperShieldParams = params
+      qrUpperShieldHeightPx = heightPx
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun removeQrUpperShield() {
+    val view = qrUpperShieldView ?: return
+    qrUpperShieldView = null
+    qrUpperShieldParams = null
+    qrUpperShieldHeightPx = 0
+    try {
+      windowManager()?.removeView(view)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun handlePreemptivePowerBlock(reason: PowerMenuPreemptReason) {
+    if (!isEffectivelyRingingFast()) return
+    if (AccessibilityController.isDeviceOwner(this)) return
+    if (AlarmService.isRequestingCameraPermission) return
+
+    val now = SystemClock.uptimeMillis()
+    val durationMs = when (reason) {
+      PowerMenuPreemptReason.VOLUME_UP_COMBO -> VOLUME_UP_PREEMPT_DURATION_MS
+      PowerMenuPreemptReason.WINDOW_FOCUS_LOSS -> FOCUS_LOSS_PREEMPT_DURATION_MS
+    }
+    // Preserve an existing real power-menu block if one is already active.
+    val alreadyConfirmedPowerMenu = activePowerMenuBlock && !powerBlockerFromFocusLossOnly
+    activePowerMenuBlock = true
+    powerBlockerShownAt = now
+    powerBlockerHideAt = maxOf(powerBlockerHideAt, now + durationMs)
+    powerBlockerFromFocusLossOnly =
+      !alreadyConfirmedPowerMenu && reason == PowerMenuPreemptReason.WINDOW_FOCUS_LOSS
+    setShieldBlocking(true, ShieldReason.POWER_MENU)
+
+    if (PowerMenuPreemptionPolicy.shouldSendBackOnPreempt(reason)) {
+      closePowerMenu()
+    }
+  }
+
+  private fun handleActivityFocusRegained() {
+    // Only lift a transient focus-loss preemptive shield early; never cut short a confirmed
+    // power-menu event or an active Volume-Up combo hold.
+    if (activePowerMenuBlock && powerBlockerFromFocusLossOnly) {
+      activePowerMenuBlock = false
+      powerBlockerShownAt = 0L
+      powerBlockerHideAt = 0L
+      powerBlockerFromFocusLossOnly = false
+      syncShieldOverlayState()
     }
   }
 
@@ -819,6 +963,54 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     var isConnected: Boolean = false
       private set
 
+    @Volatile
+    private var activeInstance: PowerMenuBlockerAccessibilityService? = null
+
+    @Volatile
+    private var qrUpperShieldRequested: Boolean = false
+
+    @Volatile
+    private var qrUpperShieldSafeInteractiveTopPx: Int? = null
+
+    /**
+     * Synchronously raises the pre-armed full-screen shield from the in-process alarm activity
+     * before System UI's AccessibilityEvent arrives.
+     */
+    fun triggerPreemptivePowerBlock(reason: PowerMenuPreemptReason) {
+      val service = activeInstance ?: return
+      service.serviceScope.launch {
+        service.handlePreemptivePowerBlock(reason)
+      }
+    }
+
+    /**
+     * Notifies the service that ActiveAlarmActivity regained window focus so a transient
+     * focus-loss preemptive shield can be lifted immediately without lingering.
+     */
+    fun notifyActivityFocusRegained() {
+      val service = activeInstance ?: return
+      service.serviceScope.launch {
+        service.handleActivityFocusRegained()
+      }
+    }
+
+    /**
+     * Updates whether the transparent upper touch-absorbing overlay should be active during the
+     * QR unlock stage.
+     */
+    fun setQrUpperTouchShieldState(active: Boolean, safeInteractiveTopPx: Int? = null) {
+      qrUpperShieldRequested = active
+      qrUpperShieldSafeInteractiveTopPx = if (active) safeInteractiveTopPx else null
+      val service = activeInstance ?: return
+      service.serviceScope.launch {
+        service.syncQrUpperShield()
+      }
+    }
+
+    fun clearQrUpperTouchShield() {
+      setQrUpperTouchShieldState(active = false, safeInteractiveTopPx = null)
+    }
+
     private val SHIELD_BG_COLOR = Color.rgb(9, 13, 22) // Slate950 opaque
     private val SHIELD_SUBTITLE_COLOR = Color.rgb(148, 163, 184) // Slate400
 
@@ -843,5 +1035,7 @@ class PowerMenuBlockerAccessibilityService : AccessibilityService() {
     private const val POWER_ACTION_DEBOUNCE_MS = 80L
     private const val POWER_BLOCKER_DURATION_MS = 1_200L
     private const val POWER_BLOCKER_MIN_HOLD_MS = 450L
+    private const val VOLUME_UP_PREEMPT_DURATION_MS = 1_100L
+    private const val FOCUS_LOSS_PREEMPT_DURATION_MS = 900L
   }
 }
