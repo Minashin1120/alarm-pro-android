@@ -56,6 +56,7 @@ class AlarmService : Service() {
 
   companion object {
     const val CHANNEL_ID = "mathwake_alarm_channel"
+    const val CHANNEL_ID_ACTIVE_SILENT = "mathwake_alarm_active_silent"
     const val NOTIFICATION_ID = 1001
 
     const val ACTION_START_ALARM = "com.aistudio.mathwake.ACTION_START_ALARM"
@@ -243,6 +244,14 @@ class AlarmService : Service() {
 
     fun notifyActivityResumed() {
       isActivityForeground = true
+      val instance = activeInstance ?: return
+      if (isAlarmActive && !isDismissStopPending()) {
+        Handler(Looper.getMainLooper()).post {
+          if (activeInstance === instance && isAlarmActive && !isDismissStopPending() && isActivityForeground) {
+            instance.demoteHeadsUpNotification()
+          }
+        }
+      }
     }
 
     fun notifyActivityPaused(context: Context) {
@@ -771,6 +780,7 @@ class AlarmService : Service() {
       antiOversleepIntervalMinutes = cachedAntiOversleepIntervalMinutes,
       antiOversleepStage = cachedAntiOversleepStage,
       includeFullScreenIntent = !isActivityForeground,
+      suppressHeadsUp = isActivityForeground,
     )
     startForegroundCompat(notification)
 
@@ -859,6 +869,36 @@ class AlarmService : Service() {
     }
   }
 
+  /**
+   * Replaces the high-importance full-screen-intent notification with a quiet low-importance
+   * ongoing notification once ActiveAlarmActivity is already visible on screen, so the sticky
+   * heads-up banner retracts immediately instead of covering the math problem.
+   */
+  private fun demoteHeadsUpNotification() {
+    try {
+      val notification = buildAlarmNotificationSafe(
+        triggerId = currentTriggerId,
+        alarmId = currentAlarmId,
+        label = cachedLabel,
+        difficulty = cachedDifficulty,
+        requiredCount = cachedRequiredCount,
+        useDeviceVolume = cachedUseDeviceVolume,
+        volumePercent = cachedVolumePercent,
+        qrRequired = cachedQrRequired,
+        antiOversleepSessionId = cachedAntiOversleepSessionId,
+        antiOversleepStep = cachedAntiOversleepStep,
+        antiOversleepTotal = cachedAntiOversleepTotal,
+        antiOversleepIntervalMinutes = cachedAntiOversleepIntervalMinutes,
+        antiOversleepStage = cachedAntiOversleepStage,
+        includeFullScreenIntent = false,
+        suppressHeadsUp = true,
+      )
+      val manager = getSystemService(NotificationManager::class.java)
+      manager?.notify(NOTIFICATION_ID, notification)
+    } catch (_: Exception) {
+    }
+  }
+
   private fun buildAlarmNotificationSafe(
     triggerId: Long,
     alarmId: Long,
@@ -874,6 +914,7 @@ class AlarmService : Service() {
     antiOversleepIntervalMinutes: Int,
     antiOversleepStage: String,
     includeFullScreenIntent: Boolean = true,
+    suppressHeadsUp: Boolean = false,
   ): Notification {
     return try {
       buildAlarmNotification(
@@ -891,14 +932,18 @@ class AlarmService : Service() {
         antiOversleepIntervalMinutes,
         antiOversleepStage,
         includeFullScreenIntent,
+        suppressHeadsUp,
       )
     } catch (e: Throwable) {
       Log.w("AlarmService", "Primary alarm notification failed, using minimal fallback", e)
-      NotificationCompat.Builder(this, CHANNEL_ID)
+      NotificationCompat.Builder(
+        this,
+        if (suppressHeadsUp) CHANNEL_ID_ACTIVE_SILENT else CHANNEL_ID,
+      )
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle("【MathWake】アラーム鳴動中！")
         .setContentText("計算問題を解いてアラームを停止してください")
-        .setPriority(NotificationCompat.PRIORITY_MAX)
+        .setPriority(if (suppressHeadsUp) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_MAX)
         .setCategory(NotificationCompat.CATEGORY_ALARM)
         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         .setOngoing(true)
@@ -1014,6 +1059,7 @@ class AlarmService : Service() {
     antiOversleepIntervalMinutes: Int,
     antiOversleepStage: String,
     includeFullScreenIntent: Boolean = true,
+    suppressHeadsUp: Boolean = false,
   ): Notification {
     val fullScreenIntent = Intent(this, ActiveAlarmActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -1086,7 +1132,8 @@ class AlarmService : Service() {
       monitorMode = cachedMonitorMode,
     )
 
-    val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+    val effectiveChannelId = if (suppressHeadsUp) CHANNEL_ID_ACTIVE_SILENT else CHANNEL_ID
+    val builder = NotificationCompat.Builder(this, effectiveChannelId)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(
@@ -1096,21 +1143,21 @@ class AlarmService : Service() {
           "計算問題を解いてアラームを停止してください"
         }
       )
-      .setPriority(NotificationCompat.PRIORITY_MAX)
+      .setPriority(if (suppressHeadsUp) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_MAX)
       .setCategory(NotificationCompat.CATEGORY_ALARM)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setOngoing(true)
       .setAutoCancel(false)
       .setContentIntent(pendingIntent)
 
-    if (includeFullScreenIntent) {
+    if (includeFullScreenIntent && !suppressHeadsUp) {
       builder.setFullScreenIntent(pendingIntent, true)
     }
 
     return LiveUpdatesHelper.applyPromotedOngoing(
       builder = builder,
       shortCriticalText = chipText,
-      onlyAlertOnce = !includeFullScreenIntent,
+      onlyAlertOnce = suppressHeadsUp || !includeFullScreenIntent,
     ).build()
   }
 
@@ -1622,8 +1669,19 @@ class AlarmService : Service() {
         enableVibration(true)
         lockscreenVisibility = Notification.VISIBILITY_PUBLIC
       }
+      val silentActiveChannel = NotificationChannel(
+        CHANNEL_ID_ACTIVE_SILENT,
+        "MathWake 鳴動中（画面表示時）",
+        NotificationManager.IMPORTANCE_LOW
+      ).apply {
+        description = "アラーム画面の表示中にヘッドアップ通知が問題に被るのを防ぐための静かな進行中通知"
+        setSound(null, null)
+        enableVibration(false)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      }
       val manager = getSystemService(NotificationManager::class.java)
       manager?.createNotificationChannel(channel)
+      manager?.createNotificationChannel(silentActiveChannel)
     }
   }
 

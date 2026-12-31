@@ -1770,7 +1770,7 @@ fun ActiveAlarmScreen(
             )
           }
 
-          Spacer(modifier = Modifier.height(12.dp))
+          Spacer(modifier = Modifier.weight(1f))
 
           // 3. Math Problem
           Card(
@@ -1804,7 +1804,7 @@ fun ActiveAlarmScreen(
             }
           }
 
-          Spacer(modifier = Modifier.weight(1f))
+          Spacer(modifier = Modifier.height(12.dp))
 
           // 4. Options Grid
           val activeProblem = currentProblem
