@@ -1821,7 +1821,6 @@ class MathWakeUnitTest {
   fun testAntiOversleepSettingsBlocker_blocksOemLauncherUninstallDialogsAndSecurityPackages() {
     val ownPkg = "com.aistudio.mathwake.qvxn"
     val extraBlockedCases = listOf(
-      "com.google.android.packageinstaller" to "com.android.packageinstaller.DeleteStagedFileOnResult",
       "com.sec.android.app.launcher" to "com.android.launcher3.UninstallDialog",
       "com.miui.home" to "com.miui.home.launcher.uninstall.UninstallConfirmDialog",
       "com.samsung.android.sm" to "com.samsung.android.sm.ui.AppManagementActivity",
@@ -1846,6 +1845,66 @@ class MathWakeUnitTest {
         )
       )
     }
+  }
+
+  @Test
+  fun testAntiOversleepSettingsBlocker_allowsPackageInstallerInstallFlowWhileWaiting() {
+    val ownPkg = "com.aistudio.mathwake.qvxn"
+    val allowedInstallCases = listOf(
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.InstallStart",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.InstallStaging",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.DeleteStagedFileOnResult",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.PackageInstallerActivity",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.InstallInstalling",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.InstallSuccess",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.InstallFailed",
+      "com.google.android.packageinstaller" to "android.app.AlertDialog",
+      "com.android.packageinstaller" to "com.android.packageinstaller.PackageInstallerActivity",
+    )
+    for ((pkg, cls) in allowedInstallCases) {
+      assertFalse(
+        "Expected $pkg / $cls to be allowed during anti-oversleep waiting",
+        AntiOversleepSettingsBlocker.shouldBlockWindow(
+          packageName = pkg,
+          className = cls,
+          ownPackageName = ownPkg,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+        )
+      )
+    }
+
+    val blockedInstallerCases = listOf(
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.UninstallerActivity",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.UninstallUninstalling",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.UninstallFinish",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.permission.ui.ManagePermissionsActivity",
+      "com.google.android.packageinstaller" to "com.android.packageinstaller.permission.ui.GrantPermissionsActivity",
+      "com.android.packageinstaller" to "com.android.packageinstaller.UninstallerActivity",
+    )
+    for ((pkg, cls) in blockedInstallerCases) {
+      assertTrue(
+        "Expected $pkg / $cls to stay blocked during anti-oversleep waiting",
+        AntiOversleepSettingsBlocker.shouldBlockWindow(
+          packageName = pkg,
+          className = cls,
+          ownPackageName = ownPkg,
+          isRinging = false,
+          isAntiOversleepLocked = true,
+        )
+      )
+    }
+
+    // While actively ringing, package installer install windows remain blocked.
+    assertTrue(
+      AntiOversleepSettingsBlocker.shouldBlockWindow(
+        packageName = "com.google.android.packageinstaller",
+        className = "com.android.packageinstaller.PackageInstallerActivity",
+        ownPackageName = ownPkg,
+        isRinging = true,
+        isAntiOversleepLocked = true,
+      )
+    )
   }
 
   @Test

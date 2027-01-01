@@ -69,7 +69,6 @@ object AntiOversleepSettingsBlocker {
     "uninstallconfirm",
     "uninstallapp",
     "uninstallprompt",
-    "deletestagedfile",
     "installedappdetails",
     "applicationdetails",
     "appdetails",
@@ -346,7 +345,14 @@ object AntiOversleepSettingsBlocker {
       return false
     }
 
-    return isBlockedPackage(pkg) || isBlockedClass(cls)
+    // While actively ringing, block package installer windows outright (camera permission prompt
+    // is already allowlisted above). During anti-oversleep waiting, allow APK install flows so
+    // installing other apps is not blocked, while keeping uninstall/permission screens blocked.
+    if (isRinging && pkg.contains("packageinstaller")) {
+      return true
+    }
+
+    return isBlockedPackage(pkg) || isBlockedClass(cls) || isPackageInstallerBlockedWindow(pkg, cls)
   }
 
   internal fun isBlockedPackage(pkgLower: String): Boolean {
@@ -354,7 +360,6 @@ object AntiOversleepSettingsBlocker {
     if (pkgLower in EXACT_BLOCKED_PACKAGES) return true
     if (pkgLower.startsWith("com.android.settings.")) return true
     if (pkgLower.startsWith("com.samsung.android.settings.")) return true
-    if (pkgLower.contains("packageinstaller")) return true
     if (pkgLower.contains("uninstaller")) return true
     if (pkgLower.contains("permissioncontroller")) return true
     if (pkgLower.contains("appdetail")) return true
@@ -362,6 +367,11 @@ object AntiOversleepSettingsBlocker {
       return true
     }
     return false
+  }
+
+  private fun isPackageInstallerBlockedWindow(pkgLower: String, clsLower: String): Boolean {
+    if (!pkgLower.contains("packageinstaller")) return false
+    return clsLower.contains("permission") || clsLower.contains("uninstall")
   }
 
   internal fun isBlockedClass(clsLower: String): Boolean {
